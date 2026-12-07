@@ -847,3 +847,379 @@ async fn e2e_linux_userns_isolation() {
         "oracle socket failed across userns: {text}"
     );
 }
+
+async fn start_mock_upstream_https_proxy(
+    expected_user: &str,
+    expected_pass: &str,
+    expected_target: &str,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    use std::sync::Arc;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+    use rustls::ServerConfig;
+    use rustls::pki_types::PrivateKeyDer;
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+    use tokio_rustls::TlsAcceptor;
+
+    let cert =
+        rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let cert_der = cert.cert.der().clone();
+    let key_der = PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(server_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let expected_auth = format!(
+        "basic {}",
+        BASE64_STANDARD
+            .encode(format!("{expected_user}:{expected_pass}"))
+            .to_ascii_lowercase()
+    );
+    let target = expected_target.to_string();
+
+    let handle = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let tls = acceptor.accept(tcp).await.unwrap();
+        let mut reader = BufReader::new(tls);
+        let mut req_line = String::new();
+        reader.read_line(&mut req_line).await.unwrap();
+        assert!(
+            req_line.starts_with(&format!("CONNECT {target} HTTP/1.1")),
+            "unexpected upstream CONNECT line: {req_line}"
+        );
+
+        let mut saw_auth = false;
+        loop {
+            let mut h = String::new();
+            reader.read_line(&mut h).await.unwrap();
+            if h == "\r\n" || h == "\n" {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("proxy-authorization")
+                && v.trim().to_ascii_lowercase() == expected_auth
+            {
+                saw_auth = true;
+            }
+        }
+        assert!(
+            saw_auth,
+            "upstream HTTPS proxy did not receive valid Basic Auth"
+        );
+
+        let mut stream = reader.into_inner();
+        stream
+            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let n = stream.read(&mut buf).await.unwrap();
+        stream.write_all(&buf[..n]).await.unwrap();
+        let _ = stream.shutdown().await;
+    });
+
+    (addr, handle)
+}
+
+#[tokio::test]
+async fn e2e_dedicated_upstream_https_proxy_exit() {
+    let (upstream_addr, upstream_task) =
+        start_mock_upstream_https_proxy("vat-user", "vat-pass", "api.anthropic.com:443").await;
+    let upstream_url = format!(
+        "https://vat-user:vat-pass@127.0.0.1:{}",
+        upstream_addr.port()
+    );
+
+    let srv = spawn_vat_server(
+        &[
+            "--isolation".into(),
+            "process".into(),
+            "--upstream-proxy".into(),
+            upstream_url,
+            "--upstream-proxy-insecure".into(),
+        ],
+        &[],
+    )
+    .await;
+
+    let req = json!({
+        "model": "claude-sonnet-4-5",
+        "messages": [
+            {"role": "user", "content": "EGRESS_PROBE:api.anthropic.com:443"}
+        ]
+    });
+    let resp = http_request(srv.addr, "POST", "/v1/messages", Some(&req.to_string())).await;
+    assert_eq!(resp.status, 200, "body: {}", resp.body);
+    let body: Value = serde_json::from_str(&resp.body).unwrap();
+    let text = body["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("ALLOW=HTTP/1.1 200"), "text={text}");
+    assert!(text.contains("ECHO=opaque-tls-frame"), "text={text}");
+    assert!(text.contains("DENY=HTTP/1.1 403"), "text={text}");
+
+    let health = http_request(srv.addr, "GET", "/healthz", None).await;
+    let hjson: Value = serde_json::from_str(&health.body).unwrap();
+    assert_eq!(hjson["egress"]["allowed_connections"], 1);
+    assert_eq!(hjson["egress"]["denied_connections"], 1);
+    assert_eq!(hjson["egress"]["upstream_forwarded_connections"], 1);
+    assert_eq!(
+        hjson["egress"]["upstream_proxy"],
+        format!("https://vat-user:***@127.0.0.1:{}", upstream_addr.port())
+    );
+
+    upstream_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn e2e_linux_kvm_microvm_full_lifecycle_and_upstream_https_proxy() {
+    let Ok(initrd_path) = std::env::var("VAT_TEST_KVM_INITRD") else {
+        return;
+    };
+    if !vat_core::kvm::linux_kvm_supported() {
+        return;
+    }
+
+    let (upstream_addr, upstream_task) =
+        start_mock_upstream_https_proxy("kvm-user", "kvm-pass", "api.anthropic.com:443").await;
+    let upstream_url = format!(
+        "https://kvm-user:kvm-pass@127.0.0.1:{}",
+        upstream_addr.port()
+    );
+
+    let port = pick_free_port().await;
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let data_dir =
+        std::env::temp_dir().join(format!("vat-kvm-e2e-{}-{}", std::process::id(), port));
+    let _ = std::fs::remove_dir_all(&data_dir);
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let child = Command::new(vat_bin)
+        .args([
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            &data_dir.to_string_lossy(),
+            "--isolation",
+            "linux-kvm",
+            "--kvm-initrd",
+            &initrd_path,
+            "--kvm-mem-mb",
+            "256",
+            "--guest-cmd",
+            "/usr/local/bin/kvm_mock_guest",
+            "--upstream-proxy",
+            &upstream_url,
+            "--upstream-proxy-insecure",
+            "--parallel-settle-ms",
+            "180",
+            "--turn-timeout-ms",
+            "45000",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("spawn vat in linux-kvm mode");
+
+    let srv = VatServerGuard {
+        addr,
+        child,
+        data_dir,
+    };
+
+    for _ in 0..100 {
+        if let Ok(mut s) = TcpStream::connect(srv.addr).await {
+            let _ = s.shutdown().await;
+            let resp = http_request(srv.addr, "GET", "/healthz", None).await;
+            if resp.status == 200 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let tools = json!([
+        {
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+        },
+        {
+            "name": "get_time",
+            "description": "Fetch time",
+            "input_schema": {"type": "object", "properties": {"tz": {"type": "string"}}}
+        }
+    ]);
+
+    // 1. ColdReplay inside real Linux KVM MicroVM -> 2 parallel `vat-oracle` calls across AF_VSOCK
+    let req1 = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are inside a real KVM MicroVM.",
+        "tools": tools,
+        "messages": [{"role": "user", "content": "KVM_FULL_PROBE"}]
+    });
+    let r1 = http_request(srv.addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    assert_eq!(r1.status, 200, "KVM r1 failed: {}", r1.body);
+    assert_eq!(
+        r1.headers.get("x-vat-route").map(String::as_str),
+        Some("cold_replay")
+    );
+    let vat_id_1 = r1.headers.get("x-vat-id").unwrap().clone();
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    assert_eq!(b1["stop_reason"], "tool_use");
+    let tool_blocks = b1["content"].as_array().unwrap();
+    assert_eq!(
+        tool_blocks.len(),
+        2,
+        "expected 2 parallel tool_use blocks: {b1}"
+    );
+
+    let mut id_by_name = HashMap::new();
+    for tb in tool_blocks {
+        id_by_name.insert(
+            tb["name"].as_str().unwrap().to_string(),
+            tb["id"].as_str().unwrap().to_string(),
+        );
+    }
+
+    // 2. Verify QMP `stop` paused the VM, zero external NICs (`["lo"]`), and wait 600ms host wall time
+    let vats_susp = http_request(srv.addr, "GET", "/v1/vats", None).await;
+    let susp_json: Value = serde_json::from_str(&vats_susp.body).unwrap();
+    assert_eq!(susp_json["isolation_mode"], "linux-kvm");
+    assert_eq!(susp_json["vats"][0]["state"], "suspended");
+    assert_eq!(susp_json["vats"][0]["vm"]["status"], "paused");
+    assert_eq!(susp_json["vats"][0]["vm"]["interfaces"], json!(["lo"]));
+    let cid_1 = susp_json["vats"][0]["vm"]["guest_cid"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // 3. WakeSuspended -> QMP `cont` resumes VM and wakes both blocked `vat-oracle` calls
+    let req2 = json!({
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are inside a real KVM MicroVM.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "KVM_FULL_PROBE"},
+            {"role": "assistant", "content": tool_blocks},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": id_by_name["get_weather"], "content": "22C sunny"},
+                    {"type": "tool_result", "tool_use_id": id_by_name["get_time"], "content": "14:00Z"}
+                ]
+            }
+        ]
+    });
+    let r2 = http_request(srv.addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    assert_eq!(r2.status, 200, "KVM r2 failed: {}", r2.body);
+    assert_eq!(
+        r2.headers.get("x-vat-route").map(String::as_str),
+        Some("wake_suspended")
+    );
+    let b2: Value = serde_json::from_str(&r2.body).unwrap();
+    let reply2 = b2["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(
+        reply2.contains("COMBINED[22C sunny|14:00Z]"),
+        "reply2={reply2}"
+    );
+    assert!(reply2.contains("MD=true SCHEMA=true"), "reply2={reply2}");
+    assert!(reply2.contains("IFACES=lo"), "reply2={reply2}");
+    assert!(reply2.contains("DIRECT=BLOCKED:"), "reply2={reply2}");
+
+    // Extract guest monotonic elapsed ms across the 600ms host pause — must prove hardware freeze!
+    let mono_ms: u64 = reply2
+        .split("MONO_MS=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(
+        mono_ms < 450,
+        "expected guest CLOCK_MONOTONIC frozen by QMP stop during 600ms host pause, got {mono_ms}ms ({reply2})"
+    );
+
+    // 4. ResumeIdle -> prove guest -> AF_VSOCK -> Host EgressProxy -> Dedicated Upstream HTTPS Proxy
+    let mut base_after_turn2 = req2["messages"].as_array().unwrap().clone();
+    base_after_turn2.push(json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": reply2}]
+    }));
+
+    let mut msgs_egress = base_after_turn2.clone();
+    msgs_egress.push(json!({"role": "user", "content": "KVM_EGRESS_UPSTREAM_PROBE"}));
+    let req3 = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "You are inside a real KVM MicroVM.",
+        "tools": tools,
+        "messages": msgs_egress
+    });
+    let r3 = http_request(srv.addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
+    assert_eq!(r3.status, 200, "KVM r3 failed: {}", r3.body);
+    assert_eq!(
+        r3.headers.get("x-vat-route").map(String::as_str),
+        Some("resume_idle")
+    );
+    let b3: Value = serde_json::from_str(&r3.body).unwrap();
+    let reply3 = b3["content"][0]["text"].as_str().unwrap();
+    assert!(reply3.contains("ALLOW=HTTP/1.1 200"), "reply3={reply3}");
+    assert!(reply3.contains("ECHO=kvm-opaque-tls"), "reply3={reply3}");
+    assert!(reply3.contains("DENY=HTTP/1.1 403"), "reply3={reply3}");
+
+    // 5. ForkSnapshot -> branch from Turn 2 snapshot into a second independent KVM MicroVM!
+    let mut msgs_branch = base_after_turn2;
+    msgs_branch.push(json!({"role": "user", "content": "ECHO_HISTORY"}));
+    let req4 = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "You are inside a real KVM MicroVM.",
+        "tools": tools,
+        "messages": msgs_branch
+    });
+    let r4 = http_request(srv.addr, "POST", "/v1/messages", Some(&req4.to_string())).await;
+    assert_eq!(r4.status, 200, "KVM r4 failed: {}", r4.body);
+    assert_eq!(
+        r4.headers.get("x-vat-route").map(String::as_str),
+        Some("fork_snapshot")
+    );
+    let vat_id_4 = r4.headers.get("x-vat-id").unwrap();
+    assert_ne!(vat_id_4, &vat_id_1);
+    let b4: Value = serde_json::from_str(&r4.body).unwrap();
+    let reply4 = b4["content"][0]["text"].as_str().unwrap();
+    assert!(reply4.contains("22C sunny"), "fork reply4={reply4}");
+    assert!(
+        !reply4.contains("kvm-opaque-tls"),
+        "fork contaminated: {reply4}"
+    );
+
+    let vats_final = http_request(srv.addr, "GET", "/v1/vats", None).await;
+    let final_json: Value = serde_json::from_str(&vats_final.body).unwrap();
+    assert_eq!(final_json["active_vats"], 2);
+    let cids: Vec<u64> = final_json["vats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["vm"]["guest_cid"].as_u64().unwrap())
+        .collect();
+    assert_ne!(cids[0], cids[1], "forked VM must get its own guest_cid");
+    assert!(cids.contains(&cid_1));
+
+    let health = http_request(srv.addr, "GET", "/healthz", None).await;
+    let hjson: Value = serde_json::from_str(&health.body).unwrap();
+    assert_eq!(hjson["egress"]["allowed_connections"], 1);
+    assert_eq!(hjson["egress"]["denied_connections"], 1);
+    assert_eq!(hjson["egress"]["upstream_forwarded_connections"], 1);
+
+    upstream_task.await.unwrap();
+}

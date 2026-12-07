@@ -15,4 +15,8 @@ tracing-subscriber.workspace = true
 vat-core = { path = "../vat-core" }
 
 [dev-dependencies]
+base64.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
 tower = { version = "0.5", features = ["util"] }

@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+# Builds a minimal Linux KVM MicroVM initramfs for `vat --isolation linux-kvm`.
+#
+# Contents:
+#   - static BusyBox + essential applets
+#   - `vat` binary (multicall for both `vat vm-init` and `/usr/local/bin/vat-oracle`)
+#   - Host kernel vsock + virtio_blk modules (decompressed from .ko.xz/.ko.zst/.ko)
+#   - Optional extra binaries (e.g. a guest agent or test harness) with ldd libs
+#   - Minimal `/init` mounting proc/sys/devtmpfs, loading vsock, bringing up `lo`,
+#     mounting virtiofs `vatfs` at `/vat`, and exec'ing `/bin/vat vm-init`.
+set -euo pipefail
+
+VAT_BIN=""
+OUT_PATH="vat-guest-initramfs.cpio.gz"
+KVER="$(uname -r)"
+EXTRA_BINS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --vat-bin)
+      VAT_BIN="$2"; shift 2 ;;
+    --output|-o)
+      OUT_PATH="$2"; shift 2 ;;
+    --kernel-version)
+      KVER="$2"; shift 2 ;;
+    --extra-bin)
+      EXTRA_BINS+=("$2"); shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 [--vat-bin PATH] [--output PATH] [--kernel-version KVER] [--extra-bin PATH]..."
+      exit 0 ;;
+    *)
+      echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ -z "$VAT_BIN" ]]; then
+  for cand in target/release/vat target/debug/vat "$(command -v vat || true)"; do
+    if [[ -n "$cand" && -x "$cand" ]]; then
+      VAT_BIN="$cand"
+      break
+    fi
+  done
+fi
+
+if [[ -z "$VAT_BIN" || ! -x "$VAT_BIN" ]]; then
+  echo "error: vat binary not found; build first or pass --vat-bin <path>" >&2
+  exit 1
+fi
+
+BUSYBOX_BIN="$(command -v busybox || true)"
+if [[ -z "$BUSYBOX_BIN" ]]; then
+  echo "error: busybox (busybox-static) not installed" >&2
+  exit 1
+fi
+
+STAGE="$(mktemp -d)"
+trap 'rm -rf "$STAGE"' EXIT
+
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,lib,lib64,lib/modules,proc,sys,dev,run/vat,vat,mnt/rootfs,tmp,etc}
+
+# Copy static busybox (and its shared libs if dynamically linked)
+cp "$BUSYBOX_BIN" "$STAGE/bin/busybox"
+chmod 755 "$STAGE/bin/busybox"
+for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail; do
+  ln -sf busybox "$STAGE/bin/$applet"
+done
+
+copy_with_libs() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  cp "$src" "$dst"
+  chmod 755 "$dst"
+  if command -v strip >/dev/null 2>&1; then strip --strip-debug "$dst" 2>/dev/null || true; fi
+  # Copy any shared libraries reported by ldd (no-op for static musl binaries).
+  if command -v ldd >/dev/null 2>&1; then
+    ldd "$src" 2>/dev/null | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
+      if [[ -f "$lib" ]]; then
+        local target="$STAGE$lib"
+        mkdir -p "$(dirname "$target")"
+        cp -L "$lib" "$target"
+      fi
+    done
+  fi
+}
+
+copy_with_libs "$VAT_BIN" "$STAGE/bin/vat"
+ln -sf /bin/vat "$STAGE/usr/local/bin/vat-oracle"
+ln -sf /bin/vat "$STAGE/bin/vat-oracle"
+
+for extra in "${EXTRA_BINS[@]}"; do
+  if [[ ! -x "$extra" ]]; then
+    echo "error: extra binary not executable: $extra" >&2
+    exit 1
+  fi
+  base="$(basename "$extra")"
+  copy_with_libs "$extra" "$STAGE/usr/local/bin/$base"
+done
+
+copy_kmod() {
+  local name="$1"
+  local mod_dir="/lib/modules/$KVER"
+  local found
+  found="$(find "$mod_dir" -type f \( -name "${name}.ko" -o -name "${name}.ko.xz" -o -name "${name}.ko.gz" -o -name "${name}.ko.zst" \) 2>/dev/null | head -n 1 || true)"
+  if [[ -z "$found" ]]; then
+    return 0
+  fi
+  case "$found" in
+    *.ko) cp "$found" "$STAGE/lib/modules/${name}.ko" ;;
+    *.ko.xz) xz -dc "$found" > "$STAGE/lib/modules/${name}.ko" ;;
+    *.ko.gz) gzip -dc "$found" > "$STAGE/lib/modules/${name}.ko" ;;
+    *.ko.zst) zstd -dc "$found" > "$STAGE/lib/modules/${name}.ko" ;;
+  esac
+}
+
+copy_kmod vsock
+copy_kmod vmw_vsock_virtio_transport_common
+copy_kmod vmw_vsock_virtio_transport
+copy_kmod virtio_blk
+
+cat > "$STAGE/etc/passwd" <<'PASSWD'
+root:x:0:0:root:/vat/home:/bin/sh
+PASSWD
+cat > "$STAGE/etc/group" <<'GROUP'
+root:x:0:
+GROUP
+
+cat > "$STAGE/init" <<'INIT'
+#!/bin/sh
+export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /run/vat /vat /mnt/rootfs /tmp
+
+for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk; do
+  if [ -f "/lib/modules/${mod}.ko" ]; then
+    insmod "/lib/modules/${mod}.ko" 2>/dev/null || true
+  fi
+done
+
+ifconfig lo 127.0.0.1 netmask 255.0.0.0 up 2>/dev/null || ip link set lo up 2>/dev/null || true
+
+if ! mount -t virtiofs vatfs /vat; then
+  echo "vat-init: failed to mount virtiofs tag vatfs at /vat" >&2
+  sleep 1
+  poweroff -f
+fi
+
+if [ -b /dev/vda ]; then
+  mount -o ro /dev/vda /mnt/rootfs 2>/dev/null || true
+fi
+
+exec /bin/vat vm-init
+INIT
+chmod 755 "$STAGE/init"
+
+mkdir -p "$(dirname "$OUT_PATH")"
+ABS_OUT="$(cd "$(dirname "$OUT_PATH")" && pwd)/$(basename "$OUT_PATH")"
+(cd "$STAGE" && find . -print0 | cpio --null -ov --format=newc 2>/dev/null | gzip -9 > "$ABS_OUT")
+ls -lh "$ABS_OUT"

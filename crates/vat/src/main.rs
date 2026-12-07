@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 use vat::api::build_app;
-use vat_core::egress::EgressPolicy;
+use vat_core::egress::{EgressPolicy, UpstreamProxyConfig};
+use vat_core::kvm::KvmConfig;
 use vat_core::runtime::{DriverMode, IsolationMode, VatConfig, VatManager};
 
 struct GatewayCli {
@@ -25,9 +26,14 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     let mut egress_allow: Vec<String> = Vec::new();
     let mut egress_allow_private = false;
     let mut enable_egress_proxy = true;
+    let mut upstream_proxy_raw: Option<String> = std::env::var("VAT_UPSTREAM_PROXY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut upstream_proxy_insecure = false;
     let mut parallel_settle_ms: u64 = 80;
     let mut turn_timeout_ms: u64 = 120_000;
     let mut passthrough_env: Vec<String> = Vec::new();
+    let mut kvm = KvmConfig::default();
 
     let mut it = iter.into_iter();
     while let Some(flag) = it.next() {
@@ -61,11 +67,12 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             "--isolation" => {
                 let raw = it
                     .next()
-                    .ok_or("--isolation requires auto|process|linux-userns")?;
+                    .ok_or("--isolation requires auto|linux-kvm|linux-userns|process")?;
                 isolation = match raw.as_str() {
                     "auto" => IsolationMode::Auto,
-                    "process" => IsolationMode::Process,
+                    "linux-kvm" => IsolationMode::LinuxKvm,
                     "linux-userns" => IsolationMode::LinuxUserNs,
+                    "process" => IsolationMode::Process,
                     other => return Err(format!("invalid --isolation value: {other}")),
                 };
             }
@@ -77,6 +84,58 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             }
             "--no-egress" => {
                 enable_egress_proxy = false;
+            }
+            "--upstream-proxy" => {
+                upstream_proxy_raw = Some(
+                    it.next()
+                        .ok_or("--upstream-proxy requires an http(s) URL")?,
+                );
+            }
+            "--upstream-proxy-insecure" => {
+                upstream_proxy_insecure = true;
+            }
+            "--kvm-kernel" => {
+                kvm.kernel_path = Some(PathBuf::from(
+                    it.next().ok_or("--kvm-kernel requires a path")?,
+                ));
+            }
+            "--kvm-initrd" => {
+                kvm.initrd_path = Some(PathBuf::from(
+                    it.next().ok_or("--kvm-initrd requires a path")?,
+                ));
+            }
+            "--kvm-rootfs" => {
+                kvm.rootfs_path = Some(PathBuf::from(
+                    it.next().ok_or("--kvm-rootfs requires a path")?,
+                ));
+            }
+            "--kvm-qemu" => {
+                kvm.qemu_bin = PathBuf::from(it.next().ok_or("--kvm-qemu requires a path")?);
+            }
+            "--kvm-virtiofsd" => {
+                kvm.virtiofsd_bin =
+                    PathBuf::from(it.next().ok_or("--kvm-virtiofsd requires a path")?);
+            }
+            "--kvm-mem-mb" => {
+                let raw = it.next().ok_or("--kvm-mem-mb requires an integer")?;
+                kvm.memory_mb = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --kvm-mem-mb `{raw}`: {e}"))?;
+            }
+            "--kvm-vcpus" => {
+                let raw = it.next().ok_or("--kvm-vcpus requires an integer")?;
+                kvm.vcpus = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --kvm-vcpus `{raw}`: {e}"))?;
+            }
+            "--kvm-boot-timeout-ms" => {
+                let raw = it
+                    .next()
+                    .ok_or("--kvm-boot-timeout-ms requires an integer")?;
+                let ms: u64 = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --kvm-boot-timeout-ms `{raw}`: {e}"))?;
+                kvm.boot_timeout = Duration::from_millis(ms);
             }
             "--parallel-settle-ms" => {
                 let raw = it
@@ -99,19 +158,31 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
         }
     }
 
+    let upstream_proxy = match upstream_proxy_raw {
+        Some(raw) => {
+            let mut cfg = UpstreamProxyConfig::parse(&raw)?;
+            cfg.insecure_skip_verify = upstream_proxy_insecure;
+            Some(cfg)
+        }
+        None => None,
+    };
+
     let egress_policy = if egress_allow.is_empty() {
         EgressPolicy {
             allow_private_ips: egress_allow_private,
+            upstream_proxy,
             ..EgressPolicy::default()
         }
     } else {
         EgressPolicy::with_allowed(egress_allow, egress_allow_private)
+            .with_upstream_proxy(upstream_proxy)
     };
 
     let mut config = VatConfig::new(data_dir, oracle_bin, guest_program);
     config.guest_args = guest_args;
     config.driver_mode = driver_mode;
     config.isolation = isolation;
+    config.kvm = kvm;
     config.egress_policy = egress_policy;
     config.enable_egress_proxy = enable_egress_proxy;
     config.parallel_settle = Duration::from_millis(parallel_settle_ms);
@@ -129,8 +200,6 @@ fn default_oracle_bin() -> PathBuf {
                 return sibling;
             }
         }
-        // Single-binary multicall fallback: `vat` itself serves as `vat-oracle`
-        // when symlinked as `vat-oracle`.
         return exe;
     }
     PathBuf::from("vat-oracle")
@@ -154,6 +223,15 @@ async fn main() -> ExitCode {
     }
     if rest.first().is_some_and(|s| s == "oracle") {
         return vat_core::oracle_client::run_oracle_cli(rest.into_iter().skip(1)).await;
+    }
+    if rest.first().is_some_and(|s| s == "vm-init") {
+        return match vat_core::kvm::run_vm_init().await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("vat vm-init: {msg}");
+                ExitCode::from(1)
+            }
+        };
     }
 
     tracing_subscriber::fmt()
@@ -184,6 +262,7 @@ async fn main() -> ExitCode {
         %bound_addr,
         isolation = manager.effective_isolation().as_str(),
         egress = ?manager.egress_proxy_url(),
+        upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
         "vat gateway listening"
     );
     axum::serve(listener, app).await.expect("serve vat gateway");
@@ -234,5 +313,37 @@ mod tests {
         )));
         assert!(invoked_as_oracle(Some("vat-oracle")));
         assert!(!invoked_as_oracle(Some("/usr/local/bin/vat")));
+    }
+
+    #[test]
+    fn parses_upstream_proxy_and_kvm_flags() {
+        let cli = parse_cli(
+            [
+                "--isolation",
+                "linux-kvm",
+                "--upstream-proxy",
+                "https://u:p@proxy.example:8443",
+                "--kvm-kernel",
+                "/boot/vmlinuz",
+                "--kvm-initrd",
+                "/tmp/initrd.img",
+                "--kvm-mem-mb",
+                "256",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(cli.config.isolation, IsolationMode::LinuxKvm);
+        assert_eq!(cli.config.kvm.memory_mb, 256);
+        assert_eq!(
+            cli.config
+                .egress_policy
+                .upstream_proxy
+                .as_ref()
+                .map(UpstreamProxyConfig::redacted_url)
+                .as_deref(),
+            Some("https://u:***@proxy.example:8443")
+        );
     }
 }
