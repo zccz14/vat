@@ -1,42 +1,71 @@
 # vat
 
-**Brain-in-a-Vat runtime that turns unmodified Agent sessions into a stateless LLM API.**
+**Brain-in-a-Vat runtime** that turns unmodified, stateful Agent CLIs into a stateless LLM API.
 
-`vat` places an unmodified Agent CLI inside a tightly mediated micro-environment (virtual workspace, fail-closed L3/L4 egress, dual time domains, randomized machine identity) and inverts its stateful agent loop into a standard stateless LLM API for downstream consumers.
-
-See [`SOUL.md`](./SOUL.md) for the non-negotiable design commitments.
+Read [`SOUL.md`](./SOUL.md) for the core architectural commitments.
 
 ## Architecture
 
-```text
-Downstream Consumer (standard stateless LLM API: system, tools, messages)
-        │
+```
+Downstream Client (Stateless OpenAI / Anthropic LLM API)
+        │  POST /v1/chat/completions  |  POST /v1/messages
         ▼
-┌────────────────────────────────────────────────────────────────────┐
-│  Host: Vat Orchestrator (crates/vat + crates/vat-core)             │
-│  ├─ Prefix Router     : ResumeIdle / WakeSuspended / Fork / Replay │
-│  ├─ Oracle Broker     : blocks tool calls, converges parallel turn │
-│  ├─ Dual Clock        : pause-compensated monotonic + UTC relax    │
-│  ├─ Virtual Workspace : materializes CLAUDE.md, .oracle/, .jsonl   │
-│  └─ Egress Gate       : L3/L4 fail-closed proxy, zero TLS MITM     │
-└───────┬──────────────────────────┬─────────────────────────────────┘
-        │ virtual workspace / fs   │ vsock / unix socket
-════════╪══════════════════════════╪══════════════════════════════════ Vat Wall
-┌───────▼──────────────────────────▼─────────────────────────────────┐
-│  Guest: Unmodified Agent CLI                                       │
-│  ├─ Reads /workspace/CLAUDE.md and /workspace/.oracle/schemas/     │
-│  ├─ Calls local `vat-oracle` CLI (blocks until host returns result)│
-│  └─ Writes native session transcripts observed directly by host    │
-└────────────────────────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────┐
+│  vat (Host Gateway, Observatory UI & Prefix Router)      │
+│  ├── Prefix Tree Router (Wake / Resume / Fork / Replay)  │
+│  ├── Per-Vat Oracle Socket Server + Parallel Barrier     │
+│  ├── DualClock (pause deduction + idle UTC alignment)    │
+│  ├── Fail-Closed L3/L4 Egress Proxy (zero TLS MITM)      │
+│  └── Local `.jsonl` Transcript Observer & Snapshots      │
+└──────────────────────────┬───────────────────────────────┘
+                           │ OS Boundary (Linux userns / Process)
+                           │ + Virtual Workspace (`CLAUDE.md`, `.oracle/`)
+                           ▼
+┌──────────────────────────────────────────────────────────┐
+│  Unmodified Guest Agent CLI                              │
+│  ├── Discovers downstream system prompt & tools on disk  │
+│  ├── Invokes `vat-oracle --tool ...` (blocks on socket)  │
+│  └── Writes native session transcript `.jsonl` locally   │
+└──────────────────────────────────────────────────────────┘
 ```
 
 ## Workspace Layout
 
-- `crates/vat-core`: Pure domain logic — normalized prefix hashing & routing (`prefix`), Oracle protocol & parallel tool-call barrier (`oracle`), dual time-domain tracker (`clock`), and virtual workspace layout materializer (`fs_layout`).
-- `crates/vat`: Host orchestrator and Axum HTTP gateway binary (`vat`).
-- `crates/vat-oracle`: Minimal blocking CLI placed inside the vat (`vat-oracle`) that bridges tool calls to the host broker over a Unix domain socket / vsock.
+- `crates/vat-core`: Dual time domains (`clock`), normalized prefix-tree router (`prefix`), workspace materialization (`fs_layout`), parallel barrier broker & Unix socket server/client (`oracle`, `oracle_server`, `oracle_client`), fail-closed L3/L4 egress proxy (`egress`), native `.jsonl` transcript observer & cold-replay synthesizer (`transcript`), and orchestration runtime (`runtime`).
+- `crates/vat`: Single-binary HTTP gateway (`POST /v1/chat/completions`, `POST /v1/messages`, `GET /v1/vats`, `GET /healthz`, embedded Observatory Web UI at `GET /`), with multicall `vat-oracle` fallback (`argv[0] == vat-oracle` or `vat oracle ...`).
+- `crates/vat-oracle`: Standalone minimal guest Oracle CLI that blocks on `VAT_ORACLE_SOCKET` / `--socket` until the host delivers the downstream tool result.
 
-## Development
+## Quick Start
+
+```bash
+# Build release binaries
+cargo build --workspace --release --locked
+
+# Start the gateway (serves API + Web Observatory UI at http://127.0.0.1:8787/)
+./target/release/vat \
+  --listen 127.0.0.1:8787 \
+  --guest-cmd claude \
+  --isolation auto
+```
+
+### CLI Options (`vat`)
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--listen <addr>` | `127.0.0.1:8787` | HTTP gateway & Observatory UI bind address |
+| `--data-dir <path>` | `$TMPDIR/vat-runtime` | Root directory for per-vat workspaces & idle snapshots |
+| `--oracle-bin <path>` | sibling `vat-oracle` or self | Oracle binary exposed at `.oracle/bin/vat-oracle` |
+| `--guest-cmd <bin>` | `claude` | Unmodified guest Agent CLI executable |
+| `--guest-arg <arg>` | *(repeatable)* | Extra arguments passed to the guest CLI |
+| `--driver <mode>` | `persistent` | `persistent` (stream-json stdin) or `per-turn` (`-p` + `--resume`) |
+| `--isolation <mode>` | `auto` | `auto`, `process`, or `linux-userns` (`unshare` user+PID ns) |
+| `--egress-allow <h:p>` | Anthropic domains | Repeatable `host:port` allowlist for L3/L4 CONNECT proxy |
+| `--no-egress` | off | Disable the host egress proxy |
+| `--parallel-settle-ms` | `80` | Parallel tool-call barrier settle window (ms) |
+| `--turn-timeout-ms` | `120000` | Maximum turn wait time (ms) |
+| `--passthrough-env <k>` | *(repeatable)* | Explicitly forward selected host env vars into the vat |
+
+## Verification
 
 ```bash
 cargo fmt --check
@@ -44,6 +73,10 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-## License
+Integration tests in `crates/vat/tests/e2e.rs` spawn the real compiled `vat` + `vat-oracle` binaries and verify:
 
-MIT
+1. Full OpenAI `/v1/chat/completions` lifecycle: `ColdReplay` → parallel `vat-oracle` barrier convergence → `DualClock` pause deduction → `WakeSuspended` → idle safe-point snapshot & UTC alignment → `ResumeIdle` → isolated `ForkSnapshot`.
+2. Anthropic `/v1/messages` cold-replay `.jsonl` synthesis and `tool_use` / `tool_result` suspension & wake.
+3. `PerTurn` `--resume` driver mode and volatile `x-anthropic-billing-header` prefix stability.
+4. Fail-closed L3/L4 `EgressProxy` tunneling opaque bytes for allowlisted targets while returning `403` for unlisted destinations.
+5. Linux unprivileged `unshare` user+PID namespace isolation and clean environment enforcement.
