@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -39,7 +39,7 @@ impl OracleSocketServer {
                             Ok((stream, _)) => {
                                 let broker = broker.clone();
                                 tokio::spawn(async move {
-                                    handle_connection(stream, broker).await;
+                                    handle_oracle_stream(stream, broker).await;
                                 });
                             }
                             Err(_) => {
@@ -85,8 +85,13 @@ impl Drop for OracleSocketServer {
     }
 }
 
-async fn handle_connection(stream: UnixStream, broker: OracleBroker) {
-    let (reader, mut writer) = stream.into_split();
+/// Handles one `vat-oracle` RPC connection over any bidirectional byte stream
+/// (host Unix domain socket or KVM `AF_VSOCK` stream).
+pub async fn handle_oracle_stream<S>(stream: S, broker: OracleBroker)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (reader, mut writer) = tokio::io::split(stream);
     let mut line = String::new();
     let read_res = BufReader::new(reader).read_line(&mut line).await;
     let Ok(n) = read_res else {
@@ -134,6 +139,7 @@ mod tests {
     use std::time::Duration;
 
     use serde_json::json;
+    use tokio::net::UnixStream;
     use uuid::Uuid;
 
     use super::*;

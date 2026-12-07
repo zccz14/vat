@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, OnceLock};
@@ -17,6 +17,10 @@ use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
     ToolSpec, materialize_workspace, session_jsonl_path, write_workspace_files,
 };
+use crate::kvm::{
+    GUEST_HOME_DIR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance, VmInfo,
+    linux_kvm_supported,
+};
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
 use crate::oracle_server::OracleSocketServer;
 use crate::prefix::{
@@ -27,20 +31,28 @@ use crate::transcript::{TranscriptCursor, TranscriptEvent, materialize_session_j
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum IsolationMode {
-    /// Uses Linux unprivileged user+PID namespaces when supported, else clean
-    /// process isolation.
+    /// Picks Linux KVM MicroVM when KVM + initrd are available, else Linux
+    /// unprivileged user+PID namespaces, else clean process isolation.
     Auto,
-    /// Portable isolated environment & workspace without OS namespaces.
-    Process,
+    /// Hardware-isolated Linux KVM MicroVM (`-enable-kvm -nic none`, virtiofs,
+    /// virtio-vsock egress/oracle/control, QMP `stop`/`cont` clock freeze).
+    LinuxKvm,
     /// Linux `unshare --user --map-root-user --pid --fork --mount-proc`.
     LinuxUserNs,
+    /// Portable isolated environment & workspace without OS namespaces or KVM.
+    Process,
 }
 
 impl IsolationMode {
-    pub fn resolve(self) -> Self {
+    pub fn resolve(self, kvm_cfg: &KvmConfig) -> Self {
         match self {
             Self::Auto => {
-                if linux_userns_supported() {
+                if linux_kvm_supported()
+                    && kvm_cfg.kernel_path.as_ref().is_some_and(|p| p.exists())
+                    && kvm_cfg.initrd_path.as_ref().is_some_and(|p| p.exists())
+                {
+                    Self::LinuxKvm
+                } else if linux_userns_supported() {
                     Self::LinuxUserNs
                 } else {
                     Self::Process
@@ -53,8 +65,9 @@ impl IsolationMode {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
-            Self::Process => "process",
+            Self::LinuxKvm => "linux-kvm",
             Self::LinuxUserNs => "linux-userns",
+            Self::Process => "process",
         }
     }
 }
@@ -104,6 +117,7 @@ pub struct VatConfig {
     pub guest_args: Vec<String>,
     pub driver_mode: DriverMode,
     pub isolation: IsolationMode,
+    pub kvm: KvmConfig,
     pub egress_policy: EgressPolicy,
     pub enable_egress_proxy: bool,
     pub parallel_settle: Duration,
@@ -120,6 +134,7 @@ impl VatConfig {
             guest_args: Vec::new(),
             driver_mode: DriverMode::Persistent,
             isolation: IsolationMode::Auto,
+            kvm: KvmConfig::default(),
             egress_policy: EgressPolicy::default(),
             enable_egress_proxy: true,
             parallel_settle: Duration::from_millis(80),
@@ -184,6 +199,8 @@ pub struct VatSummary {
     pub history_len: usize,
     pub prefix_hash: Option<String>,
     pub clock: ClockSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm: Option<VmInfo>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,9 +282,15 @@ struct VatInstance {
     workspace_dir: PathBuf,
     home_dir: PathBuf,
     session_file: PathBuf,
+    guest_workspace_dir: PathBuf,
+    guest_home_dir: PathBuf,
+    guest_tmp_dir: PathBuf,
+    guest_session_file: PathBuf,
     clock: DualClock,
     oracle: OracleBroker,
-    _oracle_server: OracleSocketServer,
+    _oracle_server: Option<OracleSocketServer>,
+    kvm: Option<KvmInstance>,
+    kvm_persistent_started: bool,
     cursor: TranscriptCursor,
     state: VatState,
     system_prompt: String,
@@ -296,9 +319,11 @@ enum TurnOutcome {
 
 /// Core Brain-in-a-Vat orchestration engine.
 ///
-/// Manages isolated vat instances, prefix-tree routing, per-vat Oracle Unix
-/// socket servers, local `.jsonl` transcript observation, dual-clock pause/relax
-/// accounting, idle safe-point snapshots, and optional fail-closed L3/L4 egress.
+/// Manages isolated vat instances (Linux KVM MicroVM, Linux userns, or portable
+/// process), prefix-tree routing, per-vat Oracle channels, local `.jsonl`
+/// transcript observation, dual-clock pause/relax accounting (backed by QMP
+/// `stop`/`cont` under KVM), idle safe-point snapshots, and fail-closed L3/L4
+/// egress with optional dedicated upstream HTTP/HTTPS proxy chaining.
 pub struct VatManager {
     config: VatConfig,
     effective_isolation: IsolationMode,
@@ -313,7 +338,14 @@ impl VatManager {
         std::fs::create_dir_all(config.data_dir.join("vats"))?;
         std::fs::create_dir_all(config.data_dir.join("snapshots"))?;
 
-        let effective_isolation = config.isolation.resolve();
+        let effective_isolation = config.isolation.resolve(&config.kvm);
+        if effective_isolation == IsolationMode::LinuxKvm && !linux_kvm_supported() {
+            return Err(RuntimeError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "linux-kvm isolation requested, but /dev/kvm or /dev/vhost-vsock is not accessible rw",
+            )));
+        }
+
         let egress_proxy = if config.enable_egress_proxy {
             let proxy = EgressProxy::bind(
                 "127.0.0.1:0".parse().expect("valid loopback"),
@@ -385,6 +417,7 @@ impl VatManager {
                 history_len: vat.history.len(),
                 prefix_hash: vat.prefix_hash.as_ref().map(|h| h.as_str().to_string()),
                 clock: vat.clock.snapshot(),
+                vm: vat.kvm.as_ref().map(KvmInstance::info),
             });
         }
         vats.sort_by(|a, b| a.vat_id.cmp(&b.vat_id));
@@ -419,7 +452,7 @@ impl VatManager {
         }
     }
 
-    /// Executes a stateless LLM API request through the Brain-in-a-Vat runtime.
+    /// Executes a stateless Anthropic Messages request through the Brain-in-a-Vat runtime.
     pub async fn execute(&self, req: ChatRequest) -> Result<ChatResponse, RuntimeError> {
         if req.messages.is_empty() {
             return Err(RuntimeError::InvalidRequest(
@@ -501,6 +534,11 @@ impl VatManager {
             }
         }
 
+        // Unfreeze KVM vCPUs first (QMP `cont`) so guest processes can immediately receive oracle responses.
+        if let Some(kvm) = vat.kvm.as_mut() {
+            kvm.resume_vm().await?;
+        }
+
         // Resume dual clock and deduct elapsed wait duration from guest monotonic time.
         let now = now_unix_ms();
         vat.clock.advance_host(now);
@@ -551,6 +589,9 @@ impl VatManager {
         let now = now_unix_ms();
         vat.clock.advance_host(now);
         vat.clock.snap_wall_to_host();
+        if let Some(kvm) = vat.kvm.as_mut() {
+            let _ = kvm.sync_wall_clock(now).await;
+        }
         vat.state = VatState::Running;
         vat.history = req.messages.clone();
 
@@ -584,34 +625,39 @@ impl VatManager {
 
         let vat_id = format!("vat_{}", Uuid::new_v4().simple());
         let root_dir = self.config.data_dir.join("vats").join(&vat_id);
-        let workspace_dir = root_dir.join("workspace");
-        let home_dir = root_dir.join("home");
-        let tmp_dir = root_dir.join("tmp");
+        let (workspace_dir, home_dir, tmp_dir, guest_ws, guest_home, guest_tmp) =
+            self.compute_vat_paths(&root_dir);
         std::fs::create_dir_all(&tmp_dir)?;
 
         copy_dir_recursive(&snap_ws, &workspace_dir)?;
         copy_dir_recursive(&snap_home, &home_dir)?;
 
-        // Re-map the native Claude Code session transcript path to the forked
-        // workspace's encoded project directory slug.
-        let new_session_file = session_jsonl_path(&home_dir, &workspace_dir, &snap_session_id);
-        if snap_session_file.exists() {
+        // Map native Claude Code session transcript path using the guest-visible workspace slug.
+        let new_session_file = session_jsonl_path(&home_dir, &guest_ws, &snap_session_id);
+        let guest_session_file = session_jsonl_path(&guest_home, &guest_ws, &snap_session_id);
+        if snap_session_file.exists() && snap_session_file != new_session_file {
             if let Some(parent) = new_session_file.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::copy(&snap_session_file, &new_session_file)?;
         }
 
-        let mut vat = self.create_vat_instance(
-            vat_id.clone(),
-            snap_session_id,
-            root_dir,
-            workspace_dir,
-            home_dir,
-            new_session_file,
-            &req.system_prompt,
-            req.messages.clone(),
-        )?;
+        let mut vat = self
+            .create_vat_instance(
+                vat_id.clone(),
+                snap_session_id,
+                root_dir,
+                workspace_dir,
+                home_dir,
+                new_session_file,
+                guest_ws,
+                guest_home,
+                guest_tmp,
+                guest_session_file,
+                &req.system_prompt,
+                req.messages.clone(),
+            )
+            .await?;
         // Seek past snapshotted transcript lines so we observe only the branched delta.
         vat.cursor.seek_to_end();
 
@@ -644,9 +690,8 @@ impl VatManager {
         let vat_id = format!("vat_{}", Uuid::new_v4().simple());
         let session_id = format!("sess_{}", Uuid::new_v4().simple());
         let root_dir = self.config.data_dir.join("vats").join(&vat_id);
-        let workspace_dir = root_dir.join("workspace");
-        let home_dir = root_dir.join("home");
-        let tmp_dir = root_dir.join("tmp");
+        let (workspace_dir, home_dir, tmp_dir, guest_ws, guest_home, guest_tmp) =
+            self.compute_vat_paths(&root_dir);
         std::fs::create_dir_all(&workspace_dir)?;
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
@@ -655,7 +700,8 @@ impl VatManager {
         let files = materialize_workspace(&req.system_prompt, &req.tools, "vat-oracle");
         write_workspace_files(&workspace_dir, &files)?;
 
-        let session_file = session_jsonl_path(&home_dir, &workspace_dir, &session_id);
+        let session_file = session_jsonl_path(&home_dir, &guest_ws, &session_id);
+        let guest_session_file = session_jsonl_path(&guest_home, &guest_ws, &session_id);
 
         // If the request includes prior turns, synthesize a native `.jsonl`
         // transcript so the unmodified guest loads prior context cleanly (SOUL #7).
@@ -670,19 +716,25 @@ impl VatManager {
         };
 
         if !prior_history.is_empty() {
-            materialize_session_jsonl(&session_file, &session_id, &workspace_dir, prior_history)?;
+            materialize_session_jsonl(&session_file, &session_id, &guest_ws, prior_history)?;
         }
 
-        let mut vat = self.create_vat_instance(
-            vat_id.clone(),
-            session_id,
-            root_dir,
-            workspace_dir,
-            home_dir,
-            session_file,
-            &req.system_prompt,
-            req.messages.clone(),
-        )?;
+        let mut vat = self
+            .create_vat_instance(
+                vat_id.clone(),
+                session_id,
+                root_dir,
+                workspace_dir,
+                home_dir,
+                session_file,
+                guest_ws,
+                guest_home,
+                guest_tmp,
+                guest_session_file,
+                &req.system_prompt,
+                req.messages.clone(),
+            )
+            .await?;
         vat.cursor.seek_to_end();
 
         let vat_arc = Arc::new(Mutex::new(vat));
@@ -701,8 +753,33 @@ impl VatManager {
             .await
     }
 
+    fn compute_vat_paths(
+        &self,
+        root_dir: &Path,
+    ) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+        if self.effective_isolation == IsolationMode::LinuxKvm {
+            let share_dir = root_dir.join("share");
+            let ws = share_dir.join("workspace");
+            let home = share_dir.join("home");
+            let tmp = share_dir.join("tmp");
+            (
+                ws,
+                home,
+                tmp,
+                PathBuf::from(GUEST_WORKSPACE_DIR),
+                PathBuf::from(GUEST_HOME_DIR),
+                PathBuf::from(GUEST_TMP_DIR),
+            )
+        } else {
+            let ws = root_dir.join("workspace");
+            let home = root_dir.join("home");
+            let tmp = root_dir.join("tmp");
+            (ws.clone(), home.clone(), tmp.clone(), ws, home, tmp)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn create_vat_instance(
+    async fn create_vat_instance(
         &self,
         vat_id: String,
         session_id: String,
@@ -710,15 +787,36 @@ impl VatManager {
         workspace_dir: PathBuf,
         home_dir: PathBuf,
         session_file: PathBuf,
+        guest_workspace_dir: PathBuf,
+        guest_home_dir: PathBuf,
+        guest_tmp_dir: PathBuf,
+        guest_session_file: PathBuf,
         system_prompt: &str,
         history: Vec<Message>,
     ) -> Result<VatInstance, RuntimeError> {
-        // Expose `vat-oracle` inside `<workspace>/.oracle/bin/vat-oracle`.
-        install_oracle_bin(&workspace_dir, &self.config.oracle_bin)?;
-
-        let sock_path = root_dir.join("run").join("oracle.sock");
         let oracle = OracleBroker::new();
-        let oracle_server = OracleSocketServer::bind(sock_path, oracle.clone())?;
+
+        let (oracle_server, kvm) = if self.effective_isolation == IsolationMode::LinuxKvm {
+            let run_dir = root_dir.join("run");
+            let share_dir = root_dir.join("share");
+            let egress_handler = self.egress_proxy.as_ref().map(EgressProxy::handler);
+            let vm = KvmInstance::boot(
+                &vat_id,
+                &run_dir,
+                &share_dir,
+                &self.config.kvm,
+                oracle.clone(),
+                egress_handler,
+            )
+            .await?;
+            (None, Some(vm))
+        } else {
+            // Expose `vat-oracle` inside `<workspace>/.oracle/bin/vat-oracle`.
+            install_oracle_bin(&workspace_dir, &self.config.oracle_bin)?;
+            let sock_path = root_dir.join("run").join("oracle.sock");
+            let server = OracleSocketServer::bind(sock_path, oracle.clone())?;
+            (Some(server), None)
+        };
 
         Ok(VatInstance {
             vat_id,
@@ -727,9 +825,15 @@ impl VatManager {
             workspace_dir,
             home_dir,
             session_file: session_file.clone(),
+            guest_workspace_dir,
+            guest_home_dir,
+            guest_tmp_dir,
+            guest_session_file,
             clock: DualClock::new(now_unix_ms()),
             oracle,
             _oracle_server: oracle_server,
+            kvm,
+            kvm_persistent_started: false,
             cursor: TranscriptCursor::new(session_file),
             state: VatState::Running,
             system_prompt: system_prompt.to_string(),
@@ -746,6 +850,10 @@ impl VatManager {
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
+        if vat.kvm.is_some() {
+            return self.dispatch_prompt_kvm(vat, prompt, resume).await;
+        }
+
         match self.config.driver_mode {
             DriverMode::Persistent => {
                 if vat.persistent.is_none() {
@@ -796,6 +904,105 @@ impl VatManager {
         }
     }
 
+    async fn dispatch_prompt_kvm(
+        &self,
+        vat: &mut VatInstance,
+        prompt: &str,
+        resume: bool,
+    ) -> Result<(), RuntimeError> {
+        let mut guest_env = BTreeMap::new();
+        guest_env.insert(
+            "HOME".to_string(),
+            vat.guest_home_dir.to_string_lossy().into_owned(),
+        );
+        guest_env.insert(
+            "TMPDIR".to_string(),
+            vat.guest_tmp_dir.to_string_lossy().into_owned(),
+        );
+        guest_env.insert(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            vat.guest_home_dir
+                .join(".claude")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        guest_env.insert(
+            "PATH".to_string(),
+            "/usr/local/bin:/usr/bin:/bin".to_string(),
+        );
+        guest_env.insert("VAT_ID".to_string(), vat.vat_id.clone());
+        guest_env.insert("VAT_SESSION_ID".to_string(), vat.session_id.clone());
+        guest_env.insert(
+            "VAT_SESSION_FILE".to_string(),
+            vat.guest_session_file.to_string_lossy().into_owned(),
+        );
+        guest_env.insert(
+            "VAT_WORKSPACE".to_string(),
+            vat.guest_workspace_dir.to_string_lossy().into_owned(),
+        );
+        for key in &self.config.passthrough_env {
+            if let Ok(val) = std::env::var(key) {
+                guest_env.insert(key.clone(), val);
+            }
+        }
+
+        let build_args = |per_turn_prompt: Option<&str>| {
+            let mut args = self.config.guest_args.clone();
+            if resume {
+                args.push("--resume".to_string());
+                args.push(vat.session_id.clone());
+            } else {
+                args.push("--session-id".to_string());
+                args.push(vat.session_id.clone());
+            }
+            if let Some(p) = per_turn_prompt {
+                args.push("-p".to_string());
+                args.push(p.to_string());
+            }
+            args
+        };
+
+        let cwd = vat.guest_workspace_dir.to_string_lossy().into_owned();
+        let kvm = vat.kvm.as_mut().expect("kvm instance present");
+
+        match self.config.driver_mode {
+            DriverMode::Persistent => {
+                if !vat.kvm_persistent_started {
+                    kvm.spawn_guest(
+                        self.config.guest_program.clone(),
+                        build_args(None),
+                        cwd,
+                        guest_env,
+                        true,
+                    )
+                    .await?;
+                    vat.kvm_persistent_started = true;
+                }
+                let line = json!({
+                    "type": "user",
+                    "message": {
+                        "role": "user",
+                        "content": prompt,
+                    }
+                })
+                .to_string();
+                kvm.write_stdin_line(line).await?;
+                Ok(())
+            }
+            DriverMode::PerTurn => {
+                kvm.spawn_guest(
+                    self.config.guest_program.clone(),
+                    build_args(Some(prompt)),
+                    cwd,
+                    guest_env,
+                    false,
+                )
+                .await?;
+                Ok(())
+            }
+        }
+    }
+
     fn build_guest_command(
         &self,
         vat: &VatInstance,
@@ -830,7 +1037,7 @@ impl VatManager {
                 c.args(&guest_args);
                 c
             }
-            IsolationMode::Process | IsolationMode::Auto => {
+            IsolationMode::Process | IsolationMode::Auto | IsolationMode::LinuxKvm => {
                 let mut c = Command::new(&self.config.guest_program);
                 c.args(&guest_args);
                 c
@@ -850,11 +1057,14 @@ impl VatManager {
             .env("CLAUDE_CONFIG_DIR", vat.home_dir.join(".claude"))
             .env("PATH", scoped_path)
             .env("VAT_ID", &vat.vat_id)
-            .env("VAT_ORACLE_SOCKET", vat._oracle_server.socket_path())
             .env("VAT_SESSION_ID", &vat.session_id)
             .env("VAT_SESSION_FILE", &vat.session_file)
             .env("VAT_WORKSPACE", &vat.workspace_dir)
             .kill_on_drop(true);
+
+        if let Some(server) = &vat._oracle_server {
+            cmd.env("VAT_ORACLE_SOCKET", server.socket_path());
+        }
 
         if let Some(proxy_url) = self.egress_proxy_url() {
             cmd.env("HTTP_PROXY", &proxy_url)
@@ -901,8 +1111,8 @@ impl VatManager {
                 }
             }
 
-            // Check if guest process exited unexpectedly (or completed in PerTurn mode).
-            if let Some(exit_status) = check_guest_exited(vat)? {
+            // Check if guest process or KVM MicroVM exited unexpectedly (or completed in PerTurn mode).
+            if let Some((exit_status, stderr)) = check_guest_exited(vat).await? {
                 // One final drain of transcript & oracle in case output landed right before exit.
                 for ev in vat.cursor.poll_events()? {
                     if let TranscriptEvent::AssistantFinal { text } = ev {
@@ -918,7 +1128,6 @@ impl VatManager {
                         return Ok(TurnOutcome::OracleCalls(batch));
                     }
                 }
-                let stderr = read_guest_stderr(vat).await;
                 vat.oracle.fail_all_pending("guest exited").await;
                 return Err(RuntimeError::GuestExited {
                     status: exit_status,
@@ -948,8 +1157,11 @@ impl VatManager {
 
         match outcome {
             TurnOutcome::OracleCalls(batch) => {
-                // Pause dual clock while blocked waiting on downstream tool execution (SOUL #6).
+                // Pause dual clock and freeze KVM vCPUs/kvmclock while awaiting downstream tools (SOUL #6).
                 vat.clock.pause();
+                if let Some(kvm) = vat.kvm.as_mut() {
+                    kvm.pause_vm().await?;
+                }
 
                 let tool_calls: Vec<ToolCallSummary> = batch
                     .iter()
@@ -992,6 +1204,9 @@ impl VatManager {
             TurnOutcome::AssistantFinal(text) => {
                 // Idle safe point: align wall clock to host UTC and take clean snapshot (SOUL #6, #8).
                 vat.clock.snap_wall_to_host();
+                if let Some(kvm) = vat.kvm.as_mut() {
+                    let _ = kvm.sync_wall_clock(now).await;
+                }
                 vat.history
                     .push(Message::text(Role::Assistant, text.clone()));
 
@@ -1012,18 +1227,11 @@ impl VatManager {
                 copy_dir_recursive(&vat.workspace_dir, &snap_ws)?;
                 copy_dir_recursive(&vat.home_dir, &snap_home)?;
 
-                let snap_session_file = session_jsonl_path(&snap_home, &snap_ws, &vat.session_id);
-                // Because `snap_ws` has a different encoded path than `vat.workspace_dir`,
-                // keep the exact source relative path under `snap_home`!
-                let preserved_session_file = if snap_session_file.exists() {
-                    snap_session_file
-                } else {
-                    let rel = vat
-                        .session_file
-                        .strip_prefix(&vat.home_dir)
-                        .unwrap_or_else(|_| Path::new(""));
-                    snap_home.join(rel)
-                };
+                let rel = vat
+                    .session_file
+                    .strip_prefix(&vat.home_dir)
+                    .unwrap_or_else(|_| Path::new(""));
+                let preserved_session_file = snap_home.join(rel);
 
                 self.snapshots.write().await.insert(
                     snapshot_id.clone(),
@@ -1128,26 +1336,26 @@ fn spawn_stderr_collector(stderr: Option<tokio::process::ChildStderr>) -> Arc<Mu
     buf
 }
 
-fn check_guest_exited(vat: &mut VatInstance) -> std::io::Result<Option<String>> {
+async fn check_guest_exited(vat: &mut VatInstance) -> std::io::Result<Option<(String, String)>> {
+    if let Some(kvm) = vat.kvm.as_mut() {
+        if let Some(qemu_status) = kvm.try_qemu_exited()? {
+            return Ok(Some((format!("qemu:{qemu_status}"), String::new())));
+        }
+        if let Some((code, stderr)) = kvm.take_guest_exit().await {
+            return Ok(Some((format!("exit code: {code}"), stderr)));
+        }
+    }
     if let Some(persistent) = vat.persistent.as_mut()
         && let Some(status) = persistent.child.try_wait()?
     {
-        return Ok(Some(status.to_string()));
+        let stderr = persistent.stderr_buf.lock().await.clone();
+        return Ok(Some((status.to_string(), stderr)));
     }
     if let Some(per_turn) = vat.per_turn.as_mut()
         && let Some(status) = per_turn.child.try_wait()?
     {
-        return Ok(Some(status.to_string()));
+        let stderr = per_turn.stderr_buf.lock().await.clone();
+        return Ok(Some((status.to_string(), stderr)));
     }
     Ok(None)
-}
-
-async fn read_guest_stderr(vat: &VatInstance) -> String {
-    if let Some(p) = &vat.persistent {
-        return p.stderr_buf.lock().await.clone();
-    }
-    if let Some(p) = &vat.per_turn {
-        return p.stderr_buf.lock().await.clone();
-    }
-    String::new()
 }

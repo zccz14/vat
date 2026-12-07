@@ -27,10 +27,6 @@ jobs:
             os: ubuntu-latest
             use_cross: true
             artifact: vat-linux-arm64
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            use_cross: false
-            artifact: vat-darwin-arm64
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -55,12 +51,13 @@ jobs:
           fi
       - name: Package release archive
         run: |
-          mkdir -p "dist/${{ matrix.artifact }}"
+          mkdir -p "dist/${{ matrix.artifact }}/scripts"
           cp "target/${{ matrix.target }}/release/vat" "dist/${{ matrix.artifact }}/"
           cp "target/${{ matrix.target }}/release/vat-oracle" "dist/${{ matrix.artifact }}/"
+          cp scripts/build-guest-initramfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp README.md SOUL.md LICENSE "dist/${{ matrix.artifact }}/"
           tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
-          shasum -a 256 "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
+          sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

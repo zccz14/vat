@@ -34,8 +34,8 @@
     }
     header h1 { margin: 0; font-size: 18px; letter-spacing: 0.5px; }
     .meta { color: var(--muted); font-size: 12px; }
-    main { max-width: 1200px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
     .card, section {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -43,7 +43,8 @@
       padding: 14px 16px;
     }
     .card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
-    .card .val { font-size: 22px; font-weight: 700; margin-top: 4px; color: var(--accent); }
+    .card .val { font-size: 20px; font-weight: 700; margin-top: 4px; color: var(--accent); word-break: break-all; }
+    .card .sub { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
     section h2 { margin: 0 0 12px; font-size: 14px; color: var(--muted); text-transform: uppercase; }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -52,7 +53,7 @@
       display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
     }
     .badge.idle { background: rgba(63,185,80,.15); color: var(--ok); }
-    .badge.suspended { background: rgba(210,153,34,.18); color: var(--warn); }
+    .badge.suspended, .badge.paused { background: rgba(210,153,34,.18); color: var(--warn); }
     .badge.running { background: rgba(76,201,240,.18); color: var(--accent); }
     textarea, input, button {
       font-family: inherit; font-size: 12px; border-radius: 6px; border: 1px solid var(--border);
@@ -80,16 +81,21 @@
       <div class="card"><div class="label">Active Vats</div><div class="val" id="m-vats">0</div></div>
       <div class="card"><div class="label">Suspended / Pending</div><div class="val" id="m-susp">0 / 0</div></div>
       <div class="card"><div class="label">Idle Snapshots</div><div class="val" id="m-snaps">0</div></div>
-      <div class="card"><div class="label">Egress Allow / Deny</div><div class="val" id="m-egress">-</div></div>
+      <div class="card">
+        <div class="label">Egress Allow / Deny</div>
+        <div class="val" id="m-egress">-</div>
+        <div class="sub" id="m-upstream">direct allowlist</div>
+      </div>
     </div>
 
     <section>
-      <h2>Live Vats &amp; Dual Clock Telemetry</h2>
+      <h2>Live Vats, KVM MicroVM &amp; Dual Clock Telemetry</h2>
       <table>
         <thead>
           <tr>
             <th>Vat ID</th>
             <th>State</th>
+            <th>MicroVM (CID / NICs)</th>
             <th>History</th>
             <th>Guest Monotonic (ms)</th>
             <th>Paused (ms)</th>
@@ -98,7 +104,7 @@
           </tr>
         </thead>
         <tbody id="vats-body">
-          <tr><td colspan="7" class="meta">No live vats yet.</td></tr>
+          <tr><td colspan="8" class="meta">No live vats yet.</td></tr>
         </tbody>
       </table>
     </section>
@@ -149,24 +155,37 @@
         document.getElementById('m-susp').textContent =
           `${data.suspended_vats} / ${data.pending_oracle_calls}`;
         document.getElementById('m-snaps').textContent = data.snapshots_count;
-        document.getElementById('m-egress').textContent = data.egress
-          ? `${data.egress.allowed_connections} / ${data.egress.denied_connections}`
-          : 'disabled';
+        if (data.egress) {
+          document.getElementById('m-egress').textContent =
+            `${data.egress.allowed_connections} / ${data.egress.denied_connections}`;
+          document.getElementById('m-upstream').textContent = data.egress.upstream_proxy
+            ? `upstream: ${data.egress.upstream_proxy} (fwd=${data.egress.upstream_forwarded_connections})`
+            : 'direct allowlist (fail-closed)';
+        } else {
+          document.getElementById('m-egress').textContent = 'disabled';
+          document.getElementById('m-upstream').textContent = 'egress proxy disabled';
+        }
 
         const vb = document.getElementById('vats-body');
         if (!data.vats.length) {
-          vb.innerHTML = '<tr><td colspan="7" class="meta">No live vats yet.</td></tr>';
+          vb.innerHTML = '<tr><td colspan="8" class="meta">No live vats yet.</td></tr>';
         } else {
-          vb.innerHTML = data.vats.map(v => `
+          vb.innerHTML = data.vats.map(v => {
+            const vmCell = v.vm
+              ? `cid=${v.vm.guest_cid} <span class="badge ${v.vm.status}">${v.vm.status}</span> [${(v.vm.interfaces || []).join(',')}]`
+              : '-';
+            return `
             <tr>
               <td>${v.vat_id}</td>
               <td><span class="badge ${v.state}">${v.state}</span></td>
+              <td>${vmCell}</td>
               <td>${v.history_len}</td>
               <td>${v.clock.guest_monotonic_ms}</td>
               <td>${v.clock.accumulated_pause_ms}</td>
               <td>${v.clock.wall_drift_ms}</td>
               <td>${(v.prefix_hash || '').slice(0, 12)}</td>
-            </tr>`).join('');
+            </tr>`;
+          }).join('');
         }
 
         const sb = document.getElementById('snaps-body');
