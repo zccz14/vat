@@ -341,7 +341,6 @@ async fn spawn_vat_server(extra_args: &[String], extra_env: &[(&str, &str)]) -> 
 
     let child = cmd.spawn().expect("spawn real vat binary");
 
-    // Wait until /healthz responds 200 OK.
     for _ in 0..100 {
         if let Ok(mut s) = TcpStream::connect(addr).await {
             let _ = s.shutdown().await;
@@ -360,32 +359,30 @@ async fn spawn_vat_server(extra_args: &[String], extra_env: &[(&str, &str)]) -> 
 }
 
 #[tokio::test]
-async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
+async fn e2e_anthropic_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
     let srv = spawn_vat_server(&["--isolation".into(), "process".into()], &[]).await;
+
+    // Verify removed OpenAI route is not exposed.
+    let removed = http_request(srv.addr, "POST", "/v1/chat/completions", Some("{}")).await;
+    assert_eq!(removed.status, 404);
 
     let tools = json!([
         {
-            "type": "function",
-            "function": {
-                "name": "get_weather",
-                "description": "Fetch weather for a city",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "city": { "type": "string" } },
-                    "required": ["city"]
-                }
+            "name": "get_weather",
+            "description": "Fetch weather for a city",
+            "input_schema": {
+                "type": "object",
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"]
             }
         },
         {
-            "type": "function",
-            "function": {
-                "name": "get_time",
-                "description": "Fetch current time for a timezone",
-                "parameters": {
-                    "type": "object",
-                    "properties": { "tz": { "type": "string" } },
-                    "required": ["tz"]
-                }
+            "name": "get_time",
+            "description": "Fetch current time for a timezone",
+            "input_schema": {
+                "type": "object",
+                "properties": { "tz": { "type": "string" } },
+                "required": ["tz"]
             }
         }
     ]);
@@ -393,19 +390,14 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
     // 1. ColdReplay -> guest discovers CLAUDE.md & schemas, fires 2 parallel `vat-oracle` calls
     let req1 = json!({
         "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are a strict test agent.",
         "tools": tools,
         "messages": [
-            {"role": "system", "content": "You are a strict test agent."},
             {"role": "user", "content": "PARALLEL_TOOLS"}
         ]
     });
-    let r1 = http_request(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req1.to_string()),
-    )
-    .await;
+    let r1 = http_request(srv.addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
     assert_eq!(r1.status, 200, "r1 body: {}", r1.body);
     assert_eq!(
         r1.headers.get("x-vat-route").map(String::as_str),
@@ -414,21 +406,20 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
     let vat_id_1 = r1.headers.get("x-vat-id").expect("x-vat-id").clone();
 
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    assert_eq!(b1["choices"][0]["finish_reason"], "tool_calls");
-    let tool_calls = b1["choices"][0]["message"]["tool_calls"]
-        .as_array()
-        .unwrap();
+    assert_eq!(b1["stop_reason"], "tool_use");
+    let tool_blocks = b1["content"].as_array().unwrap();
     assert_eq!(
-        tool_calls.len(),
+        tool_blocks.len(),
         2,
-        "parallel barrier should converge both tool calls"
+        "parallel barrier should converge both tool_use blocks"
     );
 
     let mut id_by_name = HashMap::new();
-    for tc in tool_calls {
+    for tb in tool_blocks {
+        assert_eq!(tb["type"], "tool_use");
         id_by_name.insert(
-            tc["function"]["name"].as_str().unwrap().to_string(),
-            tc["id"].as_str().unwrap().to_string(),
+            tb["name"].as_str().unwrap().to_string(),
+            tb["id"].as_str().unwrap().to_string(),
         );
     }
     assert!(id_by_name.contains_key("get_weather"));
@@ -451,37 +442,33 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
         "expected pause >= 180ms while suspended, got {paused_ms}ms"
     );
 
-    // 3. WakeSuspended -> deliver both tool results and wake live blocked `vat-oracle` processes
+    // 3. WakeSuspended -> deliver both tool_result blocks and wake live blocked `vat-oracle` processes
     let req2 = json!({
         "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are a strict test agent.",
         "tools": tools,
         "messages": [
-            {"role": "system", "content": "You are a strict test agent."},
             {"role": "user", "content": "PARALLEL_TOOLS"},
+            {"role": "assistant", "content": tool_blocks},
             {
-                "role": "assistant",
-                "content": null,
-                "tool_calls": tool_calls
-            },
-            {
-                "role": "tool",
-                "tool_call_id": id_by_name["get_weather"],
-                "content": "22C sunny"
-            },
-            {
-                "role": "tool",
-                "tool_call_id": id_by_name["get_time"],
-                "content": "14:00Z"
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": id_by_name["get_weather"],
+                        "content": "22C sunny"
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": id_by_name["get_time"],
+                        "content": "14:00Z"
+                    }
+                ]
             }
         ]
     });
-    let r2 = http_request(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req2.to_string()),
-    )
-    .await;
+    let r2 = http_request(srv.addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
     assert_eq!(r2.status, 200, "r2 body: {}", r2.body);
     assert_eq!(
         r2.headers.get("x-vat-route").map(String::as_str),
@@ -493,11 +480,8 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
     );
 
     let b2: Value = serde_json::from_str(&r2.body).unwrap();
-    assert_eq!(b2["choices"][0]["finish_reason"], "stop");
-    let reply2 = b2["choices"][0]["message"]["content"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    assert_eq!(b2["stop_reason"], "end_turn");
+    let reply2 = b2["content"][0]["text"].as_str().unwrap().to_string();
     assert!(reply2.contains("22C sunny"), "reply2={reply2}");
     assert!(reply2.contains("14:00Z"), "reply2={reply2}");
     assert!(reply2.contains("CLAUDE_MD_OK"), "reply2={reply2}");
@@ -520,22 +504,21 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
 
     // 4. ResumeIdle -> linear continuation on the SAME live vat
     let mut base_after_turn2 = req2["messages"].as_array().unwrap().clone();
-    base_after_turn2.push(json!({"role": "assistant", "content": reply2}));
+    base_after_turn2.push(json!({
+        "role": "assistant",
+        "content": [{"type": "text", "text": reply2}]
+    }));
 
     let mut msgs_turn3 = base_after_turn2.clone();
     msgs_turn3.push(json!({"role": "user", "content": "REMEMBER:alpha-secret"}));
     let req3 = json!({
         "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are a strict test agent.",
         "tools": tools,
         "messages": msgs_turn3
     });
-    let r3 = http_request(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req3.to_string()),
-    )
-    .await;
+    let r3 = http_request(srv.addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
     assert_eq!(r3.status, 200, "r3 body: {}", r3.body);
     assert_eq!(
         r3.headers.get("x-vat-route").map(String::as_str),
@@ -546,26 +529,19 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
         Some(vat_id_1.as_str())
     );
     let b3: Value = serde_json::from_str(&r3.body).unwrap();
-    assert_eq!(
-        b3["choices"][0]["message"]["content"],
-        "stored:alpha-secret"
-    );
+    assert_eq!(b3["content"][0]["text"], "stored:alpha-secret");
 
     // 5. ForkSnapshot -> branch from turn 2's idle snapshot (must NOT see alpha-secret!)
     let mut msgs_branch = base_after_turn2;
     msgs_branch.push(json!({"role": "user", "content": "ECHO_HISTORY"}));
     let req4 = json!({
         "model": "claude-sonnet-4-5",
+        "max_tokens": 1024,
+        "system": "You are a strict test agent.",
         "tools": tools,
         "messages": msgs_branch
     });
-    let r4 = http_request(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req4.to_string()),
-    )
-    .await;
+    let r4 = http_request(srv.addr, "POST", "/v1/messages", Some(&req4.to_string())).await;
     assert_eq!(r4.status, 200, "r4 body: {}", r4.body);
     assert_eq!(
         r4.headers.get("x-vat-route").map(String::as_str),
@@ -577,7 +553,7 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
         "fork must create a fresh vat from snapshot"
     );
     let b4: Value = serde_json::from_str(&r4.body).unwrap();
-    let reply4 = b4["choices"][0]["message"]["content"].as_str().unwrap();
+    let reply4 = b4["content"][0]["text"].as_str().unwrap();
     assert!(
         reply4.contains("22C sunny"),
         "fork should retain turn 1-2 history: {reply4}"
@@ -587,17 +563,17 @@ async fn e2e_openai_full_lifecycle_parallel_tools_dual_clock_resume_and_fork() {
         "fork must not be contaminated by turn 3: {reply4}"
     );
 
-    // 6. Verify Observatory Web GUI serves cleanly
+    // 6. Verify Observatory Web GUI serves cleanly and targets /v1/messages
     let ui = http_request(srv.addr, "GET", "/", None).await;
     assert_eq!(ui.status, 200);
     assert!(ui.body.contains("Brain-in-a-Vat Observatory"));
+    assert!(ui.body.contains("/v1/messages"));
 }
 
 #[tokio::test]
-async fn e2e_anthropic_messages_cold_replay_and_tool_roundtrip() {
+async fn e2e_anthropic_cold_replay_and_tool_roundtrip() {
     let srv = spawn_vat_server(&["--isolation".into(), "process".into()], &[]).await;
 
-    // Multi-turn cold history: vat must materialize prior turns into native `.jsonl`
     let req_cold = json!({
         "model": "claude-sonnet-4-5",
         "system": "Be exact.",
@@ -631,7 +607,6 @@ async fn e2e_anthropic_messages_cold_replay_and_tool_roundtrip() {
         "cold replay history missing assistant turn: {text}"
     );
 
-    // Anthropic tool_use -> tool_result suspension & wake
     let tools = json!([{
         "name": "lookup",
         "description": "Lookup key",
@@ -691,26 +666,21 @@ async fn e2e_per_turn_driver_and_volatile_billing_header_stripping() {
     .await;
 
     let tools = json!([{
-        "type": "function",
-        "function": {
-            "name": "lookup",
-            "description": "Lookup",
-            "parameters": {"type": "object", "properties": {"q": {"type": "string"}}}
-        }
+        "name": "lookup",
+        "description": "Lookup",
+        "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
     }]);
 
     let r1 = http_request(
         srv.addr,
         "POST",
-        "/v1/chat/completions",
+        "/v1/messages",
         Some(
             &json!({
                 "model": "claude-sonnet-4-5",
+                "system": "x-anthropic-billing-header: cc_prompt_id=aaa\nPer-turn test.",
                 "tools": tools,
-                "messages": [
-                    {"role": "system", "content": "x-anthropic-billing-header: cc_prompt_id=aaa\nPer-turn test."},
-                    {"role": "user", "content": "SINGLE_TOOL:ping"}
-                ]
+                "messages": [{"role": "user", "content": "SINGLE_TOOL:ping"}]
             })
             .to_string(),
         ),
@@ -718,23 +688,27 @@ async fn e2e_per_turn_driver_and_volatile_billing_header_stripping() {
     .await;
     assert_eq!(r1.status, 200, "r1: {}", r1.body);
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    let tc = &b1["choices"][0]["message"]["tool_calls"][0];
-    let tc_id = tc["id"].as_str().unwrap();
+    let tu = &b1["content"][0];
+    let tu_id = tu["id"].as_str().unwrap();
 
     // Change volatile billing header between turns — must still hit WakeSuspended!
     let r2 = http_request(
         srv.addr,
         "POST",
-        "/v1/chat/completions",
+        "/v1/messages",
         Some(
             &json!({
                 "model": "claude-sonnet-4-5",
+                "system": "x-anthropic-billing-header: cc_prompt_id=bbb\nPer-turn test.",
                 "tools": tools,
                 "messages": [
-                    {"role": "system", "content": "x-anthropic-billing-header: cc_prompt_id=bbb\nPer-turn test."},
                     {"role": "user", "content": "SINGLE_TOOL:ping"},
-                    {"role": "assistant", "content": null, "tool_calls": [tc]},
-                    {"role": "tool", "tool_call_id": tc_id, "content": "PONG"}
+                    {"role": "assistant", "content": [tu]},
+                    {"role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "content": "PONG"
+                    }]}
                 ]
             })
             .to_string(),
@@ -747,7 +721,7 @@ async fn e2e_per_turn_driver_and_volatile_billing_header_stripping() {
         Some("wake_suspended")
     );
     let b2: Value = serde_json::from_str(&r2.body).unwrap();
-    assert_eq!(b2["choices"][0]["message"]["content"], "LOOKUP_RESULT=PONG");
+    assert_eq!(b2["content"][0]["text"], "LOOKUP_RESULT=PONG");
 }
 
 #[tokio::test]
@@ -782,16 +756,10 @@ async fn e2e_fail_closed_egress_proxy_enforced_inside_guest() {
             {"role": "user", "content": format!("EGRESS_PROBE:{allow_target}")}
         ]
     });
-    let resp = http_request(
-        srv.addr,
-        "POST",
-        "/v1/chat/completions",
-        Some(&req.to_string()),
-    )
-    .await;
+    let resp = http_request(srv.addr, "POST", "/v1/messages", Some(&req.to_string())).await;
     assert_eq!(resp.status, 200, "body: {}", resp.body);
     let body: Value = serde_json::from_str(&resp.body).unwrap();
-    let text = body["choices"][0]["message"]["content"].as_str().unwrap();
+    let text = body["content"][0]["text"].as_str().unwrap();
     assert!(text.contains("ALLOW=HTTP/1.1 200"), "text={text}");
     assert!(text.contains("ECHO=opaque-tls-frame"), "text={text}");
     assert!(text.contains("DENY=HTTP/1.1 403"), "text={text}");
@@ -817,18 +785,15 @@ async fn e2e_linux_userns_isolation() {
     .await;
 
     let tools = json!([{
-        "type": "function",
-        "function": {
-            "name": "ping",
-            "description": "Ping inside userns",
-            "parameters": {"type": "object", "properties": {"n": {"type": "integer"}}}
-        }
+        "name": "ping",
+        "description": "Ping inside userns",
+        "input_schema": {"type": "object", "properties": {"n": {"type": "integer"}}}
     }]);
 
     let r1 = http_request(
         srv.addr,
         "POST",
-        "/v1/chat/completions",
+        "/v1/messages",
         Some(
             &json!({
                 "model": "claude-sonnet-4-5",
@@ -841,21 +806,25 @@ async fn e2e_linux_userns_isolation() {
     .await;
     assert_eq!(r1.status, 200, "r1: {}", r1.body);
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    let tc = &b1["choices"][0]["message"]["tool_calls"][0];
-    let tc_id = tc["id"].as_str().unwrap();
+    let tu = &b1["content"][0];
+    let tu_id = tu["id"].as_str().unwrap();
 
     let r2 = http_request(
         srv.addr,
         "POST",
-        "/v1/chat/completions",
+        "/v1/messages",
         Some(
             &json!({
                 "model": "claude-sonnet-4-5",
                 "tools": tools,
                 "messages": [
                     {"role": "user", "content": "ISOLATION_PROBE"},
-                    {"role": "assistant", "content": null, "tool_calls": [tc]},
-                    {"role": "tool", "tool_call_id": tc_id, "content": "NS-PONG"}
+                    {"role": "assistant", "content": [tu]},
+                    {"role": "user", "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": tu_id,
+                        "content": "NS-PONG"
+                    }]}
                 ]
             })
             .to_string(),
@@ -864,7 +833,7 @@ async fn e2e_linux_userns_isolation() {
     .await;
     assert_eq!(r2.status, 200, "r2: {}", r2.body);
     let b2: Value = serde_json::from_str(&r2.body).unwrap();
-    let text = b2["choices"][0]["message"]["content"].as_str().unwrap();
+    let text = b2["content"][0]["text"].as_str().unwrap();
     assert!(
         text.contains("EUID=0"),
         "guest should run mapped as uid 0 in userns: {text}"

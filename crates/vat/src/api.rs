@@ -28,7 +28,6 @@ pub fn build_app(manager: Arc<VatManager>) -> Router {
         .route("/", get(index_ui))
         .route("/healthz", get(healthz))
         .route("/v1/vats", get(list_vats))
-        .route("/v1/chat/completions", post(openai_chat_completions))
         .route("/v1/messages", post(anthropic_messages))
         .with_state(state)
 }
@@ -64,239 +63,6 @@ async fn list_vats(State(state): State<AppState>) -> Json<RuntimeOverview> {
 }
 
 // ---------------------------------------------------------------------------
-// OpenAI Chat Completions (/v1/chat/completions)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Deserialize)]
-struct OpenAiRequest {
-    #[serde(default = "default_model")]
-    model: String,
-    messages: Vec<OpenAiMessage>,
-    #[serde(default)]
-    tools: Vec<OpenAiTool>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiMessage {
-    role: String,
-    #[serde(default)]
-    content: Value,
-    #[serde(default)]
-    tool_call_id: Option<String>,
-    #[serde(default)]
-    tool_calls: Vec<OpenAiToolCall>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct OpenAiToolCall {
-    id: String,
-    #[serde(rename = "type", default = "default_function_type")]
-    call_type: String,
-    function: OpenAiFunctionCall,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-struct OpenAiFunctionCall {
-    name: String,
-    arguments: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiTool {
-    #[serde(default)]
-    function: Option<OpenAiFunctionDef>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    parameters: Option<Value>,
-}
-
-#[derive(Debug, Deserialize)]
-struct OpenAiFunctionDef {
-    name: String,
-    #[serde(default)]
-    description: String,
-    #[serde(default = "default_schema")]
-    parameters: Value,
-}
-
-fn default_model() -> String {
-    "claude-sonnet-4-5".to_string()
-}
-
-fn default_function_type() -> String {
-    "function".to_string()
-}
-
-fn default_schema() -> Value {
-    json!({"type": "object", "properties": {}})
-}
-
-async fn openai_chat_completions(
-    State(state): State<AppState>,
-    Json(req): Json<OpenAiRequest>,
-) -> Response {
-    let mut system_parts = Vec::new();
-    let mut messages = Vec::new();
-
-    for m in req.messages {
-        let content_text = extract_openai_content(&m.content);
-        match m.role.as_str() {
-            "system" | "developer" => {
-                if !content_text.is_empty() {
-                    system_parts.push(content_text);
-                }
-            }
-            "user" => {
-                messages.push(Message::text(Role::User, content_text));
-            }
-            "assistant" => {
-                let tool_calls = m
-                    .tool_calls
-                    .into_iter()
-                    .map(|tc| ToolCallSummary {
-                        id: tc.id,
-                        name: tc.function.name,
-                        arguments: tc.function.arguments,
-                    })
-                    .collect();
-                messages.push(Message {
-                    role: Role::Assistant,
-                    content: content_text,
-                    tool_call_id: None,
-                    tool_calls,
-                });
-            }
-            "tool" => {
-                messages.push(Message {
-                    role: Role::Tool,
-                    content: content_text,
-                    tool_call_id: m.tool_call_id,
-                    tool_calls: Vec::new(),
-                });
-            }
-            other => {
-                return error_response(
-                    StatusCode::BAD_REQUEST,
-                    format!("unsupported message role: {other}"),
-                );
-            }
-        }
-    }
-
-    let tools: Vec<ToolSpec> = req
-        .tools
-        .into_iter()
-        .filter_map(|t| {
-            if let Some(f) = t.function {
-                Some(ToolSpec {
-                    name: f.name,
-                    description: f.description,
-                    input_schema: f.parameters,
-                })
-            } else {
-                t.name.map(|name| ToolSpec {
-                    name,
-                    description: t.description.unwrap_or_default(),
-                    input_schema: t.parameters.unwrap_or_else(default_schema),
-                })
-            }
-        })
-        .collect();
-
-    let chat_req = ChatRequest {
-        model: req.model,
-        system_prompt: system_parts.join("\n\n"),
-        tools,
-        messages,
-    };
-
-    match state.manager.execute(chat_req).await {
-        Ok(resp) => {
-            let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
-            let created = now_unix_ms() / 1000;
-            let (finish_reason, message_json) = match resp.finish_reason {
-                FinishReason::Stop => (
-                    "stop",
-                    json!({
-                        "role": "assistant",
-                        "content": resp.content,
-                    }),
-                ),
-                FinishReason::ToolCalls => {
-                    let calls: Vec<OpenAiToolCall> = resp
-                        .tool_calls
-                        .into_iter()
-                        .map(|tc| OpenAiToolCall {
-                            id: tc.id,
-                            call_type: "function".to_string(),
-                            function: OpenAiFunctionCall {
-                                name: tc.name,
-                                arguments: tc.arguments,
-                            },
-                        })
-                        .collect();
-                    (
-                        "tool_calls",
-                        json!({
-                            "role": "assistant",
-                            "content": Value::Null,
-                            "tool_calls": calls,
-                        }),
-                    )
-                }
-            };
-
-            let body = json!({
-                "id": format!("chatcmpl-vat-{created}-{seq}"),
-                "object": "chat.completion",
-                "created": created,
-                "model": resp.model,
-                "choices": [{
-                    "index": 0,
-                    "message": message_json,
-                    "finish_reason": finish_reason,
-                }],
-            });
-
-            let mut headers = HeaderMap::new();
-            if let Ok(v) = HeaderValue::from_str(resp.route.as_str()) {
-                headers.insert("x-vat-route", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&resp.vat_id) {
-                headers.insert("x-vat-id", v);
-            }
-            if let Ok(v) = HeaderValue::from_str(&resp.session_id) {
-                headers.insert("x-vat-session-id", v);
-            }
-            (StatusCode::OK, headers, Json(body)).into_response()
-        }
-        Err(err) => runtime_error_response(err),
-    }
-}
-
-fn extract_openai_content(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| {
-                if p.get("type").and_then(Value::as_str) == Some("text") {
-                    p.get("text").and_then(Value::as_str)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n"),
-        Value::Null => String::new(),
-        other => other.to_string(),
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Anthropic Messages (/v1/messages)
 // ---------------------------------------------------------------------------
 
@@ -324,6 +90,14 @@ struct AnthropicTool {
     description: String,
     #[serde(default = "default_schema")]
     input_schema: Value,
+}
+
+fn default_model() -> String {
+    "claude-sonnet-4-5".to_string()
+}
+
+fn default_schema() -> Value {
+    json!({"type": "object", "properties": {}})
 }
 
 async fn anthropic_messages(
@@ -420,9 +194,10 @@ async fn anthropic_messages(
                 other => messages.push(Message::text(Role::Assistant, other.to_string())),
             },
             other => {
-                return error_response(
+                return anthropic_error_response(
                     StatusCode::BAD_REQUEST,
-                    format!("unsupported anthropic role: {other}"),
+                    "invalid_request_error",
+                    format!("unsupported message role: {other}"),
                 );
             }
         }
@@ -522,25 +297,28 @@ fn extract_anthropic_text(v: &Value) -> String {
 }
 
 fn runtime_error_response(err: RuntimeError) -> Response {
-    let status = match &err {
-        RuntimeError::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-        RuntimeError::VatNotFound(_) | RuntimeError::SnapshotNotFound(_) => StatusCode::NOT_FOUND,
-        RuntimeError::InvalidState(_, _) => StatusCode::CONFLICT,
-        RuntimeError::TurnTimeout(_) => StatusCode::GATEWAY_TIMEOUT,
+    let (status, error_type) = match &err {
+        RuntimeError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        RuntimeError::VatNotFound(_) | RuntimeError::SnapshotNotFound(_) => {
+            (StatusCode::NOT_FOUND, "not_found_error")
+        }
+        RuntimeError::InvalidState(_, _) => (StatusCode::CONFLICT, "invalid_request_error"),
+        RuntimeError::TurnTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout_error"),
         RuntimeError::GuestExited { .. } | RuntimeError::Oracle(_) | RuntimeError::Io(_) => {
-            StatusCode::INTERNAL_SERVER_ERROR
+            (StatusCode::INTERNAL_SERVER_ERROR, "api_error")
         }
     };
-    error_response(status, err.to_string())
+    anthropic_error_response(status, error_type, err.to_string())
 }
 
-fn error_response(status: StatusCode, message: String) -> Response {
+fn anthropic_error_response(status: StatusCode, error_type: &str, message: String) -> Response {
     (
         status,
         Json(json!({
+            "type": "error",
             "error": {
+                "type": error_type,
                 "message": message,
-                "type": "vat_error",
             }
         })),
     )
