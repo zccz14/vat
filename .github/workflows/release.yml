@@ -28,7 +28,7 @@ jobs:
             use_cross: true
             artifact: vat-linux-arm64
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             use_cross: false
             artifact: vat-darwin-arm64
     runs-on: ${{ matrix.os }}
