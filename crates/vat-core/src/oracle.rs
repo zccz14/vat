@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 use uuid::Uuid;
 
 /// Wire request sent from the guest `vat-oracle` CLI to the host broker over
@@ -55,9 +56,19 @@ struct BrokerState {
 /// Host-side coroutine broker that blocks guest tool calls and converges
 /// parallel calls in a single model turn before handing them to the downstream
 /// LLM API caller.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct OracleBroker {
     inner: Arc<Mutex<BrokerState>>,
+    arrived: Arc<Notify>,
+}
+
+impl Default for OracleBroker {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(BrokerState::default())),
+            arrived: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl Default for BrokerState {
@@ -95,6 +106,85 @@ impl OracleBroker {
         rx
     }
 
+    /// Waits until at least one Oracle tool call has arrived, then converges
+    /// any additional parallel calls arriving within `settle_window` (or
+    /// immediately once `expected_hint` calls are buffered).
+    pub async fn wait_and_drain_batch(
+        &self,
+        settle_window: Duration,
+        expected_hint: Option<usize>,
+    ) -> Vec<ToolCallRequest> {
+        loop {
+            let notified = self.arrived.notified();
+            {
+                let state = self.inner.lock().await;
+                if !state.incoming.is_empty() {
+                    break;
+                }
+            }
+            notified.await;
+        }
+
+        if let Some(expected) = expected_hint.filter(|&n| n > 1) {
+            let deadline = tokio::time::Instant::now() + settle_window;
+            loop {
+                let notified = self.arrived.notified();
+                {
+                    let mut state = self.inner.lock().await;
+                    if state.incoming.len() >= expected {
+                        return std::mem::take(&mut state.incoming);
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let _ = tokio::time::timeout(deadline - now, notified).await;
+            }
+        } else if !settle_window.is_zero() {
+            tokio::time::sleep(settle_window).await;
+        }
+
+        let mut state = self.inner.lock().await;
+        std::mem::take(&mut state.incoming)
+    }
+
+    /// Non-blocking check for whether any unconsumed Oracle call is buffered.
+    pub async fn has_incoming(&self) -> bool {
+        !self.inner.lock().await.incoming.is_empty()
+    }
+
+    /// Drains any buffered incoming calls after waiting `settle_window` so
+    /// sibling parallel calls launched in the same model turn converge.
+    pub async fn drain_converged_batch(
+        &self,
+        settle_window: Duration,
+        expected_hint: Option<usize>,
+    ) -> Vec<ToolCallRequest> {
+        if let Some(expected) = expected_hint.filter(|&n| n > 1) {
+            let deadline = tokio::time::Instant::now() + settle_window;
+            loop {
+                let notified = self.arrived.notified();
+                {
+                    let mut state = self.inner.lock().await;
+                    if state.incoming.len() >= expected {
+                        return std::mem::take(&mut state.incoming);
+                    }
+                }
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let _ = tokio::time::timeout(deadline - now, notified).await;
+            }
+        } else if !settle_window.is_zero() {
+            tokio::time::sleep(settle_window).await;
+        }
+
+        let mut state = self.inner.lock().await;
+        std::mem::take(&mut state.incoming)
+    }
+
     /// Called when a guest `vat-oracle` process invokes a tool. Blocks until
     /// the host delivers the matching `ToolCallResult` via `complete_call`.
     pub async fn invoke(&self, req: ToolCallRequest) -> Result<ToolCallResult, OracleError> {
@@ -113,6 +203,7 @@ impl OracleBroker {
                 let _ = waiter.send(batch);
             }
         }
+        self.arrived.notify_waiters();
 
         rx.await.map_err(|_| OracleError::BrokerClosed(call_id))
     }
@@ -132,8 +223,29 @@ impl OracleBroker {
             .map_err(|_| OracleError::CallerGone(call_id))
     }
 
+    /// Fails all currently blocked Oracle calls (used on vat teardown/error).
+    pub async fn fail_all_pending(&self, reason: &str) {
+        let mut state = self.inner.lock().await;
+        for (call_id, tx) in state.pending.drain() {
+            let _ = tx.send(ToolCallResult {
+                call_id,
+                output: reason.to_string(),
+                is_error: true,
+            });
+        }
+        state.incoming.clear();
+        state.turn_waiter = None;
+    }
+
     pub async fn pending_count(&self) -> usize {
         self.inner.lock().await.pending.len()
+    }
+
+    pub async fn pending_ids(&self) -> Vec<String> {
+        let state = self.inner.lock().await;
+        let mut ids: Vec<String> = state.pending.keys().cloned().collect();
+        ids.sort();
+        ids
     }
 }
 
@@ -194,5 +306,37 @@ mod tests {
         assert_eq!(r1.output, "contents-a");
         assert_eq!(r2.output, "contents-b");
         assert_eq!(broker.pending_count().await, 0);
+    }
+
+    #[tokio::test]
+    async fn wait_and_drain_batch_converges_concurrent_calls() {
+        let broker = OracleBroker::new();
+        let b1 = broker.clone();
+        let b2 = broker.clone();
+        let h1 =
+            tokio::spawn(
+                async move { b1.invoke(ToolCallRequest::new("t1", json!({"x": 1}))).await },
+            );
+        let h2 = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            b2.invoke(ToolCallRequest::new("t2", json!({"x": 2}))).await
+        });
+
+        let batch = broker
+            .wait_and_drain_batch(Duration::from_millis(150), Some(2))
+            .await;
+        assert_eq!(batch.len(), 2);
+        for req in batch {
+            broker
+                .complete_call(ToolCallResult {
+                    call_id: req.call_id,
+                    output: format!("done:{}", req.tool),
+                    is_error: false,
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(h1.await.unwrap().unwrap().output, "done:t1");
+        assert_eq!(h2.await.unwrap().unwrap().output, "done:t2");
     }
 }

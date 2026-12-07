@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,48 @@ pub fn materialize_workspace(
     files
 }
 
+/// Writes materialized workspace files (`CLAUDE.md` and `.oracle/schemas/*.json`)
+/// into `workspace_dir`, creating parent directories as needed.
+pub fn write_workspace_files(
+    workspace_dir: &Path,
+    files: &BTreeMap<String, String>,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(workspace_dir)?;
+    for (rel_path, content) in files {
+        let full_path = workspace_dir.join(rel_path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(full_path, content)?;
+    }
+    Ok(())
+}
+
+/// Encodes a workspace path into Claude Code's native `.claude/projects/<dir>`
+/// directory slug (replacing path separators and non-alphanumeric chars with `-`).
+pub fn encode_claude_project_dir(workspace_dir: &Path) -> String {
+    let raw = workspace_dir.to_string_lossy();
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
+}
+
+/// Resolves the native Claude Code session transcript `.jsonl` path inside an
+/// isolated vat home directory.
+pub fn session_jsonl_path(home_dir: &Path, workspace_dir: &Path, session_id: &str) -> PathBuf {
+    home_dir
+        .join(".claude")
+        .join("projects")
+        .join(encode_claude_project_dir(workspace_dir))
+        .join(format!("{session_id}.jsonl"))
+}
+
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -93,5 +136,16 @@ mod tests {
             .get(".oracle/schemas/fs_read.json")
             .expect("sanitized schema file present");
         assert!(schema.contains("\"required\""));
+    }
+
+    #[test]
+    fn encodes_claude_project_dir_and_session_path() {
+        let home = Path::new("/tmp/vat/home");
+        let ws = Path::new("/tmp/vat/workspace");
+        assert_eq!(encode_claude_project_dir(ws), "-tmp-vat-workspace");
+        assert_eq!(
+            session_jsonl_path(home, ws, "sess-123"),
+            PathBuf::from("/tmp/vat/home/.claude/projects/-tmp-vat-workspace/sess-123.jsonl")
+        );
     }
 }

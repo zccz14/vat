@@ -1,4 +1,26 @@
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+/// Returns the current host wall-clock timestamp in Unix milliseconds.
+pub fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
+        .unwrap_or(0)
+}
+
+/// Serializable snapshot of a vat's dual-time-domain state for telemetry and
+/// verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClockSnapshot {
+    pub host_now_ms: i64,
+    pub guest_monotonic_ms: u64,
+    pub guest_wall_ms: i64,
+    pub wall_drift_ms: i64,
+    pub accumulated_pause_ms: u64,
+    pub is_paused: bool,
+}
 
 /// Tracks dual time domains for a Brain-in-a-Vat session:
 /// - Guest monotonic time excludes host-controlled pause intervals so blocked
@@ -72,6 +94,16 @@ impl DualClock {
         self.guest_wall_ms() - self.host_now_ms
     }
 
+    /// Total milliseconds deducted across completed pause intervals (plus any
+    /// active pause elapsed so far).
+    pub fn accumulated_pause_ms(&self) -> u64 {
+        let active_ms = self
+            .paused_at_ms
+            .map(|started| (self.host_now_ms - started).max(0) as u64)
+            .unwrap_or(0);
+        self.accumulated_pause_ms.saturating_add(active_ms)
+    }
+
     /// Relaxes guest wall clock toward host UTC at an idle safe point, stepping
     /// by at most `max_step` so the guest never sees an abrupt jump unless
     /// requested.
@@ -94,6 +126,18 @@ impl DualClock {
             self.wall_offset_ms = 0;
         }
     }
+
+    /// Captures a serializable telemetry snapshot of the clock.
+    pub fn snapshot(&self) -> ClockSnapshot {
+        ClockSnapshot {
+            host_now_ms: self.host_now_ms,
+            guest_monotonic_ms: self.guest_monotonic().as_millis().min(u64::MAX as u128) as u64,
+            guest_wall_ms: self.guest_wall_ms(),
+            wall_drift_ms: self.wall_drift_ms(),
+            accumulated_pause_ms: self.accumulated_pause_ms(),
+            is_paused: self.is_paused(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -109,6 +153,7 @@ mod tests {
         clock.pause();
         clock.advance_host(61_500);
         assert_eq!(clock.guest_monotonic(), Duration::from_millis(500));
+        assert_eq!(clock.accumulated_pause_ms(), 60_000);
 
         let paused = clock.resume();
         assert_eq!(paused, Duration::from_secs(60));

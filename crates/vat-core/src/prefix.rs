@@ -21,12 +21,41 @@ pub enum Role {
     Tool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallSummary {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallSummary>,
+}
+
+impl Message {
+    pub fn text(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn tool_result(tool_call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_call_id: Some(tool_call_id.into()),
+            tool_calls: Vec::new(),
+        }
+    }
 }
 
 /// Computes a deterministic hash over a normalized conversation prefix.
@@ -65,6 +94,18 @@ pub fn compute_prefix_hash(
         }
         hasher.update(b":");
         hasher.update(strip_volatile_headers(&msg.content).as_bytes());
+        if !msg.tool_calls.is_empty() {
+            hasher.update(b":tc[");
+            for tc in &msg.tool_calls {
+                hasher.update(tc.id.as_bytes());
+                hasher.update(b"=");
+                hasher.update(tc.name.as_bytes());
+                hasher.update(b"(");
+                hasher.update(canonicalize_json_str(&tc.arguments).as_bytes());
+                hasher.update(b");");
+            }
+            hasher.update(b"]");
+        }
         hasher.update(b"\0");
     }
 
@@ -75,6 +116,45 @@ pub fn compute_prefix_hash(
         let _ = write!(&mut hex, "{b:02x}");
     }
     PrefixHash(hex)
+}
+
+fn canonicalize_json_str(raw: &str) -> String {
+    match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(v) => canonicalize_json_value(&v),
+        Err(_) => raw.trim().to_string(),
+    }
+}
+
+fn canonicalize_json_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            let mut out = String::from("{");
+            for (idx, k) in keys.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                let _ = serde_json::to_string(k).map(|s| out.push_str(&s));
+                out.push(':');
+                out.push_str(&canonicalize_json_value(&map[*k]));
+            }
+            out.push('}');
+            out
+        }
+        serde_json::Value::Array(arr) => {
+            let mut out = String::from("[");
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(&canonicalize_json_value(item));
+            }
+            out.push(']');
+            out
+        }
+        other => other.to_string(),
+    }
 }
 
 fn strip_volatile_headers(input: &str) -> String {
@@ -115,13 +195,15 @@ impl PrefixRouter {
     }
 
     pub fn register_suspended(&mut self, prefix: PrefixHash, vat_id: impl Into<String>) {
-        self.idle.remove(&prefix);
-        self.suspended.insert(prefix, vat_id.into());
+        let vat_id = vat_id.into();
+        self.remove_vat(&vat_id);
+        self.suspended.insert(prefix, vat_id);
     }
 
     pub fn register_idle(&mut self, prefix: PrefixHash, vat_id: impl Into<String>) {
-        self.suspended.remove(&prefix);
-        self.idle.insert(prefix, vat_id.into());
+        let vat_id = vat_id.into();
+        self.remove_vat(&vat_id);
+        self.idle.insert(prefix, vat_id);
     }
 
     pub fn register_snapshot(&mut self, prefix: PrefixHash, snapshot_id: impl Into<String>) {
@@ -131,6 +213,18 @@ impl PrefixRouter {
     pub fn remove_vat(&mut self, vat_id: &str) {
         self.suspended.retain(|_, v| v != vat_id);
         self.idle.retain(|_, v| v != vat_id);
+    }
+
+    pub fn suspended_count(&self) -> usize {
+        self.suspended.len()
+    }
+
+    pub fn idle_count(&self) -> usize {
+        self.idle.len()
+    }
+
+    pub fn snapshot_count(&self) -> usize {
+        self.snapshots.len()
     }
 
     /// Routes an incoming stateless LLM API request by searching longest
@@ -164,7 +258,7 @@ impl PrefixRouter {
                 };
             }
 
-            if let Some(snapshot_id) = self.snapshots.get(&prefix_hash) {
+            if !trailing_is_tool && let Some(snapshot_id) = self.snapshots.get(&prefix_hash) {
                 return RouteDecision::ForkSnapshot {
                     snapshot_id: snapshot_id.clone(),
                     delta_start: cut,
@@ -181,11 +275,7 @@ mod tests {
     use super::*;
 
     fn msg(role: Role, content: &str) -> Message {
-        Message {
-            role,
-            content: content.to_string(),
-            tool_call_id: None,
-        }
+        Message::text(role, content)
     }
 
     #[test]
@@ -205,22 +295,55 @@ mod tests {
     }
 
     #[test]
+    fn tool_call_arguments_are_canonicalized_in_prefix_hash() {
+        let m1 = Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: vec![ToolCallSummary {
+                id: "call_1".to_string(),
+                name: "calc".to_string(),
+                arguments: r#"{"b": 2, "a": 1}"#.to_string(),
+            }],
+        };
+        let m2 = Message {
+            role: Role::Assistant,
+            content: String::new(),
+            tool_call_id: None,
+            tool_calls: vec![ToolCallSummary {
+                id: "call_1".to_string(),
+                name: "calc".to_string(),
+                arguments: r#"{"a":1,"b":2}"#.to_string(),
+            }],
+        };
+        assert_eq!(
+            compute_prefix_hash("sys", &[], &[m1]),
+            compute_prefix_hash("sys", &[], &[m2])
+        );
+    }
+
+    #[test]
     fn routes_tool_results_to_suspended_vat() {
         let mut router = PrefixRouter::new();
         let tools = vec!["search".to_string()];
         let before_tool = vec![
             msg(Role::User, "find rust fuse"),
-            msg(Role::Assistant, "calling search"),
+            Message {
+                role: Role::Assistant,
+                content: String::new(),
+                tool_call_id: None,
+                tool_calls: vec![ToolCallSummary {
+                    id: "call_1".to_string(),
+                    name: "search".to_string(),
+                    arguments: r#"{"q":"rust fuse"}"#.to_string(),
+                }],
+            },
         ];
         let hash = compute_prefix_hash("sys", &tools, &before_tool);
         router.register_suspended(hash, "vat-1");
 
         let mut next = before_tool;
-        next.push(Message {
-            role: Role::Tool,
-            content: "result".to_string(),
-            tool_call_id: Some("call_1".to_string()),
-        });
+        next.push(Message::tool_result("call_1", "result"));
 
         assert_eq!(
             router.route("sys", &tools, &next),
@@ -246,6 +369,32 @@ mod tests {
             router.route("sys", &tools, &branched),
             RouteDecision::ForkSnapshot {
                 snapshot_id: "snap-turn-1".to_string(),
+                delta_start: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn advancing_idle_vat_preserves_older_snapshot_for_forking() {
+        let mut router = PrefixRouter::new();
+        let tools = vec!["bash".to_string()];
+        let turn1 = vec![msg(Role::User, "u1"), msg(Role::Assistant, "a1")];
+        let h1 = compute_prefix_hash("sys", &tools, &turn1);
+        router.register_idle(h1.clone(), "vat-1");
+        router.register_snapshot(h1, "snap-1");
+
+        let mut turn2 = turn1.clone();
+        turn2.push(msg(Role::User, "u2"));
+        turn2.push(msg(Role::Assistant, "a2"));
+        let h2 = compute_prefix_hash("sys", &tools, &turn2);
+        router.register_idle(h2, "vat-1");
+
+        let mut branch = turn1;
+        branch.push(msg(Role::User, "u2-alt"));
+        assert_eq!(
+            router.route("sys", &tools, &branch),
+            RouteDecision::ForkSnapshot {
+                snapshot_id: "snap-1".to_string(),
                 delta_start: 2,
             }
         );
