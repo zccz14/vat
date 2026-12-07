@@ -58,7 +58,7 @@
       font-family: inherit; font-size: 12px; border-radius: 6px; border: 1px solid var(--border);
       background: var(--bg); color: var(--text); padding: 8px 10px;
     }
-    textarea { width: 100%; min-height: 96px; resize: vertical; }
+    textarea { width: 100%; min-height: 110px; resize: vertical; }
     button {
       background: #1f6feb; border-color: #388bfd; color: #fff; cursor: pointer; font-weight: 600;
     }
@@ -121,11 +121,12 @@
     </section>
 
     <section>
-      <h2>Stateless API Playground (POST /v1/chat/completions)</h2>
+      <h2>Anthropic Messages Playground (POST /v1/messages)</h2>
       <textarea id="payload">{
   "model": "claude-sonnet-4-5",
+  "max_tokens": 1024,
+  "system": "You are a concise assistant.",
   "messages": [
-    {"role": "system", "content": "You are a concise assistant."},
     {"role": "user", "content": "Hello from the observatory"}
   ]
 }</textarea>
@@ -190,9 +191,12 @@
       const meta = document.getElementById('resp-meta');
       out.textContent = 'sending...';
       try {
-        const res = await fetch('/v1/chat/completions', {
+        const res = await fetch('/v1/messages', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'anthropic-version': '2023-06-01'
+          },
           body: document.getElementById('payload').value,
         });
         meta.textContent =
