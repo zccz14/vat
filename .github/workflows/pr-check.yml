@@ -19,6 +19,10 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+      - name: Install Sutra
+        run: curl -fsSL https://github.com/zccz14/sutra/releases/download/rolling/install.sh | sh
+      - name: Sutra contract check
+        run: PATH="$HOME/.local/bin:$PATH" sutra check
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
