@@ -1483,3 +1483,366 @@ async fn e2e_idle_ttl_and_max_vats_eviction_preserves_fork_snapshot() {
     let reply_a2 = b_a2["content"][0]["text"].as_str().unwrap();
     assert!(reply_a2.contains("stored:alpha"), "reply_a2={reply_a2}");
 }
+
+/// Protocol-faithful Codex CLI mock guest verifying `AGENTS.md`, `CODEX_HOME`,
+/// `config.toml`, sanitized `auth.json`, dynamic `rollout-*.jsonl` thread ID
+/// discovery, cumulative `token_count` delta accounting, blocking `vat-oracle`
+/// suspension/wakeup, idle resume, and snapshot fork.
+const CODEX_MOCK_GUEST_PY: &str = r#"#!/usr/bin/env python3
+import glob
+import json
+import os
+import subprocess
+import sys
+
+def append_jsonl(path, rec):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+        f.flush()
+
+def find_rollout(codex_home, sid):
+    pattern = os.path.join(codex_home, "sessions", "*", "*", "*", "rollout-*.jsonl")
+    files = sorted(glob.glob(pattern))
+    for p in files:
+        if p.endswith(f"-{sid}.jsonl"):
+            return p
+    return files[-1] if files else None
+
+def main():
+    args = sys.argv[1:]
+    prompt = ""
+    session_id = ""
+    is_resume = False
+    i = 0
+    while i < len(args):
+        if args[i] == "-p" and i + 1 < len(args):
+            prompt = args[i + 1]
+            i += 2
+        elif args[i] == "--resume" and i + 1 < len(args):
+            is_resume = True
+            session_id = args[i + 1]
+            i += 2
+        elif args[i] == "--session-id" and i + 1 < len(args):
+            session_id = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    codex_home = os.environ["CODEX_HOME"]
+    real_tid = session_id if is_resume and session_id else "0199codex-thread-live"
+    rollout = find_rollout(codex_home, session_id) if is_resume else None
+    if not rollout:
+        rollout = os.path.join(
+            codex_home,
+            "sessions",
+            "2026",
+            "12",
+            "16",
+            f"rollout-2026-12-16T22-15-00-{real_tid}.jsonl",
+        )
+        append_jsonl(rollout, {
+            "timestamp": "2026-12-16T22:15:00.000Z",
+            "type": "session_meta",
+            "payload": {"id": real_tid, "cwd": os.getcwd()},
+        })
+
+    # Verify workspace & CODEX_HOME invariants.
+    if prompt == "CHECK_CODEX_ENV":
+        agents_ok = os.path.exists("AGENTS.md") and not os.path.exists("CLAUDE.md")
+        cfg_text = open(os.path.join(codex_home, "config.toml"), encoding="utf-8").read()
+        auth_obj = json.load(open(os.path.join(codex_home, "auth.json"), encoding="utf-8"))
+        has_refresh = "refresh_token" in auth_obj.get("tokens", {})
+        reply = f"AGENTS={agents_ok};STORE_FILE={'cli_auth_credentials_store = \"file\"' in cfg_text};NO_REFRESH={not has_refresh};TID={real_tid}"
+        append_jsonl(rollout, {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 500,
+                        "cached_input_tokens": 300,
+                        "output_tokens": 40,
+                        "reasoning_output_tokens": 12,
+                    }
+                },
+            },
+        })
+        append_jsonl(rollout, {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": reply}],
+            },
+        })
+        append_jsonl(rollout, {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": reply},
+        })
+        return
+
+    if prompt == "USE_ORACLE":
+        append_jsonl(rollout, {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 800,
+                        "cached_input_tokens": 500,
+                        "output_tokens": 60,
+                        "reasoning_output_tokens": 18,
+                    }
+                },
+            },
+        })
+        cmd = "vat-oracle --tool lookup --args '{\"k\":\"codex\"}'"
+        append_jsonl(rollout, {
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec_command",
+                "input": cmd,
+            },
+        })
+        res = subprocess.run(
+            ["vat-oracle", "--tool", "lookup", "--args", "{\"k\":\"codex\"}"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        reply = f"CODEX_ORACLE={res.stdout.strip()}|TID={real_tid}"
+        append_jsonl(rollout, {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 1050,
+                        "cached_input_tokens": 700,
+                        "output_tokens": 95,
+                        "reasoning_output_tokens": 25,
+                    }
+                },
+            },
+        })
+        append_jsonl(rollout, {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": reply},
+        })
+        return
+
+    reply = f"CODEX_ECHO={prompt}|RESUME={is_resume}|TID={real_tid}"
+    append_jsonl(rollout, {
+        "type": "event_msg",
+        "payload": {
+            "type": "token_count",
+            "info": {
+                "total_token_usage": {
+                    "input_tokens": 1200,
+                    "cached_input_tokens": 800,
+                    "output_tokens": 115,
+                    "reasoning_output_tokens": 30,
+                }
+            },
+        },
+    })
+    append_jsonl(rollout, {
+        "type": "event_msg",
+        "payload": {"type": "task_complete", "last_agent_message": reply},
+    })
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[tokio::test]
+async fn e2e_codex_guest_lifecycle_agents_md_oracle_usage_and_fork() {
+    let dir = std::env::temp_dir().join(format!(
+        "vat-e2e-codex-{}-{}",
+        std::process::id(),
+        vat_core::clock::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_path = dir.join("codex_mock_guest.py");
+    std::fs::write(&mock_path, CODEX_MOCK_GUEST_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let oracle_bin = PathBuf::from(vat_bin);
+
+    let mut child = Command::new(vat_bin)
+        .args([
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            &dir.join("data").to_string_lossy(),
+            "--oracle-bin",
+            &oracle_bin.to_string_lossy(),
+            "--guest-kind",
+            "codex",
+            "--guest-cmd",
+            &mock_path.to_string_lossy(),
+            "--isolation",
+            "process",
+            "--no-egress",
+            "--parallel-settle-ms",
+            "40",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    // Wait for /healthz and verify guest_kind == "codex".
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            drop(stream);
+            let h = http_request(addr, "GET", "/healthz", None).await;
+            if h.status == 200 {
+                let hj: Value = serde_json::from_str(&h.body).unwrap();
+                assert_eq!(hj["guest_kind"], "codex");
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "codex vat server failed to start");
+
+    // Seed Codex auth.json via PUT /v1/auth and confirm refresh_token gets stripped in guest home.
+    let auth_put = json!({
+        "mode": "credentials_json",
+        "label": "codex-e2e",
+        "secret": json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "tok_codex_live",
+                "refresh_token": "tok_codex_refresh_secret"
+            }
+        }).to_string()
+    })
+    .to_string();
+    let put_res = http_request(addr, "PUT", "/v1/auth", Some(&auth_put)).await;
+    assert_eq!(put_res.status, 200, "PUT /v1/auth failed: {}", put_res.body);
+    let put_json: Value = serde_json::from_str(&put_res.body).unwrap();
+    assert_eq!(put_json["masked_preview"], "auth.json (chatgpt)");
+
+    // 1. ColdReplay: verify AGENTS.md, config.toml, stripped refresh_token, dynamic thread_id & usage.
+    let tools = json!([{
+        "name": "lookup",
+        "description": "Lookup key",
+        "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}}
+    }]);
+    let req1 = json!({
+        "model": "gpt-5.4",
+        "system": "You are a Codex guest.",
+        "tools": tools,
+        "messages": [{"role": "user", "content": "CHECK_CODEX_ENV"}]
+    });
+    let r1 = http_request(addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    assert_eq!(
+        r1.headers.get("x-vat-session-id").map(String::as_str),
+        Some("0199codex-thread-live")
+    );
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    let t1 = b1["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(t1.contains("AGENTS=True"), "t1={t1}");
+    assert!(t1.contains("STORE_FILE=True"), "t1={t1}");
+    assert!(t1.contains("NO_REFRESH=True"), "t1={t1}");
+    assert_eq!(b1["usage"]["input_tokens"], 500);
+    assert_eq!(b1["usage"]["cache_read_input_tokens"], 300);
+    assert_eq!(b1["usage"]["output_tokens"], 40);
+    assert_eq!(b1["usage"]["reasoning_output_tokens"], 12);
+
+    // 2. ResumeIdle -> Oracle suspend -> WakeSuspended -> verify incremental usage deltas.
+    let req2 = json!({
+        "model": "gpt-5.4",
+        "system": "You are a Codex guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_CODEX_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "USE_ORACLE"}
+        ]
+    });
+    let r2 = http_request(addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
+    assert_eq!(
+        r2.headers.get("x-vat-route").map(String::as_str),
+        Some("resume_idle")
+    );
+    let b2: Value = serde_json::from_str(&r2.body).unwrap();
+    assert_eq!(b2["stop_reason"], "tool_use");
+    let call_id = b2["content"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(b2["usage"]["input_tokens"], 300); // 800 - 500
+    assert_eq!(b2["usage"]["cache_read_input_tokens"], 200); // 500 - 300
+    assert_eq!(b2["usage"]["output_tokens"], 20); // 60 - 40
+    assert_eq!(b2["usage"]["reasoning_output_tokens"], 6); // 18 - 12
+
+    let req3 = json!({
+        "model": "gpt-5.4",
+        "system": "You are a Codex guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_CODEX_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "USE_ORACLE"},
+            {"role": "assistant", "content": b2["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "42"}]}
+        ]
+    });
+    let r3 = http_request(addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
+    assert_eq!(r3.status, 200, "r3 failed: {}", r3.body);
+    assert_eq!(
+        r3.headers.get("x-vat-route").map(String::as_str),
+        Some("wake_suspended")
+    );
+    let b3: Value = serde_json::from_str(&r3.body).unwrap();
+    let t3 = b3["content"][0]["text"].as_str().unwrap();
+    assert!(t3.contains("CODEX_ORACLE=42"), "t3={t3}");
+    assert_eq!(b3["usage"]["input_tokens"], 250); // 1050 - 800
+    assert_eq!(b3["usage"]["cache_read_input_tokens"], 200); // 700 - 500
+    assert_eq!(b3["usage"]["output_tokens"], 35); // 95 - 60
+    assert_eq!(b3["usage"]["reasoning_output_tokens"], 7); // 25 - 18
+
+    // 3. ForkSnapshot from Turn 1 preserves rollout & cumulative token baseline.
+    let req_fork = json!({
+        "model": "gpt-5.4",
+        "system": "You are a Codex guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_CODEX_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "BRANCH_B"}
+        ]
+    });
+    let r_fork = http_request(addr, "POST", "/v1/messages", Some(&req_fork.to_string())).await;
+    assert_eq!(r_fork.status, 200, "r_fork failed: {}", r_fork.body);
+    assert_eq!(
+        r_fork.headers.get("x-vat-route").map(String::as_str),
+        Some("fork_snapshot")
+    );
+    let b_fork: Value = serde_json::from_str(&r_fork.body).unwrap();
+    let t_fork = b_fork["content"][0]["text"].as_str().unwrap();
+    assert!(
+        t_fork.contains("CODEX_ECHO=BRANCH_B|RESUME=True"),
+        "t_fork={t_fork}"
+    );
+    assert_eq!(b_fork["usage"]["input_tokens"], 700); // 1200 - 500 baseline from Turn 1 snapshot!
+
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

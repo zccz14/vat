@@ -95,6 +95,7 @@ async fn index_ui() -> Html<&'static str> {
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    guest_kind: String,
     isolation_mode: String,
     active_vats: usize,
     max_vats: usize,
@@ -102,6 +103,7 @@ struct HealthResponse {
     pending_oracle_calls: usize,
     gateway_auth_enabled: bool,
     claude_auth_configured: bool,
+    guest_auth_configured: bool,
     egress: Option<EgressStats>,
 }
 
@@ -110,6 +112,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
+        guest_kind: overview.guest_kind,
         isolation_mode: overview.isolation_mode,
         active_vats: overview.active_vats,
         max_vats: overview.max_vats,
@@ -117,6 +120,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         pending_oracle_calls: overview.pending_oracle_calls,
         gateway_auth_enabled: state.api_key.is_some(),
         claude_auth_configured: overview.auth.configured,
+        guest_auth_configured: overview.auth.configured,
         egress: overview.egress,
     })
 }
@@ -136,7 +140,10 @@ async fn get_auth(State(state): State<AppState>, headers: HeaderMap) -> Response
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
     }
-    let status: AuthStatus = state.manager.auth().status();
+    let status: AuthStatus = state
+        .manager
+        .auth()
+        .status_for(state.manager.effective_guest_kind());
     Json(status).into_response()
 }
 
@@ -149,7 +156,11 @@ async fn update_auth(
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
-    match state.manager.auth().update(req) {
+    match state
+        .manager
+        .auth()
+        .update_for(state.manager.effective_guest_kind(), req)
+    {
         Ok(status) => Json(status).into_response(),
         Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     }
@@ -160,7 +171,11 @@ async fn clear_auth(State(state): State<AppState>, headers: HeaderMap) -> Respon
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
-    match state.manager.auth().clear() {
+    match state
+        .manager
+        .auth()
+        .clear_for(state.manager.effective_guest_kind())
+    {
         Ok(status) => Json(status).into_response(),
         Err(msg) => anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg),
     }
@@ -421,6 +436,12 @@ fn usage_to_json(usage: &TokenUsage) -> Value {
         obj.insert(
             "cache_read_input_tokens".to_string(),
             json!(usage.cache_read_input_tokens),
+        );
+    }
+    if usage.reasoning_output_tokens > 0 {
+        obj.insert(
+            "reasoning_output_tokens".to_string(),
+            json!(usage.reasoning_output_tokens),
         );
     }
     Value::Object(obj)

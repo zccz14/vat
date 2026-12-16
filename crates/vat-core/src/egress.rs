@@ -15,6 +15,8 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
+use crate::fs_layout::GuestKind;
+
 /// Transport scheme used to talk to the dedicated upstream corporate/egress proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -190,6 +192,13 @@ pub struct EgressPolicy {
 
 impl Default for EgressPolicy {
     fn default() -> Self {
+        Self::for_claude()
+    }
+}
+
+impl EgressPolicy {
+    /// Default fail-closed egress allowlist for Anthropic Claude Code CLI.
+    pub fn for_claude() -> Self {
         let mut allow_hosts = HashSet::new();
         allow_hosts.insert("api.anthropic.com:443".to_string());
         allow_hosts.insert("claude.ai:443".to_string());
@@ -201,9 +210,29 @@ impl Default for EgressPolicy {
             upstream_proxy: None,
         }
     }
-}
 
-impl EgressPolicy {
+    /// Default fail-closed egress allowlist for OpenAI Codex CLI (API key and
+    /// ChatGPT OAuth endpoints).
+    pub fn for_codex() -> Self {
+        let mut allow_hosts = HashSet::new();
+        allow_hosts.insert("api.openai.com:443".to_string());
+        allow_hosts.insert("chatgpt.com:443".to_string());
+        allow_hosts.insert("auth.openai.com:443".to_string());
+        allow_hosts.insert("ab.chatgpt.com:443".to_string());
+        Self {
+            allow_hosts,
+            allow_private_ips: false,
+            upstream_proxy: None,
+        }
+    }
+
+    /// Selects the default allowlist matching the resolved guest CLI family.
+    pub fn for_guest(guest_kind: GuestKind) -> Self {
+        match guest_kind {
+            GuestKind::Codex => Self::for_codex(),
+            GuestKind::Auto | GuestKind::Claude => Self::for_claude(),
+        }
+    }
     pub fn with_allowed(hosts: impl IntoIterator<Item = String>, allow_private_ips: bool) -> Self {
         let allow_hosts = hosts
             .into_iter()
@@ -749,6 +778,20 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn guest_egress_allowlists_isolate_claude_and_codex_endpoints() {
+        let claude = EgressPolicy::for_guest(GuestKind::Claude);
+        assert!(claude.is_target_allowed("api.anthropic.com", 443));
+        assert!(!claude.is_target_allowed("api.openai.com", 443));
+
+        let codex = EgressPolicy::for_guest(GuestKind::Codex);
+        assert!(codex.is_target_allowed("api.openai.com", 443));
+        assert!(codex.is_target_allowed("chatgpt.com", 443));
+        assert!(codex.is_target_allowed("auth.openai.com", 443));
+        assert!(!codex.is_target_allowed("api.anthropic.com", 443));
+        assert!(!codex.is_target_allowed("example.com", 443));
+    }
+
     use rustls::ServerConfig;
     use rustls::pki_types::PrivateKeyDer;
     use tokio::io::AsyncReadExt as _;

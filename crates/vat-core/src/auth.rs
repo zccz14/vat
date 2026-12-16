@@ -1,13 +1,16 @@
-//! Host-side Claude account credential & non-interactive onboarding store.
+//! Host-side guest Agent credential & non-interactive onboarding store.
 //!
-//! Keeps long-lived subscription OAuth tokens (`CLAUDE_CODE_OAUTH_TOKEN` from
-//! `claude setup-token`), Anthropic API keys (`ANTHROPIC_API_KEY`), or raw
-//! `~/.claude/.credentials.json` blobs centralized on the host under
-//! `<data_dir>/auth/claude-auth.json` (mode `0600`). Every Vat receives:
-//! - Pre-seeded `.claude.json` & `.claude/settings.json` so unmodified `claude`
-//!   never blocks on first-run onboarding or workspace trust prompts;
-//! - Ephemeral credential injection (env var or `.credentials.json`) without
-//!   ever exposing raw secrets over read-only telemetry endpoints.
+//! Centralizes Claude Code and Codex CLI credentials on the host under
+//! `<data_dir>/auth/claude-auth.json` (mode `0600`, retaining path for backward
+//! compatibility):
+//! - Claude Code: `CLAUDE_CODE_OAUTH_TOKEN` (`claude setup-token`),
+//!   `ANTHROPIC_API_KEY`, or `~/.claude/.credentials.json` (stripping
+//!   `refreshToken` on guest copies) + pre-seeded `.claude.json` &
+//!   `.claude/settings.json`.
+//! - Codex CLI: `OPENAI_API_KEY` / `CODEX_API_KEY`, or `~/.codex/auth.json`
+//!   (stripping `tokens.refresh_token` on guest copies) + pre-seeded
+//!   `$CODEX_HOME/config.toml` (`approval_policy = "never"`,
+//!   `sandbox_mode = "danger-full-access"`, `cli_auth_credentials_store = "file"`).
 
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
@@ -17,21 +20,24 @@ use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
 use crate::clock::now_unix_ms;
+use crate::fs_layout::GuestKind;
 
-/// Credential mode configured for guest Claude Code CLI sessions.
+/// Credential mode configured for guest CLI sessions (Claude Code or Codex CLI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthMode {
     #[default]
     None,
-    /// Long-lived Claude Pro/Max subscription token (`claude setup-token`),
-    /// injected as `CLAUDE_CODE_OAUTH_TOKEN`.
+    /// Subscription / OAuth token (`claude setup-token` for Claude,
+    /// `CODEX_API_KEY` / bearer token for Codex).
     #[serde(rename = "oauth_token")]
     OAuthToken,
-    /// Anthropic Console key, injected as `ANTHROPIC_API_KEY`.
+    /// Provider API key (`ANTHROPIC_API_KEY` for Claude, `OPENAI_API_KEY` +
+    /// `CODEX_API_KEY` for Codex).
     ApiKey,
-    /// Raw Claude Code `.credentials.json` JSON payload seeded into
-    /// `<home>/.claude/.credentials.json` (mode `0600`).
+    /// Raw CLI credentials JSON payload (`~/.claude/.credentials.json` for
+    /// Claude or `~/.codex/auth.json` for Codex), seeded at mode `0600` with
+    /// single-use refresh tokens stripped from guest copies.
     CredentialsJson,
 }
 
@@ -68,7 +74,7 @@ struct PersistedAuth {
     updated_at_ms: i64,
 }
 
-/// Payload accepted by `PUT /v1/auth` to configure or clear Claude credentials.
+/// Payload accepted by `PUT /v1/auth` to configure or clear guest credentials.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AuthUpdate {
     pub mode: AuthMode,
@@ -96,7 +102,7 @@ pub struct AuthStatus {
     pub updated_at_ms: i64,
 }
 
-/// Host-side centralized Claude credential manager with serialized refresh lock.
+/// Host-side centralized guest credential manager with serialized refresh lock.
 pub struct ClaudeAuthStore {
     store_path: PathBuf,
     state: RwLock<PersistedAuth>,
@@ -132,8 +138,13 @@ impl ClaudeAuthStore {
         self.refresh_lock.lock().await
     }
 
-    /// Updates and atomically persists host Claude credentials (mode `0600`).
+    /// Updates and atomically persists host guest credentials (mode `0600`).
     pub fn update(&self, req: AuthUpdate) -> Result<AuthStatus, String> {
+        self.update_for(GuestKind::Claude, req)
+    }
+
+    /// Updates credentials and returns redacted status scoped to `guest_kind`.
+    pub fn update_for(&self, guest_kind: GuestKind, req: AuthUpdate) -> Result<AuthStatus, String> {
         let now = now_unix_ms();
         let next = match req.mode {
             AuthMode::None => PersistedAuth {
@@ -196,20 +207,33 @@ impl ClaudeAuthStore {
         if let Ok(mut guard) = self.state.write() {
             *guard = next;
         }
-        Ok(self.status())
+        Ok(self.status_for(guest_kind))
     }
 
     /// Clears any stored credentials (reverts to env fallback or unconfigured).
     pub fn clear(&self) -> Result<AuthStatus, String> {
-        self.update(AuthUpdate {
-            mode: AuthMode::None,
-            secret: None,
-            label: None,
-        })
+        self.clear_for(GuestKind::Claude)
     }
 
-    /// Returns a redacted status snapshot suitable for UI and telemetry.
+    /// Clears stored credentials and returns status scoped to `guest_kind`.
+    pub fn clear_for(&self, guest_kind: GuestKind) -> Result<AuthStatus, String> {
+        self.update_for(
+            guest_kind,
+            AuthUpdate {
+                mode: AuthMode::None,
+                secret: None,
+                label: None,
+            },
+        )
+    }
+
+    /// Returns redacted status for Claude Code (backward-compatible default).
     pub fn status(&self) -> AuthStatus {
+        self.status_for(GuestKind::Claude)
+    }
+
+    /// Returns redacted status snapshot scoped to `guest_kind`.
+    pub fn status_for(&self, guest_kind: GuestKind) -> AuthStatus {
         let now = now_unix_ms();
         let stored = self.state.read().map(|g| g.clone()).unwrap_or_default();
 
@@ -231,7 +255,7 @@ impl ClaudeAuthStore {
             };
         }
 
-        if let Some((mode, val)) = read_env_credential() {
+        if let Some((mode, val)) = read_env_credential_for(guest_kind) {
             return AuthStatus {
                 mode,
                 source: AuthSource::Env,
@@ -258,32 +282,76 @@ impl ClaudeAuthStore {
         }
     }
 
-    /// Returns environment variable overrides to inject into a guest Vat.
+    /// Returns environment variable overrides for Claude Code.
     pub fn env_overrides(&self) -> Vec<(String, String)> {
+        self.env_overrides_for(GuestKind::Claude)
+    }
+
+    /// Returns environment variable overrides to inject into a guest Vat for
+    /// `guest_kind`.
+    pub fn env_overrides_for(&self, guest_kind: GuestKind) -> Vec<(String, String)> {
         let stored = self.state.read().map(|g| g.clone()).unwrap_or_default();
-        match (stored.mode, stored.secret) {
-            (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
-                vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
-            }
-            (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
-                vec![("ANTHROPIC_API_KEY".to_string(), key)]
-            }
-            (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ => match read_env_credential() {
-                Some((AuthMode::OAuthToken, tok)) => {
+        match guest_kind {
+            GuestKind::Codex => match (stored.mode, stored.secret) {
+                (AuthMode::ApiKey, Some(key)) if !key.is_empty() => vec![
+                    ("OPENAI_API_KEY".to_string(), key.clone()),
+                    ("CODEX_API_KEY".to_string(), key),
+                ],
+                (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
+                    vec![("CODEX_API_KEY".to_string(), tok)]
+                }
+                (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
+                _ => match read_env_credential_for(GuestKind::Codex) {
+                    Some((AuthMode::ApiKey, key)) => vec![
+                        ("OPENAI_API_KEY".to_string(), key.clone()),
+                        ("CODEX_API_KEY".to_string(), key),
+                    ],
+                    Some((AuthMode::OAuthToken, tok)) => {
+                        vec![("CODEX_API_KEY".to_string(), tok)]
+                    }
+                    _ => Vec::new(),
+                },
+            },
+            GuestKind::Auto | GuestKind::Claude => match (stored.mode, stored.secret) {
+                (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
                     vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
                 }
-                Some((AuthMode::ApiKey, key)) => vec![("ANTHROPIC_API_KEY".to_string(), key)],
-                _ => Vec::new(),
+                (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
+                    vec![("ANTHROPIC_API_KEY".to_string(), key)]
+                }
+                (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
+                _ => match read_env_credential_for(GuestKind::Claude) {
+                    Some((AuthMode::OAuthToken, tok)) => {
+                        vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
+                    }
+                    Some((AuthMode::ApiKey, key)) => vec![("ANTHROPIC_API_KEY".to_string(), key)],
+                    _ => Vec::new(),
+                },
             },
         }
     }
 
-    /// Pre-seeds a Vat's isolated `HOME` directory with non-interactive Claude
-    /// Code onboarding/trust files (and `.credentials.json` when configured in
-    /// `CredentialsJson` mode) so unmodified `claude` never stalls on first-run
-    /// setup dialogs.
+    /// Pre-seeds a Vat's isolated `HOME` directory for Claude Code.
     pub fn seed_vat_home(&self, home_dir: &Path, guest_workspace: &Path) -> std::io::Result<()> {
+        self.seed_vat_home_for(GuestKind::Claude, home_dir, guest_workspace)
+    }
+
+    /// Pre-seeds a Vat's isolated `HOME` directory with non-interactive
+    /// onboarding/config files (and credentials JSON when configured in
+    /// `CredentialsJson` mode) for the selected guest kind.
+    pub fn seed_vat_home_for(
+        &self,
+        guest_kind: GuestKind,
+        home_dir: &Path,
+        guest_workspace: &Path,
+    ) -> std::io::Result<()> {
+        match guest_kind {
+            GuestKind::Codex => self.seed_codex_home(home_dir),
+            GuestKind::Auto | GuestKind::Claude => self.seed_claude_home(home_dir, guest_workspace),
+        }
+    }
+
+    fn seed_claude_home(&self, home_dir: &Path, guest_workspace: &Path) -> std::io::Result<()> {
         let claude_dir = home_dir.join(".claude");
         std::fs::create_dir_all(&claude_dir)?;
 
@@ -305,8 +373,6 @@ impl ClaudeAuthStore {
         let onboarding_str =
             serde_json::to_string_pretty(&onboarding).map_err(std::io::Error::other)?;
 
-        // Claude Code checks both `$HOME/.claude.json` and `$CLAUDE_CONFIG_DIR/.claude.json`
-        // depending on whether `CLAUDE_CONFIG_DIR` is set.
         for path in [
             home_dir.join(".claude.json"),
             claude_dir.join(".claude.json"),
@@ -333,11 +399,40 @@ impl ClaudeAuthStore {
             && let Some(raw_json) = stored.secret.as_deref()
             && !raw_json.is_empty()
         {
-            // Strip refreshToken from guest-visible copy so parallel Vats cannot
-            // race on single-use refresh token rotation.
             let sanitized = strip_refresh_token_for_guest(raw_json);
             let cred_path = claude_dir.join(".credentials.json");
             write_secret_file(&cred_path, &sanitized)?;
+        }
+
+        Ok(())
+    }
+
+    fn seed_codex_home(&self, home_dir: &Path) -> std::io::Result<()> {
+        let codex_dir = home_dir.join(".codex");
+        std::fs::create_dir_all(codex_dir.join("sessions"))?;
+
+        // Pin non-interactive file-backed auth and bypass inner CLI sandboxing
+        // (isolation is enforced by Vat's outer KVM MicroVM / namespace boundary).
+        let config_path = codex_dir.join("config.toml");
+        if !config_path.exists() {
+            let config = "\
+approval_policy = \"never\"\n\
+sandbox_mode = \"danger-full-access\"\n\
+cli_auth_credentials_store = \"file\"\n\
+check_for_update_on_startup = false\n";
+            std::fs::write(&config_path, config)?;
+        }
+
+        let stored = self.state.read().map(|g| g.clone()).unwrap_or_default();
+        if stored.mode == AuthMode::CredentialsJson
+            && let Some(raw_json) = stored.secret.as_deref()
+            && !raw_json.is_empty()
+        {
+            // Strip single-use ChatGPT OAuth refresh_token from guest copies so
+            // parallel Vats cannot race on token rotation.
+            let sanitized = strip_refresh_token_for_guest(raw_json);
+            let auth_path = codex_dir.join("auth.json");
+            write_secret_file(&auth_path, &sanitized)?;
         }
 
         Ok(())
@@ -355,20 +450,35 @@ impl ClaudeAuthStore {
     }
 }
 
-fn read_env_credential() -> Option<(AuthMode, String)> {
-    if let Ok(tok) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
-        let trimmed = tok.trim();
-        if !trimmed.is_empty() {
-            return Some((AuthMode::OAuthToken, trimmed.to_string()));
+fn read_env_credential_for(guest_kind: GuestKind) -> Option<(AuthMode, String)> {
+    match guest_kind {
+        GuestKind::Codex => {
+            for var in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
+                if let Ok(key) = std::env::var(var) {
+                    let trimmed = key.trim();
+                    if !trimmed.is_empty() {
+                        return Some((AuthMode::ApiKey, trimmed.to_string()));
+                    }
+                }
+            }
+            None
+        }
+        GuestKind::Auto | GuestKind::Claude => {
+            if let Ok(tok) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
+                let trimmed = tok.trim();
+                if !trimmed.is_empty() {
+                    return Some((AuthMode::OAuthToken, trimmed.to_string()));
+                }
+            }
+            if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() {
+                    return Some((AuthMode::ApiKey, trimmed.to_string()));
+                }
+            }
+            None
         }
     }
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        let trimmed = key.trim();
-        if !trimmed.is_empty() {
-            return Some((AuthMode::ApiKey, trimmed.to_string()));
-        }
-    }
-    None
 }
 
 fn clean_opt(v: Option<String>) -> Option<String> {
@@ -380,6 +490,7 @@ fn extract_credentials_expires_at(v: &Value) -> Option<i64> {
         .and_then(|o| o.get("expiresAt"))
         .and_then(Value::as_i64)
         .or_else(|| v.get("expiresAt").and_then(Value::as_i64))
+        .or_else(|| v.get("expires_at").and_then(Value::as_i64))
 }
 
 fn strip_refresh_token_for_guest(raw_json: &str) -> String {
@@ -389,21 +500,30 @@ fn strip_refresh_token_for_guest(raw_json: &str) -> String {
     if let Some(obj) = val.get_mut("claudeAiOauth").and_then(Value::as_object_mut) {
         obj.remove("refreshToken");
     }
+    if let Some(obj) = val.get_mut("tokens").and_then(Value::as_object_mut) {
+        obj.remove("refresh_token");
+        obj.remove("refreshToken");
+    }
     if let Some(obj) = val.as_object_mut() {
         obj.remove("refreshToken");
+        obj.remove("refresh_token");
     }
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_json.to_string())
 }
 
 fn mask_secret(mode: AuthMode, secret: &str) -> String {
     if mode == AuthMode::CredentialsJson {
-        if let Ok(v) = serde_json::from_str::<Value>(secret)
-            && let Some(sub) = v
+        if let Ok(v) = serde_json::from_str::<Value>(secret) {
+            if let Some(sub) = v
                 .get("claudeAiOauth")
                 .and_then(|o| o.get("subscriptionType"))
                 .and_then(Value::as_str)
-        {
-            return format!("credentials.json ({sub})");
+            {
+                return format!("credentials.json ({sub})");
+            }
+            if let Some(auth_mode) = v.get("auth_mode").and_then(Value::as_str) {
+                return format!("auth.json ({auth_mode})");
+            }
         }
         return "credentials.json (configured)".to_string();
     }
@@ -470,7 +590,6 @@ mod tests {
         assert!(preview.contains("****9876"));
         assert!(!preview.contains("supersecretvalue"));
 
-        // Re-opening reads persisted state back.
         let reloaded = ClaudeAuthStore::open(&dir).unwrap();
         assert_eq!(
             reloaded.env_overrides(),
@@ -480,7 +599,6 @@ mod tests {
             )]
         );
 
-        // Seeding vat home writes onboarding & settings files.
         let vat_home = dir.join("vat-home");
         reloaded
             .seed_vat_home(&vat_home, Path::new("/vat/workspace"))
@@ -533,6 +651,72 @@ mod tests {
         .unwrap();
         assert_eq!(seeded["claudeAiOauth"]["accessToken"], "acc_live_123");
         assert!(seeded["claudeAiOauth"].get("refreshToken").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_auth_json_strips_refresh_token_and_seeds_config_toml() {
+        let dir = temp_dir("codex-auth");
+        let store = ClaudeAuthStore::open(&dir).unwrap();
+
+        let payload = json!({
+            "auth_mode": "chatgpt",
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": "id_tok_abc",
+                "access_token": "acc_tok_xyz",
+                "refresh_token": "ref_single_use_codex",
+                "account_id": "acct_1"
+            }
+        });
+        let st = store
+            .update_for(
+                GuestKind::Codex,
+                AuthUpdate {
+                    mode: AuthMode::CredentialsJson,
+                    secret: Some(payload.to_string()),
+                    label: Some("chatgpt-pro".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(st.masked_preview.as_deref(), Some("auth.json (chatgpt)"));
+
+        let vat_home = dir.join("codex-home");
+        store
+            .seed_vat_home_for(GuestKind::Codex, &vat_home, Path::new("/vat/workspace"))
+            .unwrap();
+
+        let cfg = std::fs::read_to_string(vat_home.join(".codex/config.toml")).unwrap();
+        assert!(cfg.contains("approval_policy = \"never\""));
+        assert!(cfg.contains("cli_auth_credentials_store = \"file\""));
+
+        let seeded: Value = serde_json::from_str(
+            &std::fs::read_to_string(vat_home.join(".codex/auth.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded["tokens"]["access_token"], "acc_tok_xyz");
+        assert!(seeded["tokens"].get("refresh_token").is_none());
+
+        store
+            .update_for(
+                GuestKind::Codex,
+                AuthUpdate {
+                    mode: AuthMode::ApiKey,
+                    secret: Some("sk-proj-testkey9999".to_string()),
+                    label: None,
+                },
+            )
+            .unwrap();
+        let envs = store.env_overrides_for(GuestKind::Codex);
+        assert!(envs.contains(&(
+            "OPENAI_API_KEY".to_string(),
+            "sk-proj-testkey9999".to_string()
+        )));
+        assert!(envs.contains(&(
+            "CODEX_API_KEY".to_string(),
+            "sk-proj-testkey9999".to_string()
+        )));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

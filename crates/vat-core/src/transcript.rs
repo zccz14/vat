@@ -5,13 +5,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::fs_layout::{GuestKind, find_codex_rollout_file};
 use crate::prefix::{Message, Role};
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
 }
 
-/// Token usage observed from Claude Code's native `.jsonl` transcript records.
+/// Token usage observed from native guest session transcripts
+/// (Claude Code `.jsonl` or Codex CLI `rollout-*.jsonl` / `--json` events).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -20,6 +22,8 @@ pub struct TokenUsage {
     pub cache_creation_input_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub cache_read_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reasoning_output_tokens: u64,
 }
 
 impl TokenUsage {
@@ -32,6 +36,25 @@ impl TokenUsage {
         self.cache_read_input_tokens = self
             .cache_read_input_tokens
             .saturating_add(other.cache_read_input_tokens);
+        self.reasoning_output_tokens = self
+            .reasoning_output_tokens
+            .saturating_add(other.reasoning_output_tokens);
+    }
+
+    pub fn saturating_sub(&self, earlier: &Self) -> Self {
+        Self {
+            input_tokens: self.input_tokens.saturating_sub(earlier.input_tokens),
+            output_tokens: self.output_tokens.saturating_sub(earlier.output_tokens),
+            cache_creation_input_tokens: self
+                .cache_creation_input_tokens
+                .saturating_sub(earlier.cache_creation_input_tokens),
+            cache_read_input_tokens: self
+                .cache_read_input_tokens
+                .saturating_sub(earlier.cache_read_input_tokens),
+            reasoning_output_tokens: self
+                .reasoning_output_tokens
+                .saturating_sub(earlier.reasoning_output_tokens),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -39,45 +62,86 @@ impl TokenUsage {
             && self.output_tokens == 0
             && self.cache_creation_input_tokens == 0
             && self.cache_read_input_tokens == 0
+            && self.reasoning_output_tokens == 0
     }
 }
 
-/// Events observed by tailing the guest's local Claude Code `.jsonl` session
-/// transcript (SOUL #5: observe local state, never intercepted network streams).
+/// Events observed by tailing the guest's local `.jsonl` session transcript
+/// (SOUL #5: observe local state, never intercepted network streams).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEvent {
     /// Assistant declared one or more `vat-oracle` invocations in this turn,
     /// giving the host an exact barrier count hint for parallel tool calls.
     OracleCallsDeclared { count: usize, usage: TokenUsage },
-    /// Assistant produced a completed response turn (`stop_reason` end_turn/stop/max_tokens
-    /// or explicit `result` record).
+    /// Assistant produced a completed response turn (`stop_reason` end_turn/stop/max_tokens,
+    /// Claude `result`, or Codex `task_complete`/`turn.completed`).
     AssistantFinal { text: String, usage: TokenUsage },
 }
 
-/// Incremental byte-offset cursor over a local `.jsonl` session file.
+/// Incremental byte-offset cursor over a local `.jsonl` session file for either
+/// Claude Code or Codex CLI.
 #[derive(Debug, Clone)]
 pub struct TranscriptCursor {
     path: PathBuf,
+    guest_kind: GuestKind,
+    codex_home_dir: Option<PathBuf>,
+    expected_session_id: Option<String>,
+    discovered_session_id: Option<String>,
     offset: u64,
     pending_line: String,
     last_assistant_text: Option<String>,
     turn_usage: TokenUsage,
+    codex_cumulative_usage: TokenUsage,
 }
 
 impl TranscriptCursor {
     pub fn new(path: PathBuf) -> Self {
+        Self::new_for_guest(path, GuestKind::Claude, None, None)
+    }
+
+    pub fn new_for_guest(
+        path: PathBuf,
+        guest_kind: GuestKind,
+        codex_home_dir: Option<PathBuf>,
+        expected_session_id: Option<String>,
+    ) -> Self {
         Self {
             path,
+            guest_kind,
+            codex_home_dir,
+            expected_session_id,
+            discovered_session_id: None,
             offset: 0,
             pending_line: String::new(),
             last_assistant_text: None,
             turn_usage: TokenUsage::default(),
+            codex_cumulative_usage: TokenUsage::default(),
         }
     }
 
     /// Advances the cursor to the current end of the file so prior history
     /// (e.g. cold-replayed or snapshotted turns) is not re-emitted as new events.
+    /// For Codex rollouts, also primes `codex_cumulative_usage` from any prior
+    /// `token_count` record so resumed turns compute exact incremental deltas.
     pub fn seek_to_end(&mut self) {
+        if self.guest_kind == GuestKind::Codex
+            && !self.path.exists()
+            && let Some(home) = &self.codex_home_dir
+        {
+            let sid = self.expected_session_id.as_deref().unwrap_or("");
+            if let Some(found) = find_codex_rollout_file(home, sid) {
+                self.path = found;
+            }
+        }
+        if self.guest_kind == GuestKind::Codex
+            && let Ok(content) = std::fs::read_to_string(&self.path)
+        {
+            for line in content.lines() {
+                if let Ok(val) = serde_json::from_str::<Value>(line) {
+                    self.inspect_codex_baseline(&val);
+                }
+            }
+        }
         if let Ok(meta) = std::fs::metadata(&self.path) {
             self.offset = meta.len();
         }
@@ -90,9 +154,27 @@ impl TranscriptCursor {
         &self.path
     }
 
+    /// Returns the real Codex thread ID discovered from `session_meta` or
+    /// `thread.started`, if any.
+    pub fn discovered_session_id(&self) -> Option<&str> {
+        self.discovered_session_id.as_deref()
+    }
+
     /// Polls newly appended complete JSONL lines and translates them into
     /// semantic `TranscriptEvent`s.
     pub fn poll_events(&mut self) -> std::io::Result<Vec<TranscriptEvent>> {
+        if self.guest_kind == GuestKind::Codex
+            && !self.path.exists()
+            && let Some(home) = &self.codex_home_dir
+        {
+            let sid = self.expected_session_id.as_deref().unwrap_or("");
+            if let Some(found) = find_codex_rollout_file(home, sid) {
+                self.path = found;
+                self.offset = 0;
+                self.pending_line.clear();
+            }
+        }
+
         let mut file = match std::fs::File::open(&self.path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -121,14 +203,42 @@ impl TranscriptCursor {
             if line.is_empty() {
                 continue;
             }
-            if let Some(ev) = self.parse_record(&line) {
+            if let Some(ev) = match self.guest_kind {
+                GuestKind::Codex => self.parse_codex_record(&line),
+                GuestKind::Auto | GuestKind::Claude => self.parse_claude_record(&line),
+            } {
                 events.push(ev);
             }
         }
         Ok(events)
     }
 
-    fn parse_record(&mut self, line: &str) -> Option<TranscriptEvent> {
+    fn inspect_codex_baseline(&mut self, value: &Value) {
+        let rec_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+        match rec_type {
+            "session_meta" => {
+                if let Some(id) = value
+                    .get("payload")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+            }
+            "event_msg" => {
+                if let Some(payload) = value.get("payload")
+                    && payload.get("type").and_then(Value::as_str) == Some("token_count")
+                    && let Some(total) =
+                        extract_usage(payload.get("info").and_then(|i| i.get("total_token_usage")))
+                {
+                    self.codex_cumulative_usage = total;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_claude_record(&mut self, line: &str) -> Option<TranscriptEvent> {
         let value: Value = serde_json::from_str(line).ok()?;
         let rec_type = value.get("type").and_then(Value::as_str).unwrap_or("");
 
@@ -201,6 +311,161 @@ impl TranscriptCursor {
             _ => None,
         }
     }
+
+    fn parse_codex_record(&mut self, line: &str) -> Option<TranscriptEvent> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        let rec_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+
+        match rec_type {
+            "session_meta" => {
+                if let Some(id) = value
+                    .get("payload")
+                    .and_then(|p| p.get("id"))
+                    .and_then(Value::as_str)
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                None
+            }
+            "thread.started" => {
+                if let Some(id) = value.get("thread_id").and_then(Value::as_str) {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                None
+            }
+            "event_msg" => {
+                let payload = value.get("payload")?;
+                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match ptype {
+                    "token_count" => {
+                        let info = payload.get("info")?;
+                        if let Some(total) = extract_usage(info.get("total_token_usage")) {
+                            let delta = total.saturating_sub(&self.codex_cumulative_usage);
+                            if !delta.is_empty() {
+                                self.turn_usage.add_assign(&delta);
+                            }
+                            self.codex_cumulative_usage = total;
+                        } else if let Some(last) = extract_usage(info.get("last_token_usage")) {
+                            self.turn_usage.add_assign(&last);
+                        }
+                        None
+                    }
+                    "agent_message" => {
+                        if let Some(msg) = payload
+                            .get("message")
+                            .or_else(|| payload.get("text"))
+                            .and_then(Value::as_str)
+                            && !msg.is_empty()
+                        {
+                            self.last_assistant_text = Some(msg.to_string());
+                        }
+                        None
+                    }
+                    "task_complete" => {
+                        let text = payload
+                            .get("last_agent_message")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| self.last_assistant_text.take())
+                            .unwrap_or_default();
+                        self.last_assistant_text = None;
+                        let usage = std::mem::take(&mut self.turn_usage);
+                        Some(TranscriptEvent::AssistantFinal { text, usage })
+                    }
+                    _ => None,
+                }
+            }
+            "response_item" => {
+                let payload = value.get("payload")?;
+                let ptype = payload.get("type").and_then(Value::as_str).unwrap_or("");
+                match ptype {
+                    "message" => {
+                        if payload.get("role").and_then(Value::as_str) == Some("assistant") {
+                            let text = extract_text_content(payload.get("content"));
+                            if !text.is_empty() {
+                                self.last_assistant_text = Some(text);
+                            }
+                        }
+                        None
+                    }
+                    "function_call" | "custom_tool_call" | "local_shell_call" => {
+                        if codex_payload_invokes_oracle(payload) {
+                            let usage = std::mem::take(&mut self.turn_usage);
+                            return Some(TranscriptEvent::OracleCallsDeclared { count: 1, usage });
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            // Also support `codex exec --json` event records if written directly.
+            "item.completed" => {
+                let item = value.get("item")?;
+                match item.get("type").and_then(Value::as_str).unwrap_or("") {
+                    "agent_message" => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str)
+                            && !text.is_empty()
+                        {
+                            self.last_assistant_text = Some(text.to_string());
+                        }
+                        None
+                    }
+                    "command_execution" => {
+                        if item
+                            .get("command")
+                            .and_then(Value::as_str)
+                            .is_some_and(|c| c.contains("vat-oracle"))
+                        {
+                            let usage = std::mem::take(&mut self.turn_usage);
+                            return Some(TranscriptEvent::OracleCallsDeclared { count: 1, usage });
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            "turn.completed" => {
+                let mut usage = std::mem::take(&mut self.turn_usage);
+                if let Some(u) = extract_usage(value.get("usage"))
+                    && usage.is_empty()
+                {
+                    usage = u;
+                }
+                let text = self.last_assistant_text.take().unwrap_or_default();
+                Some(TranscriptEvent::AssistantFinal { text, usage })
+            }
+            _ => None,
+        }
+    }
+}
+
+fn codex_payload_invokes_oracle(payload: &Value) -> bool {
+    if payload
+        .get("name")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.eq_ignore_ascii_case("vat-oracle"))
+    {
+        return true;
+    }
+    for key in ["arguments", "input"] {
+        if let Some(v) = payload.get(key) {
+            if let Some(s) = v.as_str()
+                && s.contains("vat-oracle")
+            {
+                return true;
+            }
+            if v.to_string().contains("vat-oracle") {
+                return true;
+            }
+        }
+    }
+    if let Some(cmd) = payload.get("action").and_then(|a| a.get("command"))
+        && cmd.to_string().contains("vat-oracle")
+    {
+        return true;
+    }
+    false
 }
 
 fn extract_usage(val: Option<&Value>) -> Option<TokenUsage> {
@@ -213,10 +478,16 @@ fn extract_usage(val: Option<&Value>) -> Option<TokenUsage> {
             .unwrap_or(0),
         cache_creation_input_tokens: obj
             .get("cache_creation_input_tokens")
+            .or_else(|| obj.get("cache_write_input_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         cache_read_input_tokens: obj
             .get("cache_read_input_tokens")
+            .or_else(|| obj.get("cached_input_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        reasoning_output_tokens: obj
+            .get("reasoning_output_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0),
     };
@@ -265,7 +536,8 @@ fn extract_text_content(content: Option<&Value>) -> String {
         Some(Value::Array(blocks)) => blocks
             .iter()
             .filter_map(|b| {
-                if b.get("type").and_then(Value::as_str) == Some("text") {
+                let kind = b.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "text" | "output_text" | "input_text") {
                     b.get("text").and_then(Value::as_str)
                 } else {
                     None
@@ -293,6 +565,25 @@ struct MaterializedRecord {
     timestamp: String,
     cwd: String,
     message: Value,
+}
+
+/// Materializes a conversation history into the native session format for the
+/// selected guest family (`ColdReplay`).
+pub fn materialize_session_for_guest(
+    guest_kind: GuestKind,
+    path: &Path,
+    session_id: &str,
+    workspace_dir: &Path,
+    history: &[Message],
+) -> std::io::Result<()> {
+    match guest_kind {
+        GuestKind::Codex => {
+            materialize_codex_rollout_jsonl(path, session_id, workspace_dir, history)
+        }
+        GuestKind::Auto | GuestKind::Claude => {
+            materialize_session_jsonl(path, session_id, workspace_dir, history)
+        }
+    }
 }
 
 /// Materializes a conversation history into a native Claude Code `.jsonl`
@@ -389,6 +680,101 @@ pub fn materialize_session_jsonl(
     std::fs::write(path, out)
 }
 
+/// Materializes a conversation history into a native Codex CLI `rollout-*.jsonl`
+/// file (`session_meta` + `response_item` entries) for `ColdReplay`.
+pub fn materialize_codex_rollout_jsonl(
+    path: &Path,
+    session_id: &str,
+    workspace_dir: &Path,
+    history: &[Message],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let ts = "2026-01-01T00:00:00.000Z";
+    let cwd = workspace_dir.to_string_lossy().to_string();
+    let mut out = String::new();
+
+    let meta = json!({
+        "timestamp": ts,
+        "type": "session_meta",
+        "payload": {
+            "id": session_id,
+            "timestamp": ts,
+            "cwd": cwd,
+            "originator": "codex_exec",
+            "cli_version": "0.147.0",
+            "source": "exec"
+        }
+    });
+    out.push_str(&meta.to_string());
+    out.push('\n');
+
+    for msg in history {
+        match msg.role {
+            Role::System => continue,
+            Role::User => {
+                let rec = json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": msg.content}]
+                    }
+                });
+                out.push_str(&rec.to_string());
+                out.push('\n');
+            }
+            Role::Assistant => {
+                if !msg.content.is_empty() {
+                    let rec = json!({
+                        "timestamp": ts,
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": msg.content}]
+                        }
+                    });
+                    out.push_str(&rec.to_string());
+                    out.push('\n');
+                }
+                for tc in &msg.tool_calls {
+                    let rec = json!({
+                        "timestamp": ts,
+                        "type": "response_item",
+                        "payload": {
+                            "type": "function_call",
+                            "name": tc.name,
+                            "arguments": tc.arguments,
+                            "call_id": tc.id,
+                        }
+                    });
+                    out.push_str(&rec.to_string());
+                    out.push('\n');
+                }
+            }
+            Role::Tool => {
+                let rec = json!({
+                    "timestamp": ts,
+                    "type": "response_item",
+                    "payload": {
+                        "type": "function_call_output",
+                        "call_id": msg.tool_call_id.clone().unwrap_or_default(),
+                        "output": msg.content,
+                    }
+                });
+                out.push_str(&rec.to_string());
+                out.push('\n');
+            }
+        }
+    }
+
+    std::fs::write(path, out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -470,6 +856,7 @@ mod tests {
                         output_tokens: 42,
                         cache_creation_input_tokens: 0,
                         cache_read_input_tokens: 90,
+                        reasoning_output_tokens: 0,
                     },
                 },
             ]
@@ -544,5 +931,164 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_cursor_discovers_rollout_deduplicates_token_counts_and_detects_oracle() {
+        let home =
+            std::env::temp_dir().join(format!("vat-codex-cursor-{}", Uuid::new_v4().simple()));
+        let expected_path = home.join(".codex/sessions/2026/01/01/rollout-placeholder.jsonl");
+        let mut cursor = TranscriptCursor::new_for_guest(
+            expected_path,
+            GuestKind::Codex,
+            Some(home.clone()),
+            Some("initial-id".to_string()),
+        );
+        assert!(cursor.poll_events().unwrap().is_empty());
+
+        let actual_dir = home.join(".codex/sessions/2026/12/16");
+        std::fs::create_dir_all(&actual_dir).unwrap();
+        let actual_file = actual_dir.join("rollout-2026-12-16T22-10-00-real-thread-99.jsonl");
+        let mut f = std::fs::File::create(&actual_file).unwrap();
+
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "session_meta",
+                "payload": { "id": "real-thread-99", "cwd": "/vat/workspace" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "cache_write_input_tokens": 50,
+                            "output_tokens": 80,
+                            "reasoning_output_tokens": 20
+                        }
+                    }
+                }
+            })
+        )
+        .unwrap();
+        // Duplicate cumulative snapshot should not double count.
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "cache_write_input_tokens": 50,
+                            "output_tokens": 80,
+                            "reasoning_output_tokens": 20
+                        }
+                    }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "name": "exec_command",
+                    "input": "vat-oracle --tool weather --args '{\"city\":\"Tokyo\"}'"
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 1400,
+                            "cached_input_tokens": 900,
+                            "cache_write_input_tokens": 50,
+                            "output_tokens": 130,
+                            "reasoning_output_tokens": 35
+                        }
+                    }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Tokyo is 22C."}]
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "event_msg",
+                "payload": {
+                    "type": "task_complete",
+                    "last_agent_message": "Tokyo is 22C."
+                }
+            })
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let events = cursor.poll_events().unwrap();
+        assert_eq!(cursor.discovered_session_id(), Some("real-thread-99"));
+        assert_eq!(
+            events,
+            vec![
+                TranscriptEvent::OracleCallsDeclared {
+                    count: 1,
+                    usage: TokenUsage {
+                        input_tokens: 1000,
+                        output_tokens: 80,
+                        cache_creation_input_tokens: 50,
+                        cache_read_input_tokens: 600,
+                        reasoning_output_tokens: 20,
+                    },
+                },
+                TranscriptEvent::AssistantFinal {
+                    text: "Tokyo is 22C.".to_string(),
+                    usage: TokenUsage {
+                        input_tokens: 400,
+                        output_tokens: 50,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 300,
+                        reasoning_output_tokens: 15,
+                    },
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

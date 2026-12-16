@@ -57,6 +57,7 @@ jobs:
           mkdir -p "dist/${{ matrix.artifact }}/deploy"
           cp scripts/build-guest-initramfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp scripts/build-claude-rootfs.sh "dist/${{ matrix.artifact }}/scripts/"
+          cp scripts/build-codex-rootfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp deploy/vat.service deploy/vat.env.example "dist/${{ matrix.artifact }}/deploy/"
           cp README.md SOUL.md LICENSE "dist/${{ matrix.artifact }}/"
           tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"

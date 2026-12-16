@@ -17,7 +17,8 @@ use crate::auth::{AuthStatus, ClaudeAuthStore};
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
-    ToolSpec, materialize_workspace, session_jsonl_path, write_workspace_files,
+    GuestKind, ToolSpec, materialize_workspace_for_guest, session_file_path_for_guest,
+    write_workspace_files,
 };
 use crate::kvm::{
     GUEST_HOME_DIR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance, VmInfo,
@@ -28,7 +29,9 @@ use crate::oracle_server::OracleSocketServer;
 use crate::prefix::{
     Message, PrefixHash, PrefixRouter, Role, RouteDecision, ToolCallSummary, compute_prefix_hash,
 };
-use crate::transcript::{TokenUsage, TranscriptCursor, TranscriptEvent, materialize_session_jsonl};
+use crate::transcript::{
+    TokenUsage, TranscriptCursor, TranscriptEvent, materialize_session_for_guest,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -115,6 +118,7 @@ pub enum DriverMode {
 pub struct VatConfig {
     pub data_dir: PathBuf,
     pub oracle_bin: PathBuf,
+    pub guest_kind: GuestKind,
     pub guest_program: String,
     pub guest_args: Vec<String>,
     pub driver_mode: DriverMode,
@@ -137,6 +141,7 @@ impl VatConfig {
         Self {
             data_dir,
             oracle_bin,
+            guest_kind: GuestKind::Auto,
             guest_program: guest_program.into(),
             guest_args: Vec::new(),
             driver_mode: DriverMode::Persistent,
@@ -225,6 +230,7 @@ pub struct SnapshotSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeOverview {
+    pub guest_kind: String,
     pub isolation_mode: String,
     pub driver_mode: DriverMode,
     pub active_vats: usize,
@@ -355,6 +361,8 @@ struct ManagerInner {
 
 pub struct VatManager {
     config: VatConfig,
+    effective_guest_kind: GuestKind,
+    effective_driver_mode: DriverMode,
     effective_isolation: IsolationMode,
     egress_proxy: Option<EgressProxy>,
     auth: Arc<ClaudeAuthStore>,
@@ -376,6 +384,14 @@ impl VatManager {
         std::fs::create_dir_all(config.data_dir.join("vats"))?;
         std::fs::create_dir_all(config.data_dir.join("snapshots"))?;
 
+        let effective_guest_kind = config.guest_kind.resolve(&config.guest_program);
+        let effective_driver_mode = if is_codex_cli(&config.guest_program)
+            && config.driver_mode == DriverMode::Persistent
+        {
+            DriverMode::PerTurn
+        } else {
+            config.driver_mode
+        };
         let effective_isolation = config.isolation.resolve(&config.kvm);
         if effective_isolation == IsolationMode::LinuxKvm && !linux_kvm_supported() {
             return Err(RuntimeError::Io(std::io::Error::new(
@@ -420,6 +436,8 @@ impl VatManager {
 
         Ok(Self {
             config,
+            effective_guest_kind,
+            effective_driver_mode,
             effective_isolation,
             egress_proxy,
             auth,
@@ -459,6 +477,14 @@ impl VatManager {
                 return Err(RuntimeError::CapacityExceeded(self.config.max_vats));
             }
         }
+    }
+
+    pub fn effective_guest_kind(&self) -> GuestKind {
+        self.effective_guest_kind
+    }
+
+    pub fn effective_driver_mode(&self) -> DriverMode {
+        self.effective_driver_mode
     }
 
     pub fn effective_isolation(&self) -> IsolationMode {
@@ -534,8 +560,9 @@ impl VatManager {
         snapshots.sort_by_key(|s| s.created_at_ms);
 
         RuntimeOverview {
+            guest_kind: self.effective_guest_kind.as_str().to_string(),
             isolation_mode: self.effective_isolation.as_str().to_string(),
-            driver_mode: self.config.driver_mode,
+            driver_mode: self.effective_driver_mode,
             active_vats: vats.len(),
             suspended_vats,
             idle_vats,
@@ -544,7 +571,7 @@ impl VatManager {
             reaped_vats: self.inner.reaped_vats.load(Ordering::Relaxed),
             max_vats: self.config.max_vats,
             idle_ttl_secs: self.config.idle_ttl.as_secs(),
-            auth: self.auth.status(),
+            auth: self.auth.status_for(self.effective_guest_kind),
             egress: self.egress_stats(),
             vats,
             snapshots,
@@ -736,11 +763,26 @@ impl VatManager {
 
         copy_dir_recursive(&snap_ws, &workspace_dir)?;
         copy_dir_recursive(&snap_home, &home_dir)?;
-        self.auth.seed_vat_home(&home_dir, &guest_ws)?;
+        self.auth
+            .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
 
-        // Map native Claude Code session transcript path using the guest-visible workspace slug.
-        let new_session_file = session_jsonl_path(&home_dir, &guest_ws, &snap_session_id);
-        let guest_session_file = session_jsonl_path(&guest_home, &guest_ws, &snap_session_id);
+        // Map native session transcript path (Claude project slug or Codex rollout file).
+        let new_session_file = session_file_path_for_guest(
+            self.effective_guest_kind,
+            &home_dir,
+            &guest_ws,
+            &snap_session_id,
+        );
+        let guest_session_file = if let Ok(rel) = new_session_file.strip_prefix(&home_dir) {
+            guest_home.join(rel)
+        } else {
+            session_file_path_for_guest(
+                self.effective_guest_kind,
+                &guest_home,
+                &guest_ws,
+                &snap_session_id,
+            )
+        };
         if snap_session_file.exists() && snap_session_file != new_session_file {
             if let Some(parent) = new_session_file.parent() {
                 std::fs::create_dir_all(parent)?;
@@ -804,14 +846,34 @@ impl VatManager {
         std::fs::create_dir_all(&workspace_dir)?;
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
-        self.auth.seed_vat_home(&home_dir, &guest_ws)?;
+        self.auth
+            .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
 
         // Materialize downstream system prompt and tools over the workspace filesystem (SOUL #4).
-        let files = materialize_workspace(&req.system_prompt, &req.tools, "vat-oracle");
+        let files = materialize_workspace_for_guest(
+            self.effective_guest_kind,
+            &req.system_prompt,
+            &req.tools,
+            "vat-oracle",
+        );
         write_workspace_files(&workspace_dir, &files)?;
 
-        let session_file = session_jsonl_path(&home_dir, &guest_ws, &session_id);
-        let guest_session_file = session_jsonl_path(&guest_home, &guest_ws, &session_id);
+        let session_file = session_file_path_for_guest(
+            self.effective_guest_kind,
+            &home_dir,
+            &guest_ws,
+            &session_id,
+        );
+        let guest_session_file = if let Ok(rel) = session_file.strip_prefix(&home_dir) {
+            guest_home.join(rel)
+        } else {
+            session_file_path_for_guest(
+                self.effective_guest_kind,
+                &guest_home,
+                &guest_ws,
+                &session_id,
+            )
+        };
 
         // If the request includes prior turns, synthesize a native `.jsonl`
         // transcript so the unmodified guest loads prior context cleanly (SOUL #7).
@@ -826,7 +888,13 @@ impl VatManager {
         };
 
         if !prior_history.is_empty() {
-            materialize_session_jsonl(&session_file, &session_id, &guest_ws, prior_history)?;
+            materialize_session_for_guest(
+                self.effective_guest_kind,
+                &session_file,
+                &session_id,
+                &guest_ws,
+                prior_history,
+            )?;
         }
 
         let mut vat = self
@@ -929,13 +997,19 @@ impl VatManager {
             (Some(server), None)
         };
 
+        let cursor = TranscriptCursor::new_for_guest(
+            session_file.clone(),
+            self.effective_guest_kind,
+            Some(home_dir.clone()),
+            Some(session_id.clone()),
+        );
         Ok(VatInstance {
             vat_id,
             session_id,
             root_dir,
             workspace_dir,
             home_dir,
-            session_file: session_file.clone(),
+            session_file,
             guest_workspace_dir,
             guest_home_dir,
             guest_tmp_dir,
@@ -945,7 +1019,7 @@ impl VatManager {
             _oracle_server: oracle_server,
             kvm,
             kvm_persistent_started: false,
-            cursor: TranscriptCursor::new(session_file),
+            cursor,
             state: VatState::Running,
             system_prompt: system_prompt.to_string(),
             history,
@@ -968,7 +1042,7 @@ impl VatManager {
             return self.dispatch_prompt_kvm(vat, model, prompt, resume).await;
         }
 
-        match self.config.driver_mode {
+        match self.effective_driver_mode {
             DriverMode::Persistent => {
                 if vat.persistent.is_none() {
                     let mut cmd = self.build_guest_command(vat, model, resume, None);
@@ -1042,6 +1116,17 @@ impl VatManager {
                 .into_owned(),
         );
         guest_env.insert(
+            "CODEX_HOME".to_string(),
+            vat.guest_home_dir
+                .join(".codex")
+                .to_string_lossy()
+                .into_owned(),
+        );
+        guest_env.insert(
+            "VAT_GUEST_KIND".to_string(),
+            self.effective_guest_kind.as_str().to_string(),
+        );
+        guest_env.insert(
             "PATH".to_string(),
             "/usr/local/bin:/usr/bin:/bin".to_string(),
         );
@@ -1062,7 +1147,10 @@ impl VatManager {
                 "1".to_string(),
             );
         }
-        for (k, v) in self.auth.env_overrides() {
+        if is_codex_cli(&self.config.guest_program) {
+            guest_env.insert("CODEX_DISABLE_UPDATE_CHECK".to_string(), "1".to_string());
+        }
+        for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
             guest_env.insert(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -1072,10 +1160,11 @@ impl VatManager {
         }
 
         let build_args = |per_turn_prompt: Option<&str>| {
-            build_guest_args(
+            build_guest_args_for(
+                self.effective_guest_kind,
                 &self.config.guest_program,
                 &self.config.guest_args,
-                self.config.driver_mode,
+                self.effective_driver_mode,
                 &vat.session_id,
                 model,
                 resume,
@@ -1086,7 +1175,7 @@ impl VatManager {
         let cwd = vat.guest_workspace_dir.to_string_lossy().into_owned();
         let kvm = vat.kvm.as_mut().expect("kvm instance present");
 
-        match self.config.driver_mode {
+        match self.effective_driver_mode {
             DriverMode::Persistent => {
                 if !vat.kvm_persistent_started {
                     kvm.spawn_guest(
@@ -1131,10 +1220,11 @@ impl VatManager {
         resume: bool,
         per_turn_prompt: Option<&str>,
     ) -> Command {
-        let guest_args = build_guest_args(
+        let guest_args = build_guest_args_for(
+            self.effective_guest_kind,
             &self.config.guest_program,
             &self.config.guest_args,
-            self.config.driver_mode,
+            self.effective_driver_mode,
             &vat.session_id,
             model,
             resume,
@@ -1174,6 +1264,8 @@ impl VatManager {
             .env("HOME", &vat.home_dir)
             .env("TMPDIR", vat.root_dir.join("tmp"))
             .env("CLAUDE_CONFIG_DIR", vat.home_dir.join(".claude"))
+            .env("CODEX_HOME", vat.home_dir.join(".codex"))
+            .env("VAT_GUEST_KIND", self.effective_guest_kind.as_str())
             .env("PATH", scoped_path)
             .env("VAT_ID", &vat.vat_id)
             .env("VAT_SESSION_ID", &vat.session_id)
@@ -1196,7 +1288,10 @@ impl VatManager {
             cmd.env("DISABLE_AUTOUPDATER", "1")
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
-        for (k, v) in self.auth.env_overrides() {
+        if is_codex_cli(&self.config.guest_program) {
+            cmd.env("CODEX_DISABLE_UPDATE_CHECK", "1");
+        }
+        for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
             cmd.env(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -1214,7 +1309,9 @@ impl VatManager {
         let mut oracle_usage = TokenUsage::default();
 
         loop {
-            for ev in vat.cursor.poll_events()? {
+            let polled = vat.cursor.poll_events()?;
+            sync_discovered_session(vat);
+            for ev in polled {
                 match ev {
                     TranscriptEvent::OracleCallsDeclared { count, usage } => {
                         expected_oracle_hint = Some(count);
@@ -1246,7 +1343,9 @@ impl VatManager {
             // Check if guest process or KVM MicroVM exited unexpectedly (or completed in PerTurn mode).
             if let Some((exit_status, stderr)) = check_guest_exited(vat).await? {
                 // One final drain of transcript & oracle in case output landed right before exit.
-                for ev in vat.cursor.poll_events()? {
+                let final_polled = vat.cursor.poll_events()?;
+                sync_discovered_session(vat);
+                for ev in final_polled {
                     if let TranscriptEvent::AssistantFinal { text, mut usage } = ev {
                         usage.add_assign(&oracle_usage);
                         return Ok(TurnOutcome::AssistantFinal { text, usage });
@@ -1503,6 +1602,18 @@ async fn check_guest_exited(vat: &mut VatInstance) -> std::io::Result<Option<(St
     Ok(None)
 }
 
+fn sync_discovered_session(vat: &mut VatInstance) {
+    if let Some(real_id) = vat.cursor.discovered_session_id()
+        && real_id != vat.session_id
+    {
+        vat.session_id = real_id.to_string();
+    }
+    let cursor_path = vat.cursor.path();
+    if cursor_path.exists() && cursor_path != vat.session_file {
+        vat.session_file = cursor_path.to_path_buf();
+    }
+}
+
 /// Returns `true` when `program` invokes the real Claude Code CLI (`claude` or
 /// `.../claude`) so vat automatically supplies the required headless
 /// stream-json, permission bypass, and `--model` flags.
@@ -1513,7 +1624,17 @@ pub fn is_claude_cli(program: &str) -> bool {
         .is_some_and(|name| name == "claude")
 }
 
-/// Builds guest CLI arguments for both real `claude` and custom/mock guests.
+/// Returns `true` when `program` invokes the real OpenAI Codex CLI (`codex` or
+/// `.../codex`) so vat automatically supplies headless `codex exec` / `resume`
+/// flags.
+pub fn is_codex_cli(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "codex")
+}
+
+/// Builds guest CLI arguments using automatic guest kind detection.
 pub fn build_guest_args(
     program: &str,
     base_args: &[String],
@@ -1523,9 +1644,63 @@ pub fn build_guest_args(
     resume: bool,
     per_turn_prompt: Option<&str>,
 ) -> Vec<String> {
-    let mut args = base_args.to_vec();
+    build_guest_args_for(
+        GuestKind::Auto.resolve(program),
+        program,
+        base_args,
+        driver_mode,
+        session_id,
+        model,
+        resume,
+        per_turn_prompt,
+    )
+}
+
+/// Builds guest CLI arguments for real `claude`, real `codex`, and custom/mock guests.
+#[allow(clippy::too_many_arguments)]
+pub fn build_guest_args_for(
+    guest_kind: GuestKind,
+    program: &str,
+    base_args: &[String],
+    driver_mode: DriverMode,
+    session_id: &str,
+    model: &str,
+    resume: bool,
+    per_turn_prompt: Option<&str>,
+) -> Vec<String> {
     let has_flag = |flag: &str| base_args.iter().any(|a| a == flag);
 
+    if guest_kind == GuestKind::Codex && is_codex_cli(program) {
+        let mut args = Vec::new();
+        if base_args.first().map(String::as_str) != Some("exec") {
+            args.push("exec".to_string());
+        }
+        if !has_flag("--dangerously-bypass-approvals-and-sandbox") && !has_flag("--yolo") {
+            args.push("--dangerously-bypass-approvals-and-sandbox".to_string());
+        }
+        if !has_flag("--skip-git-repo-check") {
+            args.push("--skip-git-repo-check".to_string());
+        }
+        if !has_flag("--json") && !has_flag("--experimental-json") {
+            args.push("--json".to_string());
+        }
+        let trimmed_model = model.trim();
+        if !trimmed_model.is_empty() && !has_flag("-m") && !has_flag("--model") {
+            args.push("-m".to_string());
+            args.push(trimmed_model.to_string());
+        }
+        args.extend(base_args.iter().cloned());
+        if resume {
+            args.push("resume".to_string());
+            args.push(session_id.to_string());
+        }
+        if let Some(prompt) = per_turn_prompt {
+            args.push(prompt.to_string());
+        }
+        return args;
+    }
+
+    let mut args = base_args.to_vec();
     if is_claude_cli(program) {
         if !has_flag("--print") && !has_flag("-p") {
             args.push("--print".to_string());
@@ -1699,6 +1874,62 @@ mod tests {
         assert_eq!(
             mock_args,
             vec!["--custom", "--resume", sid.as_str(), "-p", "hello"]
+        );
+    }
+
+    #[test]
+    fn builds_real_codex_cli_exec_and_resume_args() {
+        assert!(is_codex_cli("codex"));
+        assert!(is_codex_cli("/mnt/rootfs/usr/local/bin/codex"));
+        assert!(!is_codex_cli("claude"));
+
+        let sid = "0199a213-81c0-7800-8aa1-bbab2a035a53";
+        let fresh = build_guest_args_for(
+            GuestKind::Codex,
+            "codex",
+            &[],
+            DriverMode::PerTurn,
+            sid,
+            "gpt-5.4",
+            false,
+            Some("summarize workspace"),
+        );
+        assert_eq!(
+            fresh,
+            vec![
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "summarize workspace",
+            ]
+        );
+
+        let resumed = build_guest_args_for(
+            GuestKind::Codex,
+            "/mnt/rootfs/usr/local/bin/codex",
+            &[],
+            DriverMode::PerTurn,
+            sid,
+            "gpt-5.4",
+            true,
+            Some("continue"),
+        );
+        assert_eq!(
+            resumed,
+            vec![
+                "exec",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "-m",
+                "gpt-5.4",
+                "resume",
+                sid,
+                "continue",
+            ]
         );
     }
 }
