@@ -6,6 +6,7 @@ pub mod kvm;
 pub mod oracle;
 pub mod oracle_client;
 pub mod oracle_server;
+pub mod otel;
 pub mod prefix;
 pub mod runtime;
 pub mod transcript;

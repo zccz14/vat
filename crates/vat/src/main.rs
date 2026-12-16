@@ -32,6 +32,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     let mut egress_allow: Vec<String> = Vec::new();
     let mut egress_allow_private = false;
     let mut enable_egress_proxy = true;
+    let mut enable_otel = true;
     let mut upstream_proxy_raw: Option<String> = std::env::var("VAT_UPSTREAM_PROXY")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -104,6 +105,9 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             }
             "--no-egress" => {
                 enable_egress_proxy = false;
+            }
+            "--no-otel" => {
+                enable_otel = false;
             }
             "--upstream-proxy" => {
                 upstream_proxy_raw = Some(
@@ -228,6 +232,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     config.kvm = kvm;
     config.egress_policy = egress_policy;
     config.enable_egress_proxy = enable_egress_proxy;
+    config.enable_otel = enable_otel;
     config.parallel_settle = Duration::from_millis(parallel_settle_ms);
     config.turn_timeout = Duration::from_millis(turn_timeout_ms);
     config.idle_ttl = Duration::from_secs(idle_ttl_secs);
@@ -317,6 +322,7 @@ async fn main() -> ExitCode {
         driver = ?manager.effective_driver_mode(),
         isolation = manager.effective_isolation().as_str(),
         egress_proxy = ?manager.egress_proxy_url(),
+        otel_endpoint = ?manager.otel_endpoint_url(),
         upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
         gateway_auth = cli.api_key.is_some(),
         guest_auth = manager.auth().status_for(guest_kind).configured,

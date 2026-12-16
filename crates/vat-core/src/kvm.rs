@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 use crate::egress::EgressHandler;
 use crate::oracle::OracleBroker;
 use crate::oracle_server::handle_oracle_stream;
+use crate::otel::OtelHandler;
 use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
 
 /// Guest-side mount point for the host-exported virtiofs directory.
@@ -42,6 +43,7 @@ pub const GUEST_WORKSPACE_DIR: &str = "/vat/workspace";
 pub const GUEST_HOME_DIR: &str = "/vat/home";
 pub const GUEST_TMP_DIR: &str = "/vat/tmp";
 pub const GUEST_EGRESS_PROXY_ADDR: &str = "127.0.0.1:18080";
+pub const GUEST_OTEL_ADDR: &str = "127.0.0.1:18082";
 pub const GUEST_ORACLE_SOCKET: &str = "/run/vat/oracle.sock";
 
 /// `VMADDR_PORT_ANY` lets the Linux kernel pick an unused host vsock port.
@@ -291,6 +293,7 @@ impl KvmInstance {
         cfg: &KvmConfig,
         broker: OracleBroker,
         egress: Option<EgressHandler>,
+        otel: Option<OtelHandler>,
     ) -> std::io::Result<Self> {
         let kernel_path = cfg.kernel_path.clone().ok_or_else(|| {
             std::io::Error::new(
@@ -327,13 +330,15 @@ impl KvmInstance {
         let _ = std::fs::remove_file(&virtiofs_sock);
         let _ = std::fs::remove_file(&qmp_sock);
 
-        // 1. Bind host AF_VSOCK listeners (control, egress, oracle) on kernel-chosen free ports.
+        // 1. Bind host AF_VSOCK listeners (control, egress, oracle, otel) on kernel-chosen free ports.
         let control_listener = VsockListener::bind(VMADDR_CID_ANY, VMADDR_PORT_ANY)?;
         let egress_listener = VsockListener::bind(VMADDR_CID_ANY, VMADDR_PORT_ANY)?;
         let oracle_listener = VsockListener::bind(VMADDR_CID_ANY, VMADDR_PORT_ANY)?;
+        let otel_listener = VsockListener::bind(VMADDR_CID_ANY, VMADDR_PORT_ANY)?;
         let control_port = control_listener.local_port();
         let egress_port = egress_listener.local_port();
         let oracle_port = oracle_listener.local_port();
+        let otel_port = otel_listener.local_port();
 
         // 2. Spawn per-vat virtiofsd exposing `share_dir` with `--cache never` for instant host observation.
         let mut virtiofsd_child = Command::new(&cfg.virtiofsd_bin)
@@ -402,9 +407,32 @@ impl KvmInstance {
         });
         bg_tasks.push(oracle_task);
 
+        let otel_vat_id = vat_id.to_string();
+        let otel_task = tokio::spawn(async move {
+            while let Ok((mut stream, peer_cid)) = otel_listener.accept().await {
+                if peer_cid != guest_cid {
+                    continue;
+                }
+                let handler = otel.clone();
+                let bound_vat = otel_vat_id.clone();
+                tokio::spawn(async move {
+                    if let Some(h) = handler {
+                        h.handle_stream(stream, Some(bound_vat)).await;
+                    } else {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+        bg_tasks.push(otel_task);
+
         // 4. Spawn QEMU KVM with `-nic none` (zero NICs), `vhost-user-fs-pci`, `vhost-vsock-pci`, and QMP.
         let append = format!(
-            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.id={vat_id}"
+            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.otel_port={otel_port} vat.id={vat_id}"
         );
         let mem_arg = format!("{}M", cfg.memory_mb);
         let memfd_obj = format!(
@@ -720,12 +748,14 @@ struct GuestCmdlineParams {
     egress_port: u32,
     oracle_port: u32,
     control_port: u32,
+    otel_port: Option<u32>,
 }
 
 fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
     let mut egress_port = None;
     let mut oracle_port = None;
     let mut control_port = None;
+    let mut otel_port = None;
 
     for token in raw.split_whitespace() {
         if let Some(v) = token.strip_prefix("vat.egress_port=") {
@@ -743,6 +773,11 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
                 v.parse::<u32>()
                     .map_err(|e| format!("vat.control_port: {e}"))?,
             );
+        } else if let Some(v) = token.strip_prefix("vat.otel_port=") {
+            otel_port = Some(
+                v.parse::<u32>()
+                    .map_err(|e| format!("vat.otel_port: {e}"))?,
+            );
         }
     }
 
@@ -750,6 +785,7 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
         egress_port: egress_port.ok_or("missing vat.egress_port in /proc/cmdline")?,
         oracle_port: oracle_port.ok_or("missing vat.oracle_port in /proc/cmdline")?,
         control_port: control_port.ok_or("missing vat.control_port in /proc/cmdline")?,
+        otel_port,
     })
 }
 
@@ -889,6 +925,22 @@ pub async fn run_vm_init() -> Result<(), String> {
         }
     });
 
+    // 2b. Optional loopback OTLP forwarder: 127.0.0.1:18082 -> host vsock otel_port.
+    if let Some(otel_port) = params.otel_port {
+        let otel_tcp = tokio::net::TcpListener::bind(GUEST_OTEL_ADDR)
+            .await
+            .map_err(|e| format!("bind {GUEST_OTEL_ADDR}: {e}"))?;
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = otel_tcp.accept().await {
+                tokio::spawn(async move {
+                    if let Ok(mut vsock) = VsockStream::connect(VMADDR_CID_HOST, otel_port).await {
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut vsock).await;
+                    }
+                });
+            }
+        });
+    }
+
     // 3. Connect control stream to host (retry briefly while virtio-vsock finishes init).
     let mut ctrl_stream = None;
     for _ in 0..100 {
@@ -969,7 +1021,8 @@ pub async fn run_vm_init() -> Result<(), String> {
                     .env("HTTP_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("HTTPS_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("ALL_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
-                    .env("NO_PROXY", "")
+                    .env("NO_PROXY", "127.0.0.1,localhost")
+                    .env("no_proxy", "127.0.0.1,localhost")
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
@@ -1064,10 +1117,11 @@ mod tests {
 
     #[test]
     fn parses_guest_kernel_cmdline_ports() {
-        let raw = "console=ttyS0 quiet panic=-1 vat.egress_port=10042 vat.oracle_port=20042 vat.control_port=30042 vat.id=vat_abc";
+        let raw = "console=ttyS0 quiet panic=-1 vat.egress_port=10042 vat.oracle_port=20042 vat.control_port=30042 vat.otel_port=40042 vat.id=vat_abc";
         let p = parse_guest_cmdline(raw).unwrap();
         assert_eq!(p.egress_port, 10042);
         assert_eq!(p.oracle_port, 20042);
         assert_eq!(p.control_port, 30042);
+        assert_eq!(p.otel_port, Some(40042));
     }
 }
