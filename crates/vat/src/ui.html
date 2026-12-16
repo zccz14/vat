@@ -99,9 +99,9 @@
         <div class="sub" id="m-snaps">空闲快照: 0</div>
       </div>
       <div class="card">
-        <div class="label">Claude 账户凭据</div>
+        <div class="label" id="m-auth-label">客机账户凭据</div>
         <div class="val" id="m-auth">未配置</div>
-        <div class="sub" id="m-auth-sub">支持 setup-token / API Key / credentials.json</div>
+        <div class="sub" id="m-auth-sub">支持 Claude / Codex 宿主机凭据托管</div>
       </div>
       <div class="card">
         <div class="label">出站放行 / 拦截</div>
@@ -111,17 +111,17 @@
     </div>
 
     <section>
-      <h2>Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）</h2>
+      <h2 id="auth-heading">客机账户凭据托管（宿主机 0600 落盘 + 自动预置无头配置）</h2>
       <div class="grid-auth">
         <select id="auth-mode">
-          <option value="oauth_token">订阅长期 Token（claude setup-token）</option>
-          <option value="api_key">Anthropic API Key</option>
-          <option value="credentials_json">~/.claude/.credentials.json 原文</option>
+          <option value="oauth_token">订阅长期 Token（Claude setup-token / Codex Token）</option>
+          <option value="api_key">API Key（ANTHROPIC_API_KEY / OPENAI_API_KEY）</option>
+          <option value="credentials_json">凭据 JSON（.credentials.json / ~/.codex/auth.json）</option>
         </select>
-        <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01）">
+        <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01 / codex-main）">
       </div>
       <div style="margin-top:10px">
-        <textarea id="auth-secret" style="min-height:68px" placeholder="粘贴 sk-ant-oat01-... / sk-ant-api03-... 或 .credentials.json 内容（仅写入宿主机 0600 凭据库，GET 永不回显明文）"></textarea>
+        <textarea id="auth-secret" style="min-height:68px" placeholder="粘贴 setup-token / API Key / .credentials.json 或 ~/.codex/auth.json 内容（仅写入宿主机 0600 凭据库，GET 永不回显明文）"></textarea>
       </div>
       <div class="row">
         <button id="auth-save-btn">保存并立即生效</button>
@@ -193,6 +193,9 @@
     keyInput.addEventListener('input', () => {
       sessionStorage.setItem('vat_gw_key', keyInput.value);
     });
+    document.getElementById('payload').addEventListener('input', () => {
+      window.__vatPayloadTouched = true;
+    });
 
     function authHeaders(extra = {}) {
       const h = { ...extra };
@@ -209,8 +212,21 @@
           return;
         }
         const data = await res.json();
+        const guestKind = data.guest_kind || 'claude';
         document.getElementById('meta').textContent =
-          `isolation=${data.isolation_mode} | driver=${data.driver_mode}`;
+          `guest=${guestKind} | isolation=${data.isolation_mode} | driver=${data.driver_mode}`;
+        document.getElementById('m-auth-label').textContent =
+          guestKind === 'codex' ? 'Codex 账户凭据' : 'Claude 账户凭据';
+        document.getElementById('auth-heading').textContent =
+          guestKind === 'codex'
+            ? 'Codex 账户凭据托管（宿主机 0600 落盘 + 自动预置 .codex/config.toml & 剥离 refresh_token）'
+            : 'Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）';
+        if (guestKind === 'codex' && !window.__vatPayloadTouched) {
+          const ta = document.getElementById('payload');
+          if (ta.value.includes('claude-sonnet-4-5')) {
+            ta.value = ta.value.replace('claude-sonnet-4-5', 'gpt-5.4');
+          }
+        }
         document.getElementById('m-vats').textContent =
           `${data.active_vats} / ${data.max_vats || '∞'}`;
         document.getElementById('m-reaped').textContent =

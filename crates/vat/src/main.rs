@@ -7,6 +7,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use vat::api::build_app_with_api_key;
 use vat_core::egress::{EgressPolicy, UpstreamProxyConfig};
+use vat_core::fs_layout::GuestKind;
 use vat_core::kvm::KvmConfig;
 use vat_core::runtime::{DriverMode, IsolationMode, VatConfig, VatManager};
 
@@ -23,9 +24,10 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
         .filter(|s| !s.trim().is_empty());
     let mut data_dir = std::env::temp_dir().join("vat-runtime");
     let mut oracle_bin = default_oracle_bin();
-    let mut guest_program = "claude".to_string();
+    let mut guest_kind = GuestKind::Auto;
+    let mut guest_program: Option<String> = None;
     let mut guest_args: Vec<String> = Vec::new();
-    let mut driver_mode = DriverMode::Persistent;
+    let mut driver_mode: Option<DriverMode> = None;
     let mut isolation = IsolationMode::Auto;
     let mut egress_allow: Vec<String> = Vec::new();
     let mut egress_allow_private = false;
@@ -59,19 +61,28 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             "--oracle-bin" => {
                 oracle_bin = PathBuf::from(it.next().ok_or("--oracle-bin requires a path")?);
             }
+            "--guest-kind" => {
+                let raw = it.next().ok_or("--guest-kind requires auto|claude|codex")?;
+                guest_kind = match raw.as_str() {
+                    "auto" => GuestKind::Auto,
+                    "claude" => GuestKind::Claude,
+                    "codex" => GuestKind::Codex,
+                    other => return Err(format!("invalid --guest-kind value: {other}")),
+                };
+            }
             "--guest-cmd" => {
-                guest_program = it.next().ok_or("--guest-cmd requires a program")?;
+                guest_program = Some(it.next().ok_or("--guest-cmd requires a program")?);
             }
             "--guest-arg" => {
                 guest_args.push(it.next().ok_or("--guest-arg requires a value")?);
             }
             "--driver" => {
                 let raw = it.next().ok_or("--driver requires persistent|per-turn")?;
-                driver_mode = match raw.as_str() {
+                driver_mode = Some(match raw.as_str() {
                     "persistent" => DriverMode::Persistent,
                     "per-turn" => DriverMode::PerTurn,
                     other => return Err(format!("invalid --driver value: {other}")),
-                };
+                });
             }
             "--isolation" => {
                 let raw = it
@@ -188,11 +199,21 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
         None => None,
     };
 
+    let guest_program = guest_program.unwrap_or_else(|| match guest_kind {
+        GuestKind::Codex => "codex".to_string(),
+        GuestKind::Auto | GuestKind::Claude => "claude".to_string(),
+    });
+    let resolved_guest_kind = guest_kind.resolve(&guest_program);
+    let driver_mode = driver_mode.unwrap_or(match resolved_guest_kind {
+        GuestKind::Codex => DriverMode::PerTurn,
+        GuestKind::Auto | GuestKind::Claude => DriverMode::Persistent,
+    });
+
     let egress_policy = if egress_allow.is_empty() {
         EgressPolicy {
             allow_private_ips: egress_allow_private,
             upstream_proxy,
-            ..EgressPolicy::default()
+            ..EgressPolicy::for_guest(resolved_guest_kind)
         }
     } else {
         EgressPolicy::with_allowed(egress_allow, egress_allow_private)
@@ -200,6 +221,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     };
 
     let mut config = VatConfig::new(data_dir, oracle_bin, guest_program);
+    config.guest_kind = guest_kind;
     config.guest_args = guest_args;
     config.driver_mode = driver_mode;
     config.isolation = isolation;
@@ -288,13 +310,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    let guest_kind = manager.effective_guest_kind();
     tracing::info!(
         listen = %cli.listen,
+        guest_kind = guest_kind.as_str(),
+        driver = ?manager.effective_driver_mode(),
         isolation = manager.effective_isolation().as_str(),
         egress_proxy = ?manager.egress_proxy_url(),
         upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
         gateway_auth = cli.api_key.is_some(),
-        claude_auth = manager.auth().status().configured,
+        guest_auth = manager.auth().status_for(guest_kind).configured,
         "vat gateway ready — Observatory UI at http://{}/",
         cli.listen
     );
@@ -412,6 +437,30 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .insecure_skip_verify
+        );
+    }
+
+    #[test]
+    fn guest_kind_codex_sets_codex_defaults_and_openai_egress() {
+        let cli = parse_cli(["--guest-kind", "codex"].into_iter().map(String::from))
+            .expect("parse codex flags");
+        assert_eq!(cli.config.guest_kind, GuestKind::Codex);
+        assert_eq!(cli.config.guest_program, "codex");
+        assert_eq!(cli.config.driver_mode, DriverMode::PerTurn);
+        assert!(
+            cli.config
+                .egress_policy
+                .is_target_allowed("api.openai.com", 443)
+        );
+        assert!(
+            cli.config
+                .egress_policy
+                .is_target_allowed("chatgpt.com", 443)
+        );
+        assert!(
+            !cli.config
+                .egress_policy
+                .is_target_allowed("api.anthropic.com", 443)
         );
     }
 }

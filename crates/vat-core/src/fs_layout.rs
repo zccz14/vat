@@ -3,6 +3,67 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+/// Supported unmodified guest Agent CLI families orchestrated by Vat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum GuestKind {
+    /// Auto-detects the guest family from the basename of `guest_program`
+    /// (`codex` -> `Codex`, otherwise `Claude`).
+    #[default]
+    Auto,
+    /// Anthropic Claude Code CLI (`claude`, `CLAUDE.md`, `.claude/projects/.../*.jsonl`).
+    Claude,
+    /// OpenAI Codex CLI (`codex`, `AGENTS.md`, `.codex/sessions/.../rollout-*.jsonl`).
+    Codex,
+}
+
+impl GuestKind {
+    /// Resolves `Auto` against the configured guest binary name.
+    pub fn resolve(self, program: &str) -> Self {
+        match self {
+            Self::Auto => {
+                if is_codex_program(program) {
+                    Self::Codex
+                } else {
+                    Self::Claude
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+        }
+    }
+
+    pub fn is_claude(self) -> bool {
+        self == Self::Claude
+    }
+
+    pub fn is_codex(self) -> bool {
+        self == Self::Codex
+    }
+
+    /// Workspace instruction file natively discovered by this guest CLI.
+    pub fn instruction_filename(self) -> &'static str {
+        match self {
+            Self::Codex => "AGENTS.md",
+            Self::Auto | Self::Claude => "CLAUDE.md",
+        }
+    }
+}
+
+fn is_codex_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "codex")
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
@@ -11,38 +72,49 @@ pub struct ToolSpec {
 }
 
 /// Materializes downstream system instructions and tool definitions into the
-/// virtual workspace exposed to the guest Agent via FUSE/virtiofs.
-///
-/// The guest discovers instructions naturally via `CLAUDE.md` and invokes
-/// external tools through the local `vat-oracle` binary rather than foreign
-/// MCP tool schemas.
+/// virtual workspace exposed to a Claude guest (`CLAUDE.md` + `.oracle/schemas/*.json`).
 pub fn materialize_workspace(
+    system_prompt: &str,
+    tools: &[ToolSpec],
+    oracle_bin: &str,
+) -> BTreeMap<String, String> {
+    materialize_workspace_for_guest(GuestKind::Claude, system_prompt, tools, oracle_bin)
+}
+
+/// Materializes downstream system instructions and tool definitions into the
+/// virtual workspace exposed to the selected guest family (`CLAUDE.md` for
+/// Claude Code, `AGENTS.md` for Codex CLI) plus `.oracle/schemas/*.json`.
+///
+/// The guest discovers instructions natively and invokes external tools through
+/// the local `vat-oracle` binary rather than foreign MCP tool schemas.
+pub fn materialize_workspace_for_guest(
+    guest_kind: GuestKind,
     system_prompt: &str,
     tools: &[ToolSpec],
     oracle_bin: &str,
 ) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
 
-    let mut claude_md = String::new();
+    let mut instructions_md = String::new();
     let trimmed = system_prompt.trim();
     if !trimmed.is_empty() {
-        claude_md.push_str(trimmed);
-        claude_md.push_str("\n\n");
+        instructions_md.push_str(trimmed);
+        instructions_md.push_str("\n\n");
     }
 
-    claude_md.push_str("## Environment Oracle\n\n");
-    claude_md.push_str(
+    instructions_md.push_str("## Environment Oracle\n\n");
+    instructions_md.push_str(
         "External capabilities in this workspace are provided through the local Oracle CLI.\n",
     );
-    claude_md.push_str(&format!(
+    instructions_md.push_str(&format!(
         "Invoke a tool by running `{oracle_bin} --tool <name> --args '<json>'`.\n"
     ));
-    claude_md.push_str("Full JSON schemas are stored in `.oracle/schemas/<name>.json`.\n");
+    instructions_md.push_str("Full JSON schemas are stored in `.oracle/schemas/<name>.json`.\n");
 
     if !tools.is_empty() {
-        claude_md.push_str("\n### Available Oracle Tools\n\n");
+        instructions_md.push_str("\n### Available Oracle Tools\n\n");
         for tool in tools {
-            claude_md.push_str(&format!("- `{}`: {}\n", tool.name, tool.description.trim()));
+            instructions_md.push_str(&format!("- `{}`: {}\n", tool.name, tool.description.trim()));
             let schema_path = format!(".oracle/schemas/{}.json", sanitize_filename(&tool.name));
             let schema_json = serde_json::to_string_pretty(&tool.input_schema)
                 .unwrap_or_else(|_| "{}".to_string());
@@ -50,12 +122,15 @@ pub fn materialize_workspace(
         }
     }
 
-    files.insert("CLAUDE.md".to_string(), claude_md);
+    files.insert(
+        guest_kind.instruction_filename().to_string(),
+        instructions_md,
+    );
     files
 }
 
-/// Writes materialized workspace files (`CLAUDE.md` and `.oracle/schemas/*.json`)
-/// into `workspace_dir`, creating parent directories as needed.
+/// Writes materialized workspace files (`CLAUDE.md`/`AGENTS.md` and
+/// `.oracle/schemas/*.json`) into `workspace_dir`, creating parent directories.
 pub fn write_workspace_files(
     workspace_dir: &Path,
     files: &BTreeMap<String, String>,
@@ -96,6 +171,84 @@ pub fn session_jsonl_path(home_dir: &Path, workspace_dir: &Path, session_id: &st
         .join(format!("{session_id}.jsonl"))
 }
 
+/// Root directory where Codex CLI persists session rollout JSONL logs inside an
+/// isolated vat home directory (`$CODEX_HOME/sessions`).
+pub fn codex_sessions_dir(home_dir: &Path) -> PathBuf {
+    home_dir.join(".codex").join("sessions")
+}
+
+/// Deterministic native Codex rollout JSONL path used for cold-replay
+/// materialization or mock guests inside an isolated vat home directory.
+pub fn codex_rollout_path(home_dir: &Path, session_id: &str) -> PathBuf {
+    codex_sessions_dir(home_dir)
+        .join("2026")
+        .join("01")
+        .join("01")
+        .join(format!("rollout-2026-01-01T00-00-00-{session_id}.jsonl"))
+}
+
+/// Scans `<home>/.codex/sessions` recursively for a Codex rollout JSONL file.
+/// Prefers an exact `*-<session_id>.jsonl` match; if real `codex exec` created
+/// a fresh thread ID inside this isolated Vat, returns the newest rollout file.
+pub fn find_codex_rollout_file(home_dir: &Path, session_id: &str) -> Option<PathBuf> {
+    let root = codex_sessions_dir(home_dir);
+    if !root.exists() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    collect_rollout_files(&root, &mut candidates);
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let suffix = format!("-{session_id}.jsonl");
+    if let Some(exact) = candidates.iter().find(|p| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.ends_with(&suffix))
+    }) {
+        return Some(exact.clone());
+    }
+
+    // Fall back to the lexicographically newest rollout file (timestamps sort chronologically).
+    candidates.sort();
+    candidates.pop()
+}
+
+fn collect_rollout_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_rollout_files(&path, out);
+        } else if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// Resolves the canonical session transcript path for the given guest kind.
+pub fn session_file_path_for_guest(
+    guest_kind: GuestKind,
+    home_dir: &Path,
+    workspace_dir: &Path,
+    session_id: &str,
+) -> PathBuf {
+    match guest_kind {
+        GuestKind::Codex => find_codex_rollout_file(home_dir, session_id)
+            .unwrap_or_else(|| codex_rollout_path(home_dir, session_id)),
+        GuestKind::Auto | GuestKind::Claude => {
+            session_jsonl_path(home_dir, workspace_dir, session_id)
+        }
+    }
+}
+
 fn sanitize_filename(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -111,6 +264,7 @@ fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+    use uuid::Uuid;
 
     use super::*;
 
@@ -136,6 +290,45 @@ mod tests {
             .get(".oracle/schemas/fs_read.json")
             .expect("sanitized schema file present");
         assert!(schema.contains("\"required\""));
+    }
+
+    #[test]
+    fn materializes_agents_md_and_discovers_codex_rollout() {
+        assert_eq!(GuestKind::Auto.resolve("codex"), GuestKind::Codex);
+        assert_eq!(
+            GuestKind::Auto.resolve("/mnt/rootfs/usr/local/bin/codex"),
+            GuestKind::Codex
+        );
+        assert_eq!(GuestKind::Auto.resolve("claude"), GuestKind::Claude);
+        assert_eq!(GuestKind::Codex.instruction_filename(), "AGENTS.md");
+
+        let tools = vec![ToolSpec {
+            name: "db.query".to_string(),
+            description: "Run SQL query".to_string(),
+            input_schema: json!({"type": "object"}),
+        }];
+        let files = materialize_workspace_for_guest(
+            GuestKind::Codex,
+            "Use concise replies.",
+            &tools,
+            "vat-oracle",
+        );
+        assert!(files.contains_key("AGENTS.md"));
+        assert!(!files.contains_key("CLAUDE.md"));
+        assert!(files.contains_key(".oracle/schemas/db_query.json"));
+
+        let home = std::env::temp_dir().join(format!("vat-codex-home-{}", Uuid::new_v4().simple()));
+        let rollout_dir = codex_sessions_dir(&home).join("2026").join("12").join("16");
+        std::fs::create_dir_all(&rollout_dir).unwrap();
+        let file = rollout_dir.join("rollout-2026-12-16T22-00-00-thread-abc.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+
+        assert_eq!(
+            find_codex_rollout_file(&home, "thread-abc"),
+            Some(file.clone())
+        );
+        assert_eq!(find_codex_rollout_file(&home, "other-id"), Some(file));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

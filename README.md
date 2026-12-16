@@ -1,6 +1,6 @@
 # vat — 面向未魔改 Agent CLI 的「缸中之脑」隔离运行时
 
-**`vat`** 将未魔改的有状态 Agent CLI（例如 Claude Code）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
+**`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code** 与 **OpenAI Codex CLI**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
 
 架构不变量与设计原则见 [`SOUL.md`](./SOUL.md)。
 
@@ -24,38 +24,43 @@
 │            │   (--cache never)      │                      │            │
 │  ┌─────────┴──────────────┬─────────┴──────────────────────▼─────────┐  │
 │  │ Linux KVM MicroVM      │  -enable-kvm -nic none（客机仅有 `lo`）    │  │
-│  │  /mnt/rootfs (只读)    │  ext4: claude CLI + 动态库 + OS 根 CA     │  │
-│  │  /vat/workspace ◄──────┘  CLAUDE.md + .oracle/schemas/*.json      │  │
-│  │  /vat/home/.claude/...    预置防弹窗 .claude.json & .jsonl 零拷贝   │  │
+│  │  /mnt/rootfs (只读)    │  ext4: claude / codex CLI + OS 根 CA     │  │
+│  │  /vat/workspace ◄──────┘  CLAUDE.md / AGENTS.md + .oracle/schemas │  │
+│  │  /vat/home/...            防弹窗配置 & .jsonl / rollout 零拷贝观测  │  │
 │  │  vat vm-init (PID 1)      127.0.0.1:18080 & /run/vat/oracle.sock  │  │
-│  │  未魔改 claude CLI        调用 `vat-oracle` -> 在宿主机阻塞挂起     │  │
+│  │  未魔改 claude / codex    调用 `vat-oracle` -> 在宿主机阻塞挂起     │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 └───────────────────────────────────┬─────────────────────────────────────┘
-                                    │ CONNECT api.anthropic.com:443
+                                    │ CONNECT api.anthropic.com:443 /
+                                    │         api.openai.com:443 / chatgpt.com:443
                                     │ （可选 HTTPS Proxy + Basic 认证，
                                     │  零 TLS MITM，严格 Fail-Closed）
                                     ▼
                          专用上游 HTTPS Proxy
                                     │
                                     ▼
-                           api.anthropic.com:443
+                     上游 LLM 端点（零自定义根 CA）
 ```
 
 ### 核心特性
 
+- **双客机原生支持（Claude Code & OpenAI Codex CLI，`--guest-kind auto|claude|codex`）**：
+  - **Claude Code（`claude`）**：工作区自动物化 `CLAUDE.md` 与 `.oracle/schemas/*.json`，自动生成 UUID v4 `--session-id`，注入 `--print --dangerously-skip-permissions --output-format stream-json --verbose`（常驻模式自动加 `--input-format stream-json`）与 `--model`，实时 tail `.claude/projects/.../*.jsonl` 提取回复、工具栅栏与精确 `TokenUsage`。
+  - **OpenAI Codex CLI（`codex`）**：工作区自动物化 `AGENTS.md` 与 `.oracle/schemas/*.json`，默认切换为 `per-turn` 模式，自动以 `codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --json -m <model>` 与 `codex exec ... resume <thread_id>` 驱动；零拷贝扫描 `$CODEX_HOME/sessions/**/rollout-*.jsonl`，动态绑定真实 `thread_id` 并按 `event_msg:token_count` 增量去重统计 `input_tokens`、`cache_read_input_tokens`（映射 `cached_input_tokens`）、`output_tokens` 与 `reasoning_output_tokens`——**全程无需解码 HTTPS**。
+  - **按客机自动收紧默认出站白名单**：Claude 模式仅放行 Anthropic 域名；Codex 模式仅放行 `api.openai.com:443`、`chatgpt.com:443`、`auth.openai.com:443`、`ab.chatgpt.com:443`。
 - **真 Linux KVM MicroVM 强隔离（`--isolation linux-kvm`）**：
   - 使用 `-enable-kvm -nic none` 启动 QEMU MicroVM——客机内核**没有任何外网/虚拟网卡**（仅有 `lo`），从内核与硬件层杜绝直连公网、宿主机回环或内网绕过（直接 `ENETUNREACH`）。
   - **VirtIO-vsock（`AF_VSOCK`）**：仅在宿主机 CID `2` 与每台 VM 唯一 `guest_cid` 之间建立三条鉴权通道，分别承载控制面、出站代理隧道与阻塞式 `vat-oracle` RPC。
-  - **只读 Claude Rootfs（`--kvm-rootfs`）**：由 `scripts/build-claude-rootfs.sh` 免 root 构建只读 ext4 镜像挂载至 `/mnt/rootfs`，`vm-init` 自动衔接 `PATH`、`LD_LIBRARY_PATH` 与系统根 CA 证书（`/etc/ssl/certs/ca-certificates.crt`）。
-  - **真实 `claude` CLI 无头契约**：自动生成标准 UUID v4 `--session-id`，并在调用 `claude` 时自动注入 `--print --dangerously-skip-permissions --output-format stream-json --verbose`（常驻模式自动加 `--input-format stream-json`）与 `--model`。
+  - **只读 Rootfs（`--kvm-rootfs`）**：由 `scripts/build-claude-rootfs.sh` 或 `scripts/build-codex-rootfs.sh` 免 root 构建只读 ext4 镜像挂载至 `/mnt/rootfs`，`vm-init` 自动衔接 `PATH`、`LD_LIBRARY_PATH` 与系统根 CA 证书（`/etc/ssl/certs/ca-certificates.crt`）。
   - **硬件级时间冻结与自动回收**：`Suspended` 时通过 QMP `stop` 冻结全部 vCPU 与 `kvmclock`；支持空闲 TTL（`--idle-ttl-secs`）与最大并发 VM 上限（`--max-vats` LRU 回收），回收后仍保留空闲安全点快照，后续请求无感命中 `fork_snapshot`。
-- **宿主机 Claude 账户凭据托管与防弹窗引导**：
-  - 支持在 Observatory 控制台或 `PUT /v1/auth` 中在线配置（宿主机 `0600` 落盘，GET 永不回显明文），也兼容环境变量 `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`。
-  - 每个 Vat 启动时自动预置 `.claude.json`（`hasCompletedOnboarding: true`、工作区信任）与 `.claude/settings.json`，在 `.credentials.json` 模式下自动剥离客机侧 `refreshToken`，防止并发 Vat 互相顶废一次性刷新令牌。
+- **宿主机账户凭据托管与无头防弹窗预置**：
+  - 支持在 Observatory 控制台或 `PUT /v1/auth` 中在线配置（宿主机 `0600` 落盘，GET 永不回显明文），也兼容环境变量：
+    - Claude：`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `~/.claude/.credentials.json`（自动预置 `.claude.json` & `.claude/settings.json`，剥离客机副本 `refreshToken`）。
+    - Codex：`OPENAI_API_KEY` / `CODEX_API_KEY` / `~/.codex/auth.json`（自动预置 `$CODEX_HOME/config.toml` 并固定 `cli_auth_credentials_store = "file"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，剥离客机副本 `tokens.refresh_token` 防并发刷新竞争）。
 - **专用上游 HTTP/HTTPS Proxy 出口（`--upstream-proxy`）**：
   - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（`VAT_UPSTREAM_PROXY`），纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
 - **完整 Anthropic Messages 接口与网关鉴权**：
-  - `POST /v1/messages`：完整支持非流式 JSON 与 **`stream: true` 标准 Anthropic SSE 流式事件**，返回 `usage`（含缓存读写 token）及 `x-vat-route` / `x-vat-id` / `x-vat-session-id` 响应头。
+  - `POST /v1/messages`：完整支持非流式 JSON 与 **`stream: true` 标准 Anthropic SSE 流式事件**，返回 `usage`（含缓存读写与推理 token）及 `x-vat-route` / `x-vat-id` / `x-vat-session-id` 响应头。
   - `--api-key` / `VAT_API_KEY`：对 `/v1/messages`、`/v1/vats`、`/v1/auth` 强制常量时间 `x-api-key` / `Authorization: Bearer` 校验。
 
 ## Linux（KVM）快速开始
@@ -68,7 +73,7 @@ sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static cpio e2fsprogs 
 sudo usermod -aG kvm "$USER"   # 重新登录生效，或使用 `sg kvm` 运行
 ```
 
-### 2. 编译 `vat`、构建客机 Initramfs 与 Claude Rootfs
+### 2. 编译 `vat`、构建客机 Initramfs 与只读 Rootfs
 
 ```bash
 cargo build --workspace --release --locked
@@ -78,23 +83,30 @@ cargo build --workspace --release --locked
   --vat-bin target/release/vat \
   --output /var/lib/vat/guest-initramfs.cpio.gz
 
-# 2) 构建只读 Claude ext4 rootfs（免 root；支持原生 claude 二进制或 Node 版 claude）
+# 2A) 构建只读 Claude ext4 rootfs（免 root；支持原生 claude 二进制或 Node 版 claude）
 ./scripts/build-claude-rootfs.sh \
   --claude-bin "$(command -v claude)" \
   --output /var/lib/vat/claude-rootfs.ext4
+
+# 2B) 或构建只读 Codex ext4 rootfs（免 root；推荐直接使用 openai/codex 官方静态 musl 二进制）
+./scripts/build-codex-rootfs.sh \
+  --codex-bin "$(command -v codex)" \
+  --output /var/lib/vat/codex-rootfs.ext4
 ```
 
-### 3. 配置 Claude 账户凭据（任选其一）
+### 3. 配置客机账户凭据（任选其一）
 
 - **方式一：Observatory 控制台 / `PUT /v1/auth` 在线托管（推荐）**
-  启动网关后打开 `http://127.0.0.1:8787/`，在「Claude 账户凭据托管」卡片中粘贴以下任一种凭据并保存（仅写入宿主机 `0600` 凭据库）：
-  - `oauth_token`：在已登录机器运行 `claude setup-token` 签发的 `sk-ant-oat01-...` 订阅长期 Token；
-  - `api_key`：Anthropic Console 的 `sk-ant-api03-...`；
-  - `credentials_json`：`~/.claude/.credentials.json` 原文。
+  启动网关后打开 `http://127.0.0.1:8787/`，在「账户凭据托管」卡片中选择对应模式并保存（仅写入宿主机 `0600` 凭据库）：
+  - Claude：`oauth_token`（`claude setup-token`）、`api_key`（`ANTHROPIC_API_KEY`）或 `credentials_json`（`~/.claude/.credentials.json`）；
+  - Codex：`api_key`（`OPENAI_API_KEY`）或 `credentials_json`（`~/.codex/auth.json`）。
 - **方式二：环境变量直接注入**
-  直接导出 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`，`vat` 会自动识别并注入每个 Vat。
+  - Claude：导出 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`；
+  - Codex：导出 `OPENAI_API_KEY` 或 `CODEX_API_KEY`。
 
-### 4. 启动网关（KVM + 专用上游 HTTPS Proxy + 网关鉴权）
+### 4. 启动网关
+
+**运行 Claude Code（KVM + 专用上游 HTTPS Proxy + 网关鉴权）：**
 
 ```bash
 export VAT_API_KEY="vat_sk_change_me"
@@ -109,7 +121,25 @@ export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
   --kvm-rootfs /var/lib/vat/claude-rootfs.ext4 \
   --idle-ttl-secs 600 \
   --max-vats 16 \
-  --guest-cmd claude
+  --guest-kind claude
+```
+
+**运行 OpenAI Codex CLI（KVM + 自动 OpenAI 出站白名单 + `per-turn` 模式）：**
+
+```bash
+export VAT_API_KEY="vat_sk_change_me"
+export VAT_UPSTREAM_PROXY="https://user:pass@proxy.corp.example:8443"
+export OPENAI_API_KEY="sk-proj-..."
+
+./target/release/vat \
+  --listen 127.0.0.1:8788 \
+  --data-dir /var/lib/vat/runtime-codex \
+  --isolation linux-kvm \
+  --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
+  --kvm-rootfs /var/lib/vat/codex-rootfs.ext4 \
+  --idle-ttl-secs 600 \
+  --max-vats 16 \
+  --guest-kind codex
 ```
 
 流式调用 `POST /v1/messages` 示例：
@@ -173,21 +203,22 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--listen <host:port>` | `127.0.0.1:8787` | 网关监听地址 |
 | `--api-key <key>` | `$VAT_API_KEY` | 网关访问密钥（启用后校验 `x-api-key` / `Bearer`） |
 | `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 工作区、凭据库、virtiofs 共享目录与快照根路径 |
+| `--guest-kind <kind>` | `auto` | 客机 CLI 家族：`auto` \| `claude` \| `codex`（`codex` 自动默认 `codex` 命令、`per-turn` 模式与 OpenAI 白名单） |
+| `--guest-cmd <prog>` | 按 `guest-kind` 推导 | 客机内运行的未魔改 Agent CLI 命令（`claude` / `codex` 或自定义路径） |
+| `--guest-arg <arg>` | 无 | 可重复传入，追加给客机 CLI 的额外启动参数 |
 | `--isolation <mode>` | `auto` | 隔离模式：`auto` \| `linux-kvm` \| `linux-userns` \| `process` |
-| `--driver <mode>` | `persistent` | 驱动模式：`persistent`（常驻 `stream-json`）\| `per-turn`（按轮 `--resume`） |
+| `--driver <mode>` | Claude=`persistent` / Codex=`per-turn` | 驱动模式：`persistent`（常驻 `stream-json`）\| `per-turn`（按轮恢复会话） |
 | `--idle-ttl-secs <n>` | `600` | 空闲 Vat 自动回收 TTL（秒，`0` 关闭；回收时保留安全点快照） |
 | `--max-vats <n>` | `16` | 最大并发活跃 Vat 上限（`0` 不限制；超限时按 LRU 回收最旧空闲 Vat） |
 | `--upstream-proxy <url>` | `$VAT_UPSTREAM_PROXY` | 专用上游代理 `http(s)://[user:pass@]host:port` |
 | `--upstream-proxy-insecure` | `false` | 仅跳过上游 HTTPS 代理跳的 TLS 证书校验 |
-| `--egress-allow <host:port>` | Anthropic 默认域名 | 可重复传入，覆盖 L3/L4 `CONNECT` 域名白名单 |
+| `--egress-allow <host:port>` | 按 `guest-kind` 默认白名单 | 可重复传入，覆盖 L3/L4 `CONNECT` 域名白名单 |
 | `--passthrough-env <name>` | 无 | 可重复传入，显式透传给客机的额外环境变量名 |
 | `--kvm-kernel <path>` | `/boot/vmlinuz-$(uname -r)` | KVM MicroVM 启动使用的 Linux 内核镜像 |
 | `--kvm-initrd <path>` | 无 | 由 `scripts/build-guest-initramfs.sh` 构建的客机 initramfs |
-| `--kvm-rootfs <path>` | 无 | 由 `scripts/build-claude-rootfs.sh` 构建的只读 ext4 镜像（挂载至 `/mnt/rootfs`） |
+| `--kvm-rootfs <path>` | 无 | 由 `build-claude-rootfs.sh` 或 `build-codex-rootfs.sh` 构建的只读 ext4 镜像（挂载至 `/mnt/rootfs`） |
 | `--kvm-mem-mb <mb>` | `512` | 单台 MicroVM 分配内存（MB） |
 | `--kvm-vcpus <n>` | `1` | 单台 MicroVM 分配 vCPU 核数 |
-| `--guest-cmd <prog>` | `claude` | 客机内运行的未魔改 Agent CLI 命令 |
-| `--guest-arg <arg>` | 无 | 可重复传入，追加给客机 CLI 的额外启动参数 |
 
 ## 开源协议
 
