@@ -108,6 +108,11 @@
         <div class="val" id="m-egress">-</div>
         <div class="sub" id="m-upstream">direct allowlist</div>
       </div>
+      <div class="card">
+        <div class="label">OTLP 原生遥测 (零 MITM)</div>
+        <div class="val" id="m-otel">0 tok</div>
+        <div class="sub" id="m-otel-sub">req=0 | cache=0 | cost=$0.0000</div>
+      </div>
     </div>
 
     <section>
@@ -254,6 +259,17 @@
         } else {
           document.getElementById('m-egress').textContent = 'disabled';
           document.getElementById('m-upstream').textContent = 'egress proxy disabled';
+        }
+
+        if (data.otel) {
+          const tu = data.otel.token_usage || {};
+          const totalTok = (tu.input_tokens || 0) + (tu.output_tokens || 0);
+          document.getElementById('m-otel').textContent = `${totalTok} tok`;
+          document.getElementById('m-otel-sub').textContent =
+            `req=${data.otel.api_requests || 0} err=${data.otel.api_errors || 0} | cache=${tu.cache_read_input_tokens || 0} | $${(data.otel.estimated_cost_usd || 0).toFixed(4)}`;
+        } else {
+          document.getElementById('m-otel').textContent = 'disabled';
+          document.getElementById('m-otel-sub').textContent = '--no-otel';
         }
 
         const vb = document.getElementById('vats-body');

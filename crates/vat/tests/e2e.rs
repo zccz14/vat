@@ -1846,3 +1846,215 @@ async fn e2e_codex_guest_lifecycle_agents_md_oracle_usage_and_fork() {
     let _ = child.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_native_otlp_telemetry_collector_for_claude_and_codex() {
+    let dir = std::env::temp_dir().join(format!("vo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Mock guest that verifies native OTLP env vars & Codex `[otel]` config.toml
+    // and pushes real OTLP/HTTP JSON batches over loopback while EgressProxy is active.
+    let otel_guest = dir.join("otel_mock_guest.py");
+    std::fs::write(
+        &otel_guest,
+        r#"#!/usr/bin/env python3
+import json
+import os
+import sys
+import urllib.request
+
+def append_jsonl(path, rec):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(rec) + "\n")
+        f.flush()
+
+def post_json(url, payload, headers):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status
+
+def main():
+    args = sys.argv[1:]
+    prompt = ""
+    i = 0
+    while i < len(args):
+        if args[i] == "-p" and i + 1 < len(args):
+            prompt = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    kind = os.environ.get("VAT_GUEST_KIND", "claude")
+    vat_id = os.environ["VAT_ID"]
+    sess_file = os.environ["VAT_SESSION_FILE"]
+
+    if kind == "codex":
+        codex_home = os.environ["CODEX_HOME"]
+        cfg = open(os.path.join(codex_home, "config.toml"), encoding="utf-8").read()
+        assert "[otel]" in cfg and 'protocol = "json"' in cfg, f"missing otel config: {cfg}"
+        ep = os.environ["VAT_OTEL_ENDPOINT"].rstrip("/")
+        st = post_json(
+            f"{ep}/v1/logs",
+            {
+                "resourceLogs": [{
+                    "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "codex_exec"}}]},
+                    "scopeLogs": [{
+                        "logRecords": [
+                            {"attributes": [
+                                {"key": "event.name", "value": {"stringValue": "codex.api_request"}},
+                                {"key": "http.response.status_code", "value": {"intValue": "200"}},
+                                {"key": "model", "value": {"stringValue": "gpt-5.4"}},
+                            ]},
+                            {"attributes": [
+                                {"key": "event.name", "value": {"stringValue": "codex.sse_event"}},
+                                {"key": "event.kind", "value": {"stringValue": "response.completed"}},
+                                {"key": "model", "value": {"stringValue": "gpt-5.4"}},
+                                {"key": "input_token_count", "value": {"intValue": "900"}},
+                                {"key": "cached_token_count", "value": {"intValue": "400"}},
+                                {"key": "output_token_count", "value": {"intValue": "75"}},
+                                {"key": "reasoning_token_count", "value": {"intValue": "15"}},
+                            ]},
+                        ]
+                    }]
+                }]
+            },
+            {"Content-Type": "application/json", "x-vat-id": vat_id},
+        )
+        assert st == 200
+        append_jsonl(sess_file, {
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "last_agent_message": f"CODEX_OTEL_OK:{prompt}"},
+        })
+        return
+
+    # Claude guest checks official env vars and posts both /v1/logs and /v1/metrics.
+    assert os.environ.get("CLAUDE_CODE_ENABLE_TELEMETRY") == "1"
+    assert os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL") == "http/json"
+    ep = os.environ["OTEL_EXPORTER_OTLP_ENDPOINT"].rstrip("/")
+    hdr_raw = os.environ.get("OTEL_EXPORTER_OTLP_HEADERS", "")
+    headers = {"Content-Type": "application/json"}
+    if "=" in hdr_raw:
+        k, v = hdr_raw.split("=", 1)
+        headers[k] = v
+
+    st1 = post_json(
+        f"{ep}/v1/logs",
+        {
+            "resourceLogs": [{
+                "resource": {"attributes": [{"key": "service.name", "value": {"stringValue": "claude-code"}}]},
+                "scopeLogs": [{
+                    "logRecords": [{
+                        "attributes": [
+                            {"key": "event.name", "value": {"stringValue": "claude_code.api_request"}},
+                            {"key": "model", "value": {"stringValue": "claude-sonnet-4-5"}},
+                            {"key": "input_tokens", "value": {"intValue": "640"}},
+                            {"key": "output_tokens", "value": {"intValue": "88"}},
+                            {"key": "cache_read_tokens", "value": {"intValue": "320"}},
+                            {"key": "cost_usd", "value": {"doubleValue": 0.015}},
+                        ]
+                    }]
+                }]
+            }]
+        },
+        headers,
+    )
+    assert st1 == 200
+    append_jsonl(sess_file, {
+        "type": "assistant",
+        "message": {
+            "role": "assistant",
+            "stop_reason": "end_turn",
+            "usage": {"input_tokens": 640, "output_tokens": 88, "cache_read_input_tokens": 320},
+            "content": [{"type": "text", "text": f"CLAUDE_OTEL_OK:{prompt}"}],
+        },
+    })
+
+if __name__ == "__main__":
+    main()
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&otel_guest, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+
+    // Verify both Claude and Codex OTLP pipelines with EgressProxy ENABLED (proves NO_PROXY works).
+    for (guest_kind, expected_model, expected_in, expected_out, expected_reason) in [
+        ("claude", "claude-sonnet-4-5", 640u64, 88u64, 0u64),
+        ("codex", "gpt-5.4", 900u64, 75u64, 15u64),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let mut child = Command::new(vat_bin)
+            .args([
+                "--listen",
+                &addr.to_string(),
+                "--data-dir",
+                &dir.join(&guest_kind[..1]).to_string_lossy(),
+                "--oracle-bin",
+                vat_bin,
+                "--guest-kind",
+                guest_kind,
+                "--guest-cmd",
+                &otel_guest.to_string_lossy(),
+                "--driver",
+                "per-turn",
+                "--isolation",
+                "process",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+
+        let mut ready = false;
+        for _ in 0..80 {
+            if TcpStream::connect(addr).await.is_ok() {
+                let h = http_request(addr, "GET", "/healthz", None).await;
+                if h.status == 200 {
+                    let hj: Value = serde_json::from_str(&h.body).unwrap();
+                    assert_eq!(hj["otel_enabled"], true);
+                    ready = true;
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(ready, "{guest_kind} otel server failed to start");
+
+        let req = json!({
+            "model": expected_model,
+            "system": "otel test",
+            "messages": [{"role": "user", "content": "ping"}]
+        });
+        let r = http_request(addr, "POST", "/v1/messages", Some(&req.to_string())).await;
+        assert_eq!(r.status, 200, "{guest_kind} request failed: {}", r.body);
+
+        let tel = http_request(addr, "GET", "/v1/telemetry", None).await;
+        assert_eq!(tel.status, 200, "GET /v1/telemetry failed: {}", tel.body);
+        let tj: Value = serde_json::from_str(&tel.body).unwrap();
+        assert_eq!(tj["api_requests"], 1);
+        assert_eq!(tj["token_usage"]["input_tokens"], expected_in);
+        assert_eq!(tj["token_usage"]["output_tokens"], expected_out);
+        if expected_reason > 0 {
+            assert_eq!(
+                tj["token_usage"]["reasoning_output_tokens"],
+                expected_reason
+            );
+        }
+        assert_eq!(tj["by_model"][expected_model]["input_tokens"], expected_in);
+
+        let _ = child.kill().await;
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

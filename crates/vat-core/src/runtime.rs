@@ -13,7 +13,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::auth::{AuthStatus, ClaudeAuthStore};
+use crate::auth::{AuthStatus, ClaudeAuthStore, configure_codex_otel};
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
@@ -21,11 +21,12 @@ use crate::fs_layout::{
     write_workspace_files,
 };
 use crate::kvm::{
-    GUEST_HOME_DIR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance, VmInfo,
-    linux_kvm_supported,
+    GUEST_HOME_DIR, GUEST_OTEL_ADDR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance,
+    VmInfo, linux_kvm_supported,
 };
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
 use crate::oracle_server::OracleSocketServer;
+use crate::otel::{OtelCollector, OtelSummary};
 use crate::prefix::{
     Message, PrefixHash, PrefixRouter, Role, RouteDecision, ToolCallSummary, compute_prefix_hash,
 };
@@ -126,6 +127,7 @@ pub struct VatConfig {
     pub kvm: KvmConfig,
     pub egress_policy: EgressPolicy,
     pub enable_egress_proxy: bool,
+    pub enable_otel: bool,
     pub parallel_settle: Duration,
     pub turn_timeout: Duration,
     pub passthrough_env: Vec<String>,
@@ -149,6 +151,7 @@ impl VatConfig {
             kvm: KvmConfig::default(),
             egress_policy: EgressPolicy::default(),
             enable_egress_proxy: true,
+            enable_otel: true,
             parallel_settle: Duration::from_millis(80),
             turn_timeout: Duration::from_secs(120),
             passthrough_env: Vec::new(),
@@ -243,6 +246,8 @@ pub struct RuntimeOverview {
     pub idle_ttl_secs: u64,
     pub auth: AuthStatus,
     pub egress: Option<EgressStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub otel: Option<OtelSummary>,
     pub vats: Vec<VatSummary>,
     pub snapshots: Vec<SnapshotSummary>,
 }
@@ -365,6 +370,7 @@ pub struct VatManager {
     effective_driver_mode: DriverMode,
     effective_isolation: IsolationMode,
     egress_proxy: Option<EgressProxy>,
+    otel_collector: Option<OtelCollector>,
     auth: Arc<ClaudeAuthStore>,
     inner: Arc<ManagerInner>,
     snapshots: RwLock<HashMap<String, SnapshotRecord>>,
@@ -413,6 +419,12 @@ impl VatManager {
             None
         };
 
+        let otel_collector = if config.enable_otel {
+            Some(OtelCollector::bind("127.0.0.1:0".parse().expect("valid loopback")).await?)
+        } else {
+            None
+        };
+
         let inner = Arc::new(ManagerInner {
             router: RwLock::new(PrefixRouter::new()),
             vats: RwLock::new(HashMap::new()),
@@ -440,6 +452,7 @@ impl VatManager {
             effective_driver_mode,
             effective_isolation,
             egress_proxy,
+            otel_collector,
             auth,
             inner,
             snapshots: RwLock::new(HashMap::new()),
@@ -497,6 +510,25 @@ impl VatManager {
 
     pub fn egress_stats(&self) -> Option<EgressStats> {
         self.egress_proxy.as_ref().map(EgressProxy::stats)
+    }
+
+    pub fn otel_endpoint_url(&self) -> Option<String> {
+        self.otel_collector
+            .as_ref()
+            .map(OtelCollector::endpoint_url)
+    }
+
+    pub fn otel_summary(&self) -> Option<OtelSummary> {
+        self.otel_collector.as_ref().map(OtelCollector::summary)
+    }
+
+    fn guest_otel_endpoint(&self) -> Option<String> {
+        self.otel_collector.as_ref()?;
+        if self.effective_isolation == IsolationMode::LinuxKvm {
+            Some(format!("http://{GUEST_OTEL_ADDR}"))
+        } else {
+            self.otel_endpoint_url()
+        }
     }
 
     pub async fn pending_oracle_calls(&self) -> usize {
@@ -573,6 +605,7 @@ impl VatManager {
             idle_ttl_secs: self.config.idle_ttl.as_secs(),
             auth: self.auth.status_for(self.effective_guest_kind),
             egress: self.egress_stats(),
+            otel: self.otel_summary(),
             vats,
             snapshots,
         }
@@ -765,6 +798,11 @@ impl VatManager {
         copy_dir_recursive(&snap_home, &home_dir)?;
         self.auth
             .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
+        if self.effective_guest_kind == GuestKind::Codex
+            && let Some(ep) = self.guest_otel_endpoint()
+        {
+            configure_codex_otel(&home_dir, &ep, &vat_id)?;
+        }
 
         // Map native session transcript path (Claude project slug or Codex rollout file).
         let new_session_file = session_file_path_for_guest(
@@ -848,6 +886,11 @@ impl VatManager {
         std::fs::create_dir_all(&tmp_dir)?;
         self.auth
             .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
+        if self.effective_guest_kind == GuestKind::Codex
+            && let Some(ep) = self.guest_otel_endpoint()
+        {
+            configure_codex_otel(&home_dir, &ep, &vat_id)?;
+        }
 
         // Materialize downstream system prompt and tools over the workspace filesystem (SOUL #4).
         let files = materialize_workspace_for_guest(
@@ -979,6 +1022,7 @@ impl VatManager {
             let run_dir = root_dir.join("run");
             let share_dir = root_dir.join("share");
             let egress_handler = self.egress_proxy.as_ref().map(EgressProxy::handler);
+            let otel_handler = self.otel_collector.as_ref().map(OtelCollector::handler);
             let vm = KvmInstance::boot(
                 &vat_id,
                 &run_dir,
@@ -986,6 +1030,7 @@ impl VatManager {
                 &self.config.kvm,
                 oracle.clone(),
                 egress_handler,
+                otel_handler,
             )
             .await?;
             (None, Some(vm))
@@ -1150,6 +1195,28 @@ impl VatManager {
         if is_codex_cli(&self.config.guest_program) {
             guest_env.insert("CODEX_DISABLE_UPDATE_CHECK".to_string(), "1".to_string());
         }
+        if let Some(ep) = self.guest_otel_endpoint() {
+            guest_env.insert("VAT_OTEL_ENDPOINT".to_string(), ep.clone());
+            if self.effective_guest_kind != GuestKind::Codex {
+                guest_env.insert("CLAUDE_CODE_ENABLE_TELEMETRY".to_string(), "1".to_string());
+                guest_env.insert("OTEL_METRICS_EXPORTER".to_string(), "otlp".to_string());
+                guest_env.insert("OTEL_LOGS_EXPORTER".to_string(), "otlp".to_string());
+                guest_env.insert(
+                    "OTEL_EXPORTER_OTLP_PROTOCOL".to_string(),
+                    "http/json".to_string(),
+                );
+                guest_env.insert("OTEL_EXPORTER_OTLP_ENDPOINT".to_string(), ep);
+                guest_env.insert(
+                    "OTEL_EXPORTER_OTLP_HEADERS".to_string(),
+                    format!("x-vat-id={}", vat.vat_id),
+                );
+                guest_env.insert(
+                    "OTEL_METRIC_EXPORT_INTERVAL".to_string(),
+                    "2000".to_string(),
+                );
+                guest_env.insert("OTEL_LOGS_EXPORT_INTERVAL".to_string(), "2000".to_string());
+            }
+        }
         for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
             guest_env.insert(k, v);
         }
@@ -1278,10 +1345,16 @@ impl VatManager {
         }
 
         if let Some(proxy_url) = self.egress_proxy_url() {
+            let no_proxy = if self.otel_collector.is_some() {
+                "127.0.0.1,localhost"
+            } else {
+                ""
+            };
             cmd.env("HTTP_PROXY", &proxy_url)
                 .env("HTTPS_PROXY", &proxy_url)
                 .env("ALL_PROXY", &proxy_url)
-                .env("NO_PROXY", "");
+                .env("NO_PROXY", no_proxy)
+                .env("no_proxy", no_proxy);
         }
 
         if is_claude_cli(&self.config.guest_program) {
@@ -1290,6 +1363,22 @@ impl VatManager {
         }
         if is_codex_cli(&self.config.guest_program) {
             cmd.env("CODEX_DISABLE_UPDATE_CHECK", "1");
+        }
+        if let Some(ep) = self.guest_otel_endpoint() {
+            cmd.env("VAT_OTEL_ENDPOINT", &ep);
+            if self.effective_guest_kind != GuestKind::Codex {
+                cmd.env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
+                    .env("OTEL_METRICS_EXPORTER", "otlp")
+                    .env("OTEL_LOGS_EXPORTER", "otlp")
+                    .env("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+                    .env("OTEL_EXPORTER_OTLP_ENDPOINT", &ep)
+                    .env(
+                        "OTEL_EXPORTER_OTLP_HEADERS",
+                        format!("x-vat-id={}", vat.vat_id),
+                    )
+                    .env("OTEL_METRIC_EXPORT_INTERVAL", "2000")
+                    .env("OTEL_LOGS_EXPORT_INTERVAL", "2000");
+            }
         }
         for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
             cmd.env(k, v);

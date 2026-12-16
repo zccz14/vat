@@ -59,6 +59,10 @@
     - Codex：`OPENAI_API_KEY` / `CODEX_API_KEY` / `~/.codex/auth.json`（自动预置 `$CODEX_HOME/config.toml` 并固定 `cli_auth_credentials_store = "file"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，剥离客机副本 `tokens.refresh_token` 防并发刷新竞争）。
 - **专用上游 HTTP/HTTPS Proxy 出口（`--upstream-proxy`）**：
   - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（`VAT_UPSTREAM_PROXY`），纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
+- **原生 OpenTelemetry（OTLP/HTTP JSON）Token 与成本账本（零 MITM）**：
+  - 宿主机默认内置轻量 OTLP/HTTP JSON 接收端（在 KVM 模式下经第 4 条按 `peer_cid` 硬件归属的 `AF_VSOCK` 通道映射至客机 `127.0.0.1:18082`，无需向客机注入任何自定义根 CA，不修改官方 `BASE_URL`）。
+  - Claude 模式自动注入 `CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`；Codex 模式自动在 `$CODEX_HOME/config.toml` 写入 `[otel]` `otlp-http`（`protocol = "json"`、`log_user_prompt = false`）。
+  - 与本地 `.jsonl` / `rollout-*.jsonl` 账本互补，实时回收后台小模型调用、subagent、重试/错误与分模型消耗，通过 `GET /v1/telemetry` 与 Observatory 控制台实时展示（可传 `--no-otel` 关闭）。
 - **完整 Anthropic Messages 接口与网关鉴权**：
   - `POST /v1/messages`：完整支持非流式 JSON 与 **`stream: true` 标准 Anthropic SSE 流式事件**，返回 `usage`（含缓存读写与推理 token）及 `x-vat-route` / `x-vat-id` / `x-vat-session-id` 响应头。
   - `--api-key` / `VAT_API_KEY`：对 `/v1/messages`、`/v1/vats`、`/v1/auth` 强制常量时间 `x-api-key` / `Authorization: Bearer` 校验。
@@ -212,6 +216,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--max-vats <n>` | `16` | 最大并发活跃 Vat 上限（`0` 不限制；超限时按 LRU 回收最旧空闲 Vat） |
 | `--upstream-proxy <url>` | `$VAT_UPSTREAM_PROXY` | 专用上游代理 `http(s)://[user:pass@]host:port` |
 | `--upstream-proxy-insecure` | `false` | 仅跳过上游 HTTPS 代理跳的 TLS 证书校验 |
+| `--no-otel` | 关闭（默认开启 OTLP） | 禁用宿主机内置 OTLP/HTTP JSON 遥测接收端 |
 | `--egress-allow <host:port>` | 按 `guest-kind` 默认白名单 | 可重复传入，覆盖 L3/L4 `CONNECT` 域名白名单 |
 | `--passthrough-env <name>` | 无 | 可重复传入，显式透传给客机的额外环境变量名 |
 | `--kvm-kernel <path>` | `/boot/vmlinuz-$(uname -r)` | KVM MicroVM 启动使用的 Linux 内核镜像 |

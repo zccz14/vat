@@ -450,6 +450,33 @@ check_for_update_on_startup = false\n";
     }
 }
 
+/// Appends native OpenTelemetry (`[otel]`) OTLP/HTTP JSON exporters to a Vat's
+/// isolated `$CODEX_HOME/config.toml` so Codex CLI pushes per-request and
+/// response token metrics directly to the host collector without TLS MITM.
+pub fn configure_codex_otel(
+    home_dir: &Path,
+    otel_endpoint: &str,
+    vat_id: &str,
+) -> std::io::Result<()> {
+    let codex_dir = home_dir.join(".codex");
+    std::fs::create_dir_all(&codex_dir)?;
+    let config_path = codex_dir.join("config.toml");
+    let mut existing = if config_path.exists() {
+        std::fs::read_to_string(&config_path)?
+    } else {
+        String::new()
+    };
+    if existing.contains("[otel]") {
+        return Ok(());
+    }
+    let base = otel_endpoint.trim_end_matches('/');
+    let block = format!(
+        "\n[otel]\nenvironment = \"vat\"\nlog_user_prompt = false\nexporter = {{ otlp-http = {{ endpoint = \"{base}/v1/logs\", protocol = \"json\", headers = {{ \"x-vat-id\" = \"{vat_id}\" }} }} }}\nmetrics_exporter = {{ otlp-http = {{ endpoint = \"{base}/v1/metrics\", protocol = \"json\", headers = {{ \"x-vat-id\" = \"{vat_id}\" }} }} }}\n"
+    );
+    existing.push_str(&block);
+    std::fs::write(&config_path, existing)
+}
+
 fn read_env_credential_for(guest_kind: GuestKind) -> Option<(AuthMode, String)> {
     match guest_kind {
         GuestKind::Codex => {

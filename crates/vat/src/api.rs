@@ -38,6 +38,7 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .route("/", get(index_ui))
         .route("/healthz", get(healthz))
         .route("/v1/vats", get(list_vats))
+        .route("/v1/telemetry", get(get_telemetry))
         .route(
             "/v1/auth",
             get(get_auth).put(update_auth).delete(clear_auth),
@@ -104,6 +105,7 @@ struct HealthResponse {
     gateway_auth_enabled: bool,
     claude_auth_configured: bool,
     guest_auth_configured: bool,
+    otel_enabled: bool,
     egress: Option<EgressStats>,
 }
 
@@ -121,6 +123,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         gateway_auth_enabled: state.api_key.is_some(),
         claude_auth_configured: overview.auth.configured,
         guest_auth_configured: overview.auth.configured,
+        otel_enabled: overview.otel.is_some(),
         egress: overview.egress,
     })
 }
@@ -130,6 +133,13 @@ async fn list_vats(State(state): State<AppState>, headers: HeaderMap) -> Respons
         return resp;
     }
     Json(state.manager.overview().await).into_response()
+}
+
+async fn get_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    Json(state.manager.otel_summary()).into_response()
 }
 
 // ---------------------------------------------------------------------------
