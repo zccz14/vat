@@ -139,7 +139,7 @@ impl UpstreamProxyConfig {
         }
     }
 
-    fn proxy_auth_header(&self) -> Option<String> {
+    pub(crate) fn proxy_auth_header(&self) -> Option<String> {
         let user = self.username.as_deref()?;
         let pass = self.password.as_deref().unwrap_or("");
         let encoded = BASE64_STANDARD.encode(format!("{user}:{pass}"));

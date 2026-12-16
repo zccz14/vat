@@ -3,6 +3,7 @@ pub mod clock;
 pub mod egress;
 pub mod fs_layout;
 pub mod kvm;
+pub mod oauth;
 pub mod oracle;
 pub mod oracle_client;
 pub mod oracle_server;

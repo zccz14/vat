@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,6 +12,7 @@ use vat_core::auth::{AuthStatus, AuthUpdate};
 use vat_core::clock::now_unix_ms;
 use vat_core::egress::EgressStats;
 use vat_core::fs_layout::ToolSpec;
+use vat_core::oauth::{DeviceAuthStartRequest, OAuthCallbackRequest, OAuthStartRequest};
 use vat_core::prefix::{Message, Role, ToolCallSummary};
 use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError, VatManager};
 use vat_core::transcript::TokenUsage;
@@ -43,6 +44,10 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
             "/v1/auth",
             get(get_auth).put(update_auth).delete(clear_auth),
         )
+        .route("/v1/auth/oauth/start", post(start_oauth_login))
+        .route("/v1/auth/oauth/callback", post(complete_oauth_callback))
+        .route("/v1/auth/device/start", post(start_device_login))
+        .route("/v1/auth/device/{session_id}", get(get_device_login_status))
         .route("/v1/messages", post(anthropic_messages))
         .with_state(state)
 }
@@ -188,6 +193,76 @@ async fn clear_auth(State(state): State<AppState>, headers: HeaderMap) -> Respon
     {
         Ok(status) => Json(status).into_response(),
         Err(msg) => anthropic_error_response(StatusCode::INTERNAL_SERVER_ERROR, "api_error", msg),
+    }
+}
+
+async fn start_oauth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Option<Json<OAuthStartRequest>>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let label = payload.and_then(|Json(req)| req.label);
+    let started = state.manager.oauth().start_oauth(label);
+    Json(started).into_response()
+}
+
+async fn complete_oauth_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<OAuthCallbackRequest>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state
+        .manager
+        .oauth()
+        .complete_oauth_callback(req, state.manager.auth())
+        .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    }
+}
+
+async fn start_device_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    payload: Option<Json<DeviceAuthStartRequest>>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let label = payload.and_then(|Json(req)| req.label);
+    match state
+        .manager
+        .oauth()
+        .start_device_auth(label, Arc::clone(state.manager.auth()))
+        .await
+    {
+        Ok(started) => Json(started).into_response(),
+        Err(msg) => anthropic_error_response(StatusCode::BAD_GATEWAY, "api_error", msg),
+    }
+}
+
+async fn get_device_login_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.oauth().device_auth_status(&session_id) {
+        Some(status) => Json(status).into_response(),
+        None => anthropic_error_response(
+            StatusCode::NOT_FOUND,
+            "not_found_error",
+            format!("unknown device auth session `{session_id}`"),
+        ),
     }
 }
 

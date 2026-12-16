@@ -520,10 +520,15 @@ impl KvmInstance {
         .await
         .map_err(|_| {
             let console = std::fs::read_to_string(&console_log).unwrap_or_default();
+            let hint = if console.contains("connect host control vsock") {
+                " (hint: verify --kvm-kernel matches the kernel release whose vsock modules were packed into --kvm-initrd)"
+            } else {
+                ""
+            };
             std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!(
-                    "KVM guest (cid={guest_cid}) did not connect within {:?}; console tail: {}",
+                    "KVM guest (cid={guest_cid}) did not connect within {:?}{hint}; console tail: {}",
                     cfg.boot_timeout,
                     tail_str(&console, 1200)
                 ),

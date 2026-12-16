@@ -512,12 +512,29 @@ fn clean_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+fn extract_jwt_exp_ms(jwt: &str) -> Option<i64> {
+    use base64::Engine as _;
+    let payload_b64 = jwt.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+        .ok()?;
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    claims.get("exp").and_then(Value::as_i64).map(|s| s * 1000)
+}
+
 fn extract_credentials_expires_at(v: &Value) -> Option<i64> {
     v.get("claudeAiOauth")
         .and_then(|o| o.get("expiresAt"))
         .and_then(Value::as_i64)
         .or_else(|| v.get("expiresAt").and_then(Value::as_i64))
         .or_else(|| v.get("expires_at").and_then(Value::as_i64))
+        .or_else(|| {
+            v.get("tokens")
+                .and_then(|o| o.get("access_token"))
+                .and_then(Value::as_str)
+                .and_then(extract_jwt_exp_ms)
+        })
 }
 
 fn strip_refresh_token_for_guest(raw_json: &str) -> String {
@@ -528,7 +545,12 @@ fn strip_refresh_token_for_guest(raw_json: &str) -> String {
         obj.remove("refreshToken");
     }
     if let Some(obj) = val.get_mut("tokens").and_then(Value::as_object_mut) {
-        obj.remove("refresh_token");
+        // Codex CLI's `TokenData` serde schema requires `refresh_token: String`
+        // to exist as a string field; blanking it strips the real secret while
+        // keeping `auth.json` deserializable inside the guest.
+        if obj.contains_key("refresh_token") {
+            obj.insert("refresh_token".to_string(), Value::String(String::new()));
+        }
         obj.remove("refreshToken");
     }
     if let Some(obj) = val.as_object_mut() {
@@ -723,7 +745,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seeded["tokens"]["access_token"], "acc_tok_xyz");
-        assert!(seeded["tokens"].get("refresh_token").is_none());
+        assert_eq!(seeded["tokens"]["refresh_token"], "");
 
         store
             .update_for(

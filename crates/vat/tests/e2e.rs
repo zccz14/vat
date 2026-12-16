@@ -1552,8 +1552,9 @@ def main():
         agents_ok = os.path.exists("AGENTS.md") and not os.path.exists("CLAUDE.md")
         cfg_text = open(os.path.join(codex_home, "config.toml"), encoding="utf-8").read()
         auth_obj = json.load(open(os.path.join(codex_home, "auth.json"), encoding="utf-8"))
-        has_refresh = "refresh_token" in auth_obj.get("tokens", {})
-        reply = f"AGENTS={agents_ok};STORE_FILE={'cli_auth_credentials_store = \"file\"' in cfg_text};NO_REFRESH={not has_refresh};TID={real_tid}"
+        has_refresh = bool(auth_obj.get("tokens", {}).get("refresh_token"))
+        store_file_ok = ('cli_auth_credentials_store = "file"' in cfg_text)
+        reply = f"AGENTS={agents_ok};STORE_FILE={store_file_ok};NO_REFRESH={not has_refresh};TID={real_tid}"
         append_jsonl(rollout, {
             "type": "event_msg",
             "payload": {
@@ -2056,5 +2057,173 @@ if __name__ == "__main__":
         let _ = child.kill().await;
     }
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dual_mode_oauth_callback_and_device_code_http_api() {
+    use base64::Engine as _;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use vat_core::fs_layout::GuestKind;
+    use vat_core::oauth::{CODEX_OAUTH_CLIENT_ID, CODEX_OAUTH_REDIRECT_URI, OAuthConfig};
+    use vat_core::runtime::{IsolationMode, VatConfig, VatManager};
+
+    let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+
+    let h = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256"}"#);
+    let p_id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        json!({"https://api.openai.com/auth": {"chatgpt_account_id": "acct_http_e2e"}}).to_string(),
+    );
+    let p_acc = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(json!({"exp": 4_102_444_800_i64}).to_string());
+    let id_tok = format!("{h}.{p_id}.sig");
+    let acc_tok = format!("{h}.{p_acc}.sig");
+
+    tokio::spawn(async move {
+        let mut dev_polls = 0usize;
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = mock_listener.accept().await else {
+                break;
+            };
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let path = req.split_whitespace().nth(1).unwrap_or("/");
+            let (status, body) = match path {
+                "/oauth/token" => (
+                    "200 OK",
+                    json!({
+                        "id_token": id_tok,
+                        "access_token": acc_tok,
+                        "refresh_token": "ref_http_e2e"
+                    })
+                    .to_string(),
+                ),
+                "/api/accounts/deviceauth/usercode" => (
+                    "200 OK",
+                    json!({
+                        "device_auth_id": "dev_http_1",
+                        "user_code": "LIVE-99887",
+                        "interval": "1"
+                    })
+                    .to_string(),
+                ),
+                "/api/accounts/deviceauth/token" => {
+                    dev_polls += 1;
+                    if dev_polls == 1 {
+                        (
+                            "403 Forbidden",
+                            json!({"error": {"code": "deviceauth_authorization_pending"}})
+                                .to_string(),
+                        )
+                    } else {
+                        (
+                            "200 OK",
+                            json!({
+                                "authorization_code": "ac.dev.http",
+                                "code_verifier": "ver_dev_http"
+                            })
+                            .to_string(),
+                        )
+                    }
+                }
+                _ => ("404 Not Found", "{}".to_string()),
+            };
+            let reply = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let dir = std::env::temp_dir().join(format!("vat-oauth-api-{}", std::process::id()));
+    let mut cfg = VatConfig::new(dir.clone(), std::path::PathBuf::from("vat-oracle"), "codex");
+    cfg.guest_kind = GuestKind::Codex;
+    cfg.isolation = IsolationMode::Process;
+    cfg.enable_egress_proxy = false;
+    cfg.enable_otel = false;
+    cfg.oauth = Some(OAuthConfig {
+        issuer_base: format!("http://{mock_addr}"),
+        client_id: CODEX_OAUTH_CLIENT_ID.to_string(),
+        redirect_uri: CODEX_OAUTH_REDIRECT_URI.to_string(),
+        upstream_proxy: None,
+        session_ttl_ms: 60_000,
+    });
+    let manager = Arc::new(VatManager::new(cfg).await.unwrap());
+    let app = vat::api::build_app(Arc::clone(&manager));
+    let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let api_addr = api_listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(api_listener, app).await.unwrap();
+    });
+
+    // 1. OAuth PKCE callback URL parsing flow
+    let start = http_request(
+        api_addr,
+        "POST",
+        "/v1/auth/oauth/start",
+        Some(r#"{"label":"codex-oauth"}"#),
+    )
+    .await;
+    assert_eq!(start.status, 200, "{}", start.body);
+    let sj: Value = serde_json::from_str(&start.body).unwrap();
+    let auth_url = sj["authorize_url"].as_str().unwrap();
+    let state = auth_url
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap();
+
+    let cb = http_request(
+        api_addr,
+        "POST",
+        "/v1/auth/oauth/callback",
+        Some(
+            &json!({
+                "callback_url": format!("http://127.0.0.1:1455/auth/callback?code=ac.e2e.1&state={state}")
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(cb.status, 200, "{}", cb.body);
+    let cbj: Value = serde_json::from_str(&cb.body).unwrap();
+    assert_eq!(cbj["configured"], true);
+    assert_eq!(cbj["masked_preview"], "auth.json (chatgpt)");
+    assert_eq!(cbj["label"], "codex-oauth");
+
+    // 2. Device Code flow
+    let dev = http_request(
+        api_addr,
+        "POST",
+        "/v1/auth/device/start",
+        Some(r#"{"label":"codex-device"}"#),
+    )
+    .await;
+    assert_eq!(dev.status, 200, "{}", dev.body);
+    let dj: Value = serde_json::from_str(&dev.body).unwrap();
+    assert_eq!(dj["user_code"], "LIVE-99887");
+    let dev_sid = dj["session_id"].as_str().unwrap();
+
+    let mut completed = false;
+    for _ in 0..40 {
+        let poll = http_request(api_addr, "GET", &format!("/v1/auth/device/{dev_sid}"), None).await;
+        assert_eq!(poll.status, 200, "{}", poll.body);
+        let pj: Value = serde_json::from_str(&poll.body).unwrap();
+        if pj["status"] == "completed" {
+            assert_eq!(pj["auth"]["label"], "codex-device");
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    assert!(completed, "device code HTTP flow did not complete");
+
+    server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
