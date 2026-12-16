@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
+use crate::auth::{AuthStatus, ClaudeAuthStore};
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
@@ -26,7 +28,7 @@ use crate::oracle_server::OracleSocketServer;
 use crate::prefix::{
     Message, PrefixHash, PrefixRouter, Role, RouteDecision, ToolCallSummary, compute_prefix_hash,
 };
-use crate::transcript::{TranscriptCursor, TranscriptEvent, materialize_session_jsonl};
+use crate::transcript::{TokenUsage, TranscriptCursor, TranscriptEvent, materialize_session_jsonl};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -123,6 +125,11 @@ pub struct VatConfig {
     pub parallel_settle: Duration,
     pub turn_timeout: Duration,
     pub passthrough_env: Vec<String>,
+    /// Idle Vat TTL before automatic VM/process reclamation (`0` disables TTL).
+    pub idle_ttl: Duration,
+    /// Maximum concurrent live Vats (`0` disables cap; oldest idle Vats are
+    /// evicted LRU while preserving snapshots for transparent `ForkSnapshot`).
+    pub max_vats: usize,
 }
 
 impl VatConfig {
@@ -140,6 +147,8 @@ impl VatConfig {
             parallel_settle: Duration::from_millis(80),
             turn_timeout: Duration::from_secs(120),
             passthrough_env: Vec::new(),
+            idle_ttl: Duration::from_secs(600),
+            max_vats: 16,
         }
     }
 }
@@ -188,6 +197,7 @@ pub struct ChatResponse {
     pub finish_reason: FinishReason,
     pub content: String,
     pub tool_calls: Vec<ToolCallSummary>,
+    pub usage: TokenUsage,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +232,10 @@ pub struct RuntimeOverview {
     pub idle_vats: usize,
     pub snapshots_count: usize,
     pub pending_oracle_calls: usize,
+    pub reaped_vats: u64,
+    pub max_vats: usize,
+    pub idle_ttl_secs: u64,
+    pub auth: AuthStatus,
     pub egress: Option<EgressStats>,
     pub vats: Vec<VatSummary>,
     pub snapshots: Vec<SnapshotSummary>,
@@ -241,6 +255,8 @@ pub enum RuntimeError {
     GuestExited { status: String, stderr: String },
     #[error("turn timed out after {0:?}")]
     TurnTimeout(Duration),
+    #[error("live vat capacity exceeded (max_vats={0}; all live vats are active or suspended)")]
+    CapacityExceeded(usize),
     #[error("oracle error: {0}")]
     Oracle(#[from] crate::oracle::OracleError),
     #[error("io error: {0}")]
@@ -298,6 +314,7 @@ struct VatInstance {
     prefix_hash: Option<PrefixHash>,
     persistent: Option<PersistentGuest>,
     per_turn: Option<PerTurnGuest>,
+    last_activity_ms: i64,
 }
 
 struct SnapshotRecord {
@@ -313,8 +330,14 @@ struct SnapshotRecord {
 }
 
 enum TurnOutcome {
-    AssistantFinal(String),
-    OracleCalls(Vec<ToolCallRequest>),
+    AssistantFinal {
+        text: String,
+        usage: TokenUsage,
+    },
+    OracleCalls {
+        calls: Vec<ToolCallRequest>,
+        usage: TokenUsage,
+    },
 }
 
 /// Core Brain-in-a-Vat orchestration engine.
@@ -324,13 +347,28 @@ enum TurnOutcome {
 /// transcript observation, dual-clock pause/relax accounting (backed by QMP
 /// `stop`/`cont` under KVM), idle safe-point snapshots, and fail-closed L3/L4
 /// egress with optional dedicated upstream HTTP/HTTPS proxy chaining.
+struct ManagerInner {
+    router: RwLock<PrefixRouter>,
+    vats: RwLock<HashMap<String, Arc<Mutex<VatInstance>>>>,
+    reaped_vats: AtomicU64,
+}
+
 pub struct VatManager {
     config: VatConfig,
     effective_isolation: IsolationMode,
     egress_proxy: Option<EgressProxy>,
-    router: RwLock<PrefixRouter>,
-    vats: RwLock<HashMap<String, Arc<Mutex<VatInstance>>>>,
+    auth: Arc<ClaudeAuthStore>,
+    inner: Arc<ManagerInner>,
     snapshots: RwLock<HashMap<String, SnapshotRecord>>,
+    reaper_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for VatManager {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reaper_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl VatManager {
@@ -346,6 +384,8 @@ impl VatManager {
             )));
         }
 
+        let auth = Arc::new(ClaudeAuthStore::open(&config.data_dir)?);
+
         let egress_proxy = if config.enable_egress_proxy {
             let proxy = EgressProxy::bind(
                 "127.0.0.1:0".parse().expect("valid loopback"),
@@ -357,14 +397,68 @@ impl VatManager {
             None
         };
 
+        let inner = Arc::new(ManagerInner {
+            router: RwLock::new(PrefixRouter::new()),
+            vats: RwLock::new(HashMap::new()),
+            reaped_vats: AtomicU64::new(0),
+        });
+
+        let reaper_task = if !config.idle_ttl.is_zero() {
+            let inner_clone = Arc::clone(&inner);
+            let ttl_ms = config.idle_ttl.as_millis().min(i64::MAX as u128) as i64;
+            let interval =
+                (config.idle_ttl / 2).clamp(Duration::from_millis(50), Duration::from_secs(15));
+            Some(tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(interval).await;
+                    let _ = reap_expired_idle(&inner_clone, ttl_ms).await;
+                }
+            }))
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             effective_isolation,
             egress_proxy,
-            router: RwLock::new(PrefixRouter::new()),
-            vats: RwLock::new(HashMap::new()),
+            auth,
+            inner,
             snapshots: RwLock::new(HashMap::new()),
+            reaper_task,
         })
+    }
+
+    pub fn auth(&self) -> &Arc<ClaudeAuthStore> {
+        &self.auth
+    }
+
+    /// Reclaims idle Vats whose inactivity exceeds `config.idle_ttl`.
+    /// Preserves all idle safe-point snapshots so returning sessions seamlessly
+    /// hit `ForkSnapshot`.
+    pub async fn reap_idle_vats(&self) -> usize {
+        if self.config.idle_ttl.is_zero() {
+            return 0;
+        }
+        let ttl_ms = self.config.idle_ttl.as_millis().min(i64::MAX as u128) as i64;
+        reap_expired_idle(&self.inner, ttl_ms).await
+    }
+
+    async fn ensure_capacity(&self) -> Result<(), RuntimeError> {
+        let _ = self.reap_idle_vats().await;
+        if self.config.max_vats == 0 {
+            return Ok(());
+        }
+
+        loop {
+            let current = self.inner.vats.read().await.len();
+            if current < self.config.max_vats {
+                return Ok(());
+            }
+            if !evict_oldest_idle_vat(&self.inner).await {
+                return Err(RuntimeError::CapacityExceeded(self.config.max_vats));
+            }
+        }
     }
 
     pub fn effective_isolation(&self) -> IsolationMode {
@@ -380,7 +474,8 @@ impl VatManager {
     }
 
     pub async fn pending_oracle_calls(&self) -> usize {
-        let vats: Vec<Arc<Mutex<VatInstance>>> = self.vats.read().await.values().cloned().collect();
+        let vats: Vec<Arc<Mutex<VatInstance>>> =
+            self.inner.vats.read().await.values().cloned().collect();
         let mut total = 0;
         for vat_arc in vats {
             let vat = vat_arc.lock().await;
@@ -392,7 +487,7 @@ impl VatManager {
     pub async fn overview(&self) -> RuntimeOverview {
         let now = now_unix_ms();
         let vat_arcs: Vec<Arc<Mutex<VatInstance>>> =
-            self.vats.read().await.values().cloned().collect();
+            self.inner.vats.read().await.values().cloned().collect();
 
         let mut vats = Vec::with_capacity(vat_arcs.len());
         let mut pending_oracle_calls = 0usize;
@@ -446,6 +541,10 @@ impl VatManager {
             idle_vats,
             snapshots_count: snapshots.len(),
             pending_oracle_calls,
+            reaped_vats: self.inner.reaped_vats.load(Ordering::Relaxed),
+            max_vats: self.config.max_vats,
+            idle_ttl_secs: self.config.idle_ttl.as_secs(),
+            auth: self.auth.status(),
             egress: self.egress_stats(),
             vats,
             snapshots,
@@ -462,7 +561,7 @@ impl VatManager {
 
         let tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
         let decision = {
-            let router = self.router.read().await;
+            let router = self.inner.router.read().await;
             router.route(&req.system_prompt, &tool_names, &req.messages)
         };
 
@@ -500,6 +599,7 @@ impl VatManager {
         delta_start: usize,
     ) -> Result<ChatResponse, RuntimeError> {
         let vat_arc = self
+            .inner
             .vats
             .read()
             .await
@@ -544,6 +644,7 @@ impl VatManager {
         vat.clock.advance_host(now);
         let _paused = vat.clock.resume();
         vat.state = VatState::Running;
+        vat.last_activity_ms = now;
         vat.history = req.messages.clone();
 
         // Wake every blocked `vat-oracle` process inside the live guest.
@@ -571,6 +672,7 @@ impl VatManager {
         delta_start: usize,
     ) -> Result<ChatResponse, RuntimeError> {
         let vat_arc = self
+            .inner
             .vats
             .read()
             .await
@@ -593,10 +695,12 @@ impl VatManager {
             let _ = kvm.sync_wall_clock(now).await;
         }
         vat.state = VatState::Running;
+        vat.last_activity_ms = now;
         vat.history = req.messages.clone();
 
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
-        self.dispatch_prompt(&mut vat, &prompt, true).await?;
+        self.dispatch_prompt(&mut vat, &req.model, &prompt, true)
+            .await?;
 
         let outcome = self.await_turn_outcome(&mut vat).await?;
         self.finalize_turn(&mut vat, req, tool_names, RouteKind::ResumeIdle, outcome)
@@ -623,6 +727,7 @@ impl VatManager {
             )
         };
 
+        self.ensure_capacity().await?;
         let vat_id = format!("vat_{}", Uuid::new_v4().simple());
         let root_dir = self.config.data_dir.join("vats").join(&vat_id);
         let (workspace_dir, home_dir, tmp_dir, guest_ws, guest_home, guest_tmp) =
@@ -631,6 +736,7 @@ impl VatManager {
 
         copy_dir_recursive(&snap_ws, &workspace_dir)?;
         copy_dir_recursive(&snap_home, &home_dir)?;
+        self.auth.seed_vat_home(&home_dir, &guest_ws)?;
 
         // Map native Claude Code session transcript path using the guest-visible workspace slug.
         let new_session_file = session_jsonl_path(&home_dir, &guest_ws, &snap_session_id);
@@ -662,14 +768,16 @@ impl VatManager {
         vat.cursor.seek_to_end();
 
         let vat_arc = Arc::new(Mutex::new(vat));
-        self.vats
+        self.inner
+            .vats
             .write()
             .await
             .insert(vat_id.clone(), Arc::clone(&vat_arc));
 
         let mut locked = vat_arc.lock().await;
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
-        self.dispatch_prompt(&mut locked, &prompt, true).await?;
+        self.dispatch_prompt(&mut locked, &req.model, &prompt, true)
+            .await?;
 
         let outcome = self.await_turn_outcome(&mut locked).await?;
         self.finalize_turn(
@@ -687,14 +795,16 @@ impl VatManager {
         req: &ChatRequest,
         tool_names: &[String],
     ) -> Result<ChatResponse, RuntimeError> {
+        self.ensure_capacity().await?;
         let vat_id = format!("vat_{}", Uuid::new_v4().simple());
-        let session_id = format!("sess_{}", Uuid::new_v4().simple());
+        let session_id = Uuid::new_v4().to_string();
         let root_dir = self.config.data_dir.join("vats").join(&vat_id);
         let (workspace_dir, home_dir, tmp_dir, guest_ws, guest_home, guest_tmp) =
             self.compute_vat_paths(&root_dir);
         std::fs::create_dir_all(&workspace_dir)?;
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
+        self.auth.seed_vat_home(&home_dir, &guest_ws)?;
 
         // Materialize downstream system prompt and tools over the workspace filesystem (SOUL #4).
         let files = materialize_workspace(&req.system_prompt, &req.tools, "vat-oracle");
@@ -738,14 +848,15 @@ impl VatManager {
         vat.cursor.seek_to_end();
 
         let vat_arc = Arc::new(Mutex::new(vat));
-        self.vats
+        self.inner
+            .vats
             .write()
             .await
             .insert(vat_id.clone(), Arc::clone(&vat_arc));
 
         let mut locked = vat_arc.lock().await;
         let prompt = format_delta_prompt(delta_slice);
-        self.dispatch_prompt(&mut locked, &prompt, has_prior_history)
+        self.dispatch_prompt(&mut locked, &req.model, &prompt, has_prior_history)
             .await?;
 
         let outcome = self.await_turn_outcome(&mut locked).await?;
@@ -841,23 +952,26 @@ impl VatManager {
             prefix_hash: None,
             persistent: None,
             per_turn: None,
+            last_activity_ms: now_unix_ms(),
         })
     }
 
     async fn dispatch_prompt(
         &self,
         vat: &mut VatInstance,
+        model: &str,
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
+        vat.last_activity_ms = now_unix_ms();
         if vat.kvm.is_some() {
-            return self.dispatch_prompt_kvm(vat, prompt, resume).await;
+            return self.dispatch_prompt_kvm(vat, model, prompt, resume).await;
         }
 
         match self.config.driver_mode {
             DriverMode::Persistent => {
                 if vat.persistent.is_none() {
-                    let mut cmd = self.build_guest_command(vat, resume, None);
+                    let mut cmd = self.build_guest_command(vat, model, resume, None);
                     cmd.stdin(Stdio::piped())
                         .stdout(Stdio::null())
                         .stderr(Stdio::piped());
@@ -892,7 +1006,7 @@ impl VatManager {
                 if let Some(mut prev) = vat.per_turn.take() {
                     let _ = prev.child.kill().await;
                 }
-                let mut cmd = self.build_guest_command(vat, resume, Some(prompt));
+                let mut cmd = self.build_guest_command(vat, model, resume, Some(prompt));
                 cmd.stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::piped());
@@ -907,6 +1021,7 @@ impl VatManager {
     async fn dispatch_prompt_kvm(
         &self,
         vat: &mut VatInstance,
+        model: &str,
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
@@ -940,6 +1055,16 @@ impl VatManager {
             "VAT_WORKSPACE".to_string(),
             vat.guest_workspace_dir.to_string_lossy().into_owned(),
         );
+        if is_claude_cli(&self.config.guest_program) {
+            guest_env.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
+            guest_env.insert(
+                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
+                "1".to_string(),
+            );
+        }
+        for (k, v) in self.auth.env_overrides() {
+            guest_env.insert(k, v);
+        }
         for key in &self.config.passthrough_env {
             if let Ok(val) = std::env::var(key) {
                 guest_env.insert(key.clone(), val);
@@ -947,19 +1072,15 @@ impl VatManager {
         }
 
         let build_args = |per_turn_prompt: Option<&str>| {
-            let mut args = self.config.guest_args.clone();
-            if resume {
-                args.push("--resume".to_string());
-                args.push(vat.session_id.clone());
-            } else {
-                args.push("--session-id".to_string());
-                args.push(vat.session_id.clone());
-            }
-            if let Some(p) = per_turn_prompt {
-                args.push("-p".to_string());
-                args.push(p.to_string());
-            }
-            args
+            build_guest_args(
+                &self.config.guest_program,
+                &self.config.guest_args,
+                self.config.driver_mode,
+                &vat.session_id,
+                model,
+                resume,
+                per_turn_prompt,
+            )
         };
 
         let cwd = vat.guest_workspace_dir.to_string_lossy().into_owned();
@@ -1006,21 +1127,19 @@ impl VatManager {
     fn build_guest_command(
         &self,
         vat: &VatInstance,
+        model: &str,
         resume: bool,
         per_turn_prompt: Option<&str>,
     ) -> Command {
-        let mut guest_args = self.config.guest_args.clone();
-        if resume {
-            guest_args.push("--resume".to_string());
-            guest_args.push(vat.session_id.clone());
-        } else {
-            guest_args.push("--session-id".to_string());
-            guest_args.push(vat.session_id.clone());
-        }
-        if let Some(prompt) = per_turn_prompt {
-            guest_args.push("-p".to_string());
-            guest_args.push(prompt.to_string());
-        }
+        let guest_args = build_guest_args(
+            &self.config.guest_program,
+            &self.config.guest_args,
+            self.config.driver_mode,
+            &vat.session_id,
+            model,
+            resume,
+            per_turn_prompt,
+        );
 
         let mut cmd = match self.effective_isolation {
             IsolationMode::LinuxUserNs => {
@@ -1073,6 +1192,13 @@ impl VatManager {
                 .env("NO_PROXY", "");
         }
 
+        if is_claude_cli(&self.config.guest_program) {
+            cmd.env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
+        for (k, v) in self.auth.env_overrides() {
+            cmd.env(k, v);
+        }
         for key in &self.config.passthrough_env {
             if let Ok(val) = std::env::var(key) {
                 cmd.env(key, val);
@@ -1085,17 +1211,20 @@ impl VatManager {
     async fn await_turn_outcome(&self, vat: &mut VatInstance) -> Result<TurnOutcome, RuntimeError> {
         let deadline = tokio::time::Instant::now() + self.config.turn_timeout;
         let mut expected_oracle_hint: Option<usize> = None;
+        let mut oracle_usage = TokenUsage::default();
 
         loop {
             for ev in vat.cursor.poll_events()? {
                 match ev {
-                    TranscriptEvent::OracleCallsDeclared { count } => {
+                    TranscriptEvent::OracleCallsDeclared { count, usage } => {
                         expected_oracle_hint = Some(count);
+                        oracle_usage.add_assign(&usage);
                     }
-                    TranscriptEvent::AssistantFinal { text } => {
+                    TranscriptEvent::AssistantFinal { text, mut usage } => {
                         if !vat.oracle.has_incoming().await && vat.oracle.pending_count().await == 0
                         {
-                            return Ok(TurnOutcome::AssistantFinal(text));
+                            usage.add_assign(&oracle_usage);
+                            return Ok(TurnOutcome::AssistantFinal { text, usage });
                         }
                     }
                 }
@@ -1107,7 +1236,10 @@ impl VatManager {
                     .drain_converged_batch(self.config.parallel_settle, expected_oracle_hint)
                     .await;
                 if !batch.is_empty() {
-                    return Ok(TurnOutcome::OracleCalls(batch));
+                    return Ok(TurnOutcome::OracleCalls {
+                        calls: batch,
+                        usage: std::mem::take(&mut oracle_usage),
+                    });
                 }
             }
 
@@ -1115,8 +1247,9 @@ impl VatManager {
             if let Some((exit_status, stderr)) = check_guest_exited(vat).await? {
                 // One final drain of transcript & oracle in case output landed right before exit.
                 for ev in vat.cursor.poll_events()? {
-                    if let TranscriptEvent::AssistantFinal { text } = ev {
-                        return Ok(TurnOutcome::AssistantFinal(text));
+                    if let TranscriptEvent::AssistantFinal { text, mut usage } = ev {
+                        usage.add_assign(&oracle_usage);
+                        return Ok(TurnOutcome::AssistantFinal { text, usage });
                     }
                 }
                 if vat.oracle.has_incoming().await {
@@ -1125,7 +1258,10 @@ impl VatManager {
                         .drain_converged_batch(self.config.parallel_settle, expected_oracle_hint)
                         .await;
                     if !batch.is_empty() {
-                        return Ok(TurnOutcome::OracleCalls(batch));
+                        return Ok(TurnOutcome::OracleCalls {
+                            calls: batch,
+                            usage: std::mem::take(&mut oracle_usage),
+                        });
                     }
                 }
                 vat.oracle.fail_all_pending("guest exited").await;
@@ -1154,9 +1290,13 @@ impl VatManager {
     ) -> Result<ChatResponse, RuntimeError> {
         let now = now_unix_ms();
         vat.clock.advance_host(now);
+        vat.last_activity_ms = now;
 
         match outcome {
-            TurnOutcome::OracleCalls(batch) => {
+            TurnOutcome::OracleCalls {
+                calls: batch,
+                usage,
+            } => {
                 // Pause dual clock and freeze KVM vCPUs/kvmclock while awaiting downstream tools (SOUL #6).
                 vat.clock.pause();
                 if let Some(kvm) = vat.kvm.as_mut() {
@@ -1186,7 +1326,8 @@ impl VatManager {
                 vat.prefix_hash = Some(prefix.clone());
                 vat.state = VatState::Suspended { pending_call_ids };
 
-                self.router
+                self.inner
+                    .router
                     .write()
                     .await
                     .register_suspended(prefix, vat.vat_id.clone());
@@ -1199,9 +1340,10 @@ impl VatManager {
                     finish_reason: FinishReason::ToolCalls,
                     content: String::new(),
                     tool_calls,
+                    usage,
                 })
             }
-            TurnOutcome::AssistantFinal(text) => {
+            TurnOutcome::AssistantFinal { text, usage } => {
                 // Idle safe point: align wall clock to host UTC and take clean snapshot (SOUL #6, #8).
                 vat.clock.snap_wall_to_host();
                 if let Some(kvm) = vat.kvm.as_mut() {
@@ -1249,7 +1391,7 @@ impl VatManager {
                 );
 
                 {
-                    let mut router = self.router.write().await;
+                    let mut router = self.inner.router.write().await;
                     router.register_idle(prefix.clone(), vat.vat_id.clone());
                     router.register_snapshot(prefix, snapshot_id);
                 }
@@ -1262,6 +1404,7 @@ impl VatManager {
                     finish_reason: FinishReason::Stop,
                     content: text,
                     tool_calls: Vec::new(),
+                    usage,
                 })
             }
         }
@@ -1358,4 +1501,204 @@ async fn check_guest_exited(vat: &mut VatInstance) -> std::io::Result<Option<(St
         return Ok(Some((status.to_string(), stderr)));
     }
     Ok(None)
+}
+
+/// Returns `true` when `program` invokes the real Claude Code CLI (`claude` or
+/// `.../claude`) so vat automatically supplies the required headless
+/// stream-json, permission bypass, and `--model` flags.
+pub fn is_claude_cli(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name == "claude")
+}
+
+/// Builds guest CLI arguments for both real `claude` and custom/mock guests.
+pub fn build_guest_args(
+    program: &str,
+    base_args: &[String],
+    driver_mode: DriverMode,
+    session_id: &str,
+    model: &str,
+    resume: bool,
+    per_turn_prompt: Option<&str>,
+) -> Vec<String> {
+    let mut args = base_args.to_vec();
+    let has_flag = |flag: &str| base_args.iter().any(|a| a == flag);
+
+    if is_claude_cli(program) {
+        if !has_flag("--print") && !has_flag("-p") {
+            args.push("--print".to_string());
+        }
+        if !has_flag("--dangerously-skip-permissions") {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
+        if !has_flag("--output-format") {
+            args.push("--output-format".to_string());
+            args.push("stream-json".to_string());
+        }
+        if !has_flag("--verbose") {
+            args.push("--verbose".to_string());
+        }
+        if driver_mode == DriverMode::Persistent && !has_flag("--input-format") {
+            args.push("--input-format".to_string());
+            args.push("stream-json".to_string());
+        }
+        let trimmed_model = model.trim();
+        if !trimmed_model.is_empty() && !has_flag("--model") {
+            args.push("--model".to_string());
+            args.push(trimmed_model.to_string());
+        }
+    }
+
+    if resume {
+        args.push("--resume".to_string());
+        args.push(session_id.to_string());
+    } else {
+        args.push("--session-id".to_string());
+        args.push(session_id.to_string());
+    }
+    if let Some(prompt) = per_turn_prompt {
+        args.push("-p".to_string());
+        args.push(prompt.to_string());
+    }
+    args
+}
+
+async fn reap_expired_idle(inner: &ManagerInner, ttl_ms: i64) -> usize {
+    let now = now_unix_ms();
+    let entries: Vec<(String, Arc<Mutex<VatInstance>>)> = inner
+        .vats
+        .read()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
+
+    let mut expired_ids = Vec::new();
+    for (id, vat_arc) in entries {
+        if let Ok(vat) = vat_arc.try_lock()
+            && vat.state == VatState::Idle
+            && now.saturating_sub(vat.last_activity_ms) >= ttl_ms
+        {
+            expired_ids.push(id);
+        }
+    }
+
+    let mut reaped = 0usize;
+    for id in expired_ids {
+        if reclaim_idle_vat_by_id(inner, &id).await {
+            reaped += 1;
+        }
+    }
+    reaped
+}
+
+async fn evict_oldest_idle_vat(inner: &ManagerInner) -> bool {
+    let entries: Vec<(String, Arc<Mutex<VatInstance>>)> = inner
+        .vats
+        .read()
+        .await
+        .iter()
+        .map(|(k, v)| (k.clone(), Arc::clone(v)))
+        .collect();
+
+    let mut oldest: Option<(String, i64)> = None;
+    for (id, vat_arc) in entries {
+        if let Ok(vat) = vat_arc.try_lock()
+            && vat.state == VatState::Idle
+        {
+            let ts = vat.last_activity_ms;
+            if oldest.as_ref().is_none_or(|(_, best)| ts < *best) {
+                oldest = Some((id, ts));
+            }
+        }
+    }
+
+    if let Some((victim_id, _)) = oldest {
+        reclaim_idle_vat_by_id(inner, &victim_id).await
+    } else {
+        false
+    }
+}
+
+async fn reclaim_idle_vat_by_id(inner: &ManagerInner, vat_id: &str) -> bool {
+    let Some(vat_arc) = inner.vats.read().await.get(vat_id).cloned() else {
+        return false;
+    };
+    let mut vat = vat_arc.lock().await;
+    if vat.state != VatState::Idle {
+        return false;
+    }
+
+    inner.router.write().await.remove_vat(vat_id);
+    inner.vats.write().await.remove(vat_id);
+
+    if let Some(mut persistent) = vat.persistent.take() {
+        let _ = persistent.child.kill().await;
+    }
+    if let Some(mut per_turn) = vat.per_turn.take() {
+        let _ = per_turn.child.kill().await;
+    }
+    // Dropping KvmInstance terminates QEMU & virtiofsd cleanly.
+    vat.kvm.take();
+    vat._oracle_server.take();
+    let _ = std::fs::remove_dir_all(&vat.root_dir);
+
+    inner.reaped_vats.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_real_claude_cli_args_with_stream_json_and_model() {
+        assert!(is_claude_cli("claude"));
+        assert!(is_claude_cli("/mnt/rootfs/usr/local/bin/claude"));
+        assert!(!is_claude_cli("/usr/local/bin/kvm_mock_guest"));
+
+        let sid = Uuid::new_v4().to_string();
+        let args = build_guest_args(
+            "claude",
+            &[],
+            DriverMode::Persistent,
+            &sid,
+            "claude-sonnet-4-5",
+            false,
+            None,
+        );
+        assert!(args.contains(&"--print".to_string()));
+        assert!(args.contains(&"--dangerously-skip-permissions".to_string()));
+        assert!(args.contains(&"--verbose".to_string()));
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--input-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--output-format", "stream-json"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|w| w == ["--model", "claude-sonnet-4-5"])
+        );
+        assert!(args.windows(2).any(|w| w == ["--session-id", sid.as_str()]));
+
+        // Non-claude mock guests receive only base + session + prompt args.
+        let mock_args = build_guest_args(
+            "kvm_mock_guest",
+            &["--custom".to_string()],
+            DriverMode::PerTurn,
+            &sid,
+            "claude-sonnet-4-5",
+            true,
+            Some("hello"),
+        );
+        assert_eq!(
+            mock_args,
+            vec!["--custom", "--resume", sid.as_str(), "-p", "hello"]
+        );
+    }
 }

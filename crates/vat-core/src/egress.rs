@@ -194,6 +194,7 @@ impl Default for EgressPolicy {
         allow_hosts.insert("api.anthropic.com:443".to_string());
         allow_hosts.insert("claude.ai:443".to_string());
         allow_hosts.insert("console.anthropic.com:443".to_string());
+        allow_hosts.insert("platform.claude.com:443".to_string());
         Self {
             allow_hosts,
             allow_private_ips: false,

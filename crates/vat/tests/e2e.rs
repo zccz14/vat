@@ -72,6 +72,7 @@ def write_assistant_text(path, session_id, text):
         "message": {
             "role": "assistant",
             "stop_reason": "end_turn",
+            "usage": {"input_tokens": 12, "output_tokens": 7},
             "content": [{"type": "text", "text": text}],
         },
     })
@@ -1002,28 +1003,40 @@ async fn e2e_linux_kvm_microvm_full_lifecycle_and_upstream_https_proxy() {
     let _ = std::fs::remove_dir_all(&data_dir);
 
     let vat_bin = env!("CARGO_BIN_EXE_vat");
-    let child = Command::new(vat_bin)
-        .args([
-            "--listen",
-            &addr.to_string(),
-            "--data-dir",
-            &data_dir.to_string_lossy(),
-            "--isolation",
-            "linux-kvm",
-            "--kvm-initrd",
-            &initrd_path,
-            "--kvm-mem-mb",
-            "256",
-            "--guest-cmd",
-            "/usr/local/bin/kvm_mock_guest",
-            "--upstream-proxy",
-            &upstream_url,
-            "--upstream-proxy-insecure",
-            "--parallel-settle-ms",
-            "180",
-            "--turn-timeout-ms",
-            "45000",
-        ])
+    let rootfs_opt = std::env::var("VAT_TEST_KVM_ROOTFS")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let guest_cmd_str = if rootfs_opt.is_some() {
+        "kvm_mock_guest"
+    } else {
+        "/usr/local/bin/kvm_mock_guest"
+    };
+    let mut kvm_cmd = Command::new(vat_bin);
+    kvm_cmd.args([
+        "--listen",
+        &addr.to_string(),
+        "--data-dir",
+        &data_dir.to_string_lossy(),
+        "--isolation",
+        "linux-kvm",
+        "--kvm-initrd",
+        &initrd_path,
+        "--kvm-mem-mb",
+        "256",
+        "--guest-cmd",
+        guest_cmd_str,
+        "--upstream-proxy",
+        &upstream_url,
+        "--upstream-proxy-insecure",
+        "--parallel-settle-ms",
+        "180",
+        "--turn-timeout-ms",
+        "45000",
+    ]);
+    if let Some(ref rootfs_path) = rootfs_opt {
+        kvm_cmd.args(["--kvm-rootfs", rootfs_path]);
+    }
+    let child = kvm_cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -1222,4 +1235,251 @@ async fn e2e_linux_kvm_microvm_full_lifecycle_and_upstream_https_proxy() {
     assert_eq!(hjson["egress"]["upstream_forwarded_connections"], 1);
 
     upstream_task.await.unwrap();
+}
+
+async fn http_request_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> HttpResponse {
+    let mut stream = TcpStream::connect(addr).await.expect("connect vat gateway");
+    let body_bytes = body.unwrap_or("").as_bytes();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        body_bytes.len()
+    );
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    for (k, v) in extra_headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body_bytes.is_empty() {
+        stream.write_all(body_bytes).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).expect("valid utf8 http response");
+    let (head, body_part) = text.split_once("\r\n\r\n").expect("http header separator");
+    let mut lines = head.lines();
+    let status_line = lines.next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code")
+        .parse()
+        .expect("numeric status");
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    HttpResponse {
+        status,
+        headers,
+        body: body_part.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn e2e_sse_streaming_usage_auth_and_gateway_api_key() {
+    let srv = spawn_vat_server(
+        &[
+            "--isolation".into(),
+            "process".into(),
+            "--no-egress".into(),
+            "--api-key".into(),
+            "vat_gw_secret_99".into(),
+        ],
+        &[],
+    )
+    .await;
+
+    // 1. Unauthorized requests return Anthropic 401.
+    let unauth = http_request(srv.addr, "GET", "/v1/vats", None).await;
+    assert_eq!(unauth.status, 401);
+    let unauth_json: Value = serde_json::from_str(&unauth.body).unwrap();
+    assert_eq!(unauth_json["error"]["type"], "authentication_error");
+
+    let wrong =
+        http_request_with_headers(srv.addr, "GET", "/v1/auth", &[("x-api-key", "wrong")], None)
+            .await;
+    assert_eq!(wrong.status, 401);
+
+    // 2. PUT /v1/auth persists host Claude OAuth token and masks GET output.
+    let auth_hdr = [("x-api-key", "vat_gw_secret_99")];
+    let put_body = json!({
+        "mode": "oauth_token",
+        "label": "e2e-pro",
+        "secret": "sk-ant-oat01-mysecretvalue5678"
+    })
+    .to_string();
+    let put_res =
+        http_request_with_headers(srv.addr, "PUT", "/v1/auth", &auth_hdr, Some(&put_body)).await;
+    assert_eq!(put_res.status, 200, "put auth failed: {}", put_res.body);
+    let put_json: Value = serde_json::from_str(&put_res.body).unwrap();
+    assert_eq!(put_json["configured"], true);
+    assert_eq!(put_json["mode"], "oauth_token");
+    assert!(!put_res.body.contains("mysecretvalue"));
+
+    // 3. Non-streaming POST /v1/messages via Authorization: Bearer returns usage + UUID session id.
+    let bearer_hdr = [("Authorization", "Bearer vat_gw_secret_99")];
+    let req_json = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "Be brief.",
+        "messages": [{"role": "user", "content": "hello usage"}]
+    })
+    .to_string();
+    let r1 = http_request_with_headers(
+        srv.addr,
+        "POST",
+        "/v1/messages",
+        &bearer_hdr,
+        Some(&req_json),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    let sid = r1.headers.get("x-vat-session-id").unwrap();
+    assert_eq!(sid.len(), 36, "session_id must be hyphenated UUID: {sid}");
+    assert_eq!(sid.chars().filter(|&c| c == '-').count(), 4);
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    assert_eq!(b1["usage"]["input_tokens"], 12);
+    assert_eq!(b1["usage"]["output_tokens"], 7);
+
+    // Verify onboarding .claude.json was seeded into the Vat home directory.
+    let vat_id_1 = r1.headers.get("x-vat-id").unwrap();
+    let seeded_claude_json = srv
+        .data_dir
+        .join("vats")
+        .join(vat_id_1)
+        .join("home/.claude.json");
+    assert!(seeded_claude_json.exists(), "expected seeded .claude.json");
+
+    // 4. Streaming SSE POST /v1/messages (`stream: true`) for both tool_use and end_turn.
+    let stream_req = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "system": "SSE test.",
+        "tools": [{"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}}],
+        "messages": [{"role": "user", "content": "SINGLE_TOOL:weather"}]
+    })
+    .to_string();
+    let s1 = http_request_with_headers(
+        srv.addr,
+        "POST",
+        "/v1/messages",
+        &auth_hdr,
+        Some(&stream_req),
+    )
+    .await;
+    assert_eq!(s1.status, 200, "s1 failed: {}", s1.body);
+    assert!(
+        s1.headers
+            .get("content-type")
+            .is_some_and(|ct| ct.contains("text/event-stream")),
+        "expected text/event-stream, got {:?}",
+        s1.headers.get("content-type")
+    );
+    assert!(s1.body.contains("event: message_start\n"));
+    assert!(s1.body.contains("event: content_block_start\n"));
+    assert!(s1.body.contains("\"type\":\"input_json_delta\""));
+    assert!(s1.body.contains("\"stop_reason\":\"tool_use\""));
+    assert!(s1.body.contains("event: message_stop\n"));
+
+    let stream_text_req = json!({
+        "model": "claude-sonnet-4-5",
+        "stream": true,
+        "system": "SSE text test.",
+        "messages": [{"role": "user", "content": "hello sse text"}]
+    })
+    .to_string();
+    let s2 = http_request_with_headers(
+        srv.addr,
+        "POST",
+        "/v1/messages",
+        &auth_hdr,
+        Some(&stream_text_req),
+    )
+    .await;
+    assert_eq!(s2.status, 200, "s2 failed: {}", s2.body);
+    assert!(s2.body.contains("\"type\":\"text_delta\""));
+    assert!(s2.body.contains("ECHO:hello sse text"));
+    assert!(s2.body.contains("\"stop_reason\":\"end_turn\""));
+    assert!(s2.body.contains("\"output_tokens\":7"));
+
+    // 5. DELETE /v1/auth clears stored secret.
+    let del = http_request_with_headers(srv.addr, "DELETE", "/v1/auth", &auth_hdr, None).await;
+    assert_eq!(del.status, 200);
+}
+
+#[tokio::test]
+async fn e2e_idle_ttl_and_max_vats_eviction_preserves_fork_snapshot() {
+    let srv = spawn_vat_server(
+        &[
+            "--isolation".into(),
+            "process".into(),
+            "--no-egress".into(),
+            "--max-vats".into(),
+            "1".into(),
+            "--idle-ttl-secs".into(),
+            "600".into(),
+        ],
+        &[],
+    )
+    .await;
+
+    // Session A runs and enters Idle (snapshot preserved).
+    let req_a1 = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "sys-a",
+        "messages": [{"role": "user", "content": "REMEMBER:alpha"}]
+    });
+    let r_a1 = http_request(srv.addr, "POST", "/v1/messages", Some(&req_a1.to_string())).await;
+    assert_eq!(r_a1.status, 200, "r_a1 failed: {}", r_a1.body);
+    let vat_a = r_a1.headers.get("x-vat-id").unwrap().clone();
+    let b_a1: Value = serde_json::from_str(&r_a1.body).unwrap();
+    let reply_a1 = b_a1["content"][0]["text"].as_str().unwrap().to_string();
+
+    // Session B triggers LRU eviction of idle Session A because max_vats=1.
+    let req_b1 = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "sys-b",
+        "messages": [{"role": "user", "content": "REMEMBER:beta"}]
+    });
+    let r_b1 = http_request(srv.addr, "POST", "/v1/messages", Some(&req_b1.to_string())).await;
+    assert_eq!(r_b1.status, 200, "r_b1 failed: {}", r_b1.body);
+
+    let ov = http_request(srv.addr, "GET", "/v1/vats", None).await;
+    let ov_json: Value = serde_json::from_str(&ov.body).unwrap();
+    assert_eq!(ov_json["active_vats"], 1);
+    assert_eq!(ov_json["reaped_vats"], 1);
+
+    // Returning Session A seamlessly hits ForkSnapshot using its preserved snapshot!
+    let req_a2 = json!({
+        "model": "claude-sonnet-4-5",
+        "system": "sys-a",
+        "messages": [
+            {"role": "user", "content": "REMEMBER:alpha"},
+            {"role": "assistant", "content": [{"type": "text", "text": reply_a1}]},
+            {"role": "user", "content": "ECHO_HISTORY"}
+        ]
+    });
+    let r_a2 = http_request(srv.addr, "POST", "/v1/messages", Some(&req_a2.to_string())).await;
+    assert_eq!(r_a2.status, 200, "r_a2 failed: {}", r_a2.body);
+    assert_eq!(
+        r_a2.headers.get("x-vat-route").map(String::as_str),
+        Some("fork_snapshot")
+    );
+    let vat_a2 = r_a2.headers.get("x-vat-id").unwrap();
+    assert_ne!(vat_a2, &vat_a);
+    let b_a2: Value = serde_json::from_str(&r_a2.body).unwrap();
+    let reply_a2 = b_a2["content"][0]["text"].as_str().unwrap();
+    assert!(reply_a2.contains("stored:alpha"), "reply_a2={reply_a2}");
 }

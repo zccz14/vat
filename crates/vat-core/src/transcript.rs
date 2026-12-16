@@ -7,16 +7,51 @@ use uuid::Uuid;
 
 use crate::prefix::{Message, Role};
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
+/// Token usage observed from Claude Code's native `.jsonl` transcript records.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenUsage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_creation_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_read_input_tokens: u64,
+}
+
+impl TokenUsage {
+    pub fn add_assign(&mut self, other: &Self) {
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_creation_input_tokens = self
+            .cache_creation_input_tokens
+            .saturating_add(other.cache_creation_input_tokens);
+        self.cache_read_input_tokens = self
+            .cache_read_input_tokens
+            .saturating_add(other.cache_read_input_tokens);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.input_tokens == 0
+            && self.output_tokens == 0
+            && self.cache_creation_input_tokens == 0
+            && self.cache_read_input_tokens == 0
+    }
+}
+
 /// Events observed by tailing the guest's local Claude Code `.jsonl` session
 /// transcript (SOUL #5: observe local state, never intercepted network streams).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TranscriptEvent {
     /// Assistant declared one or more `vat-oracle` invocations in this turn,
     /// giving the host an exact barrier count hint for parallel tool calls.
-    OracleCallsDeclared { count: usize },
-    /// Assistant produced a completed response turn (`stop_reason` end_turn/stop
+    OracleCallsDeclared { count: usize, usage: TokenUsage },
+    /// Assistant produced a completed response turn (`stop_reason` end_turn/stop/max_tokens
     /// or explicit `result` record).
-    AssistantFinal { text: String },
+    AssistantFinal { text: String, usage: TokenUsage },
 }
 
 /// Incremental byte-offset cursor over a local `.jsonl` session file.
@@ -26,6 +61,7 @@ pub struct TranscriptCursor {
     offset: u64,
     pending_line: String,
     last_assistant_text: Option<String>,
+    turn_usage: TokenUsage,
 }
 
 impl TranscriptCursor {
@@ -35,6 +71,7 @@ impl TranscriptCursor {
             offset: 0,
             pending_line: String::new(),
             last_assistant_text: None,
+            turn_usage: TokenUsage::default(),
         }
     }
 
@@ -45,6 +82,8 @@ impl TranscriptCursor {
             self.offset = meta.len();
         }
         self.pending_line.clear();
+        self.last_assistant_text = None;
+        self.turn_usage = TokenUsage::default();
     }
 
     pub fn path(&self) -> &Path {
@@ -96,16 +135,24 @@ impl TranscriptCursor {
         match rec_type {
             "assistant" => {
                 let message = value.get("message")?;
-                let stop_reason = message
-                    .get("stop_reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                if let Some(u) = extract_usage(message.get("usage")) {
+                    self.turn_usage.add_assign(&u);
+                }
+
+                // Real Claude Code writes streaming partial assistant records with
+                // `"stop_reason": null` (explicit JSON null) before the final
+                // frame; do not treat explicit null as turn completion.
+                let stop_reason_val = message.get("stop_reason");
+                let explicit_null_stop = matches!(stop_reason_val, Some(Value::Null));
+                let stop_reason = stop_reason_val.and_then(Value::as_str).unwrap_or("");
                 let content = message.get("content");
 
                 let oracle_count = count_oracle_tool_uses(content);
                 if oracle_count > 0 {
+                    let usage = std::mem::take(&mut self.turn_usage);
                     return Some(TranscriptEvent::OracleCallsDeclared {
                         count: oracle_count,
+                        usage,
                     });
                 }
 
@@ -114,28 +161,66 @@ impl TranscriptCursor {
                     self.last_assistant_text = Some(text.clone());
                 }
 
-                // Treat explicit end_turn / stop (or no tool_use blocks present)
-                // as a finished assistant turn.
+                if explicit_null_stop {
+                    return None;
+                }
+
                 let has_tool_use = has_any_tool_use(content);
-                if matches!(stop_reason, "end_turn" | "stop")
+                if matches!(stop_reason, "end_turn" | "stop" | "max_tokens")
                     || (stop_reason.is_empty() && !has_tool_use && !text.is_empty())
                 {
-                    return Some(TranscriptEvent::AssistantFinal { text });
+                    let final_text = if text.is_empty() {
+                        self.last_assistant_text.take().unwrap_or_default()
+                    } else {
+                        self.last_assistant_text = None;
+                        text
+                    };
+                    let usage = std::mem::take(&mut self.turn_usage);
+                    return Some(TranscriptEvent::AssistantFinal {
+                        text: final_text,
+                        usage,
+                    });
                 }
                 None
             }
             "result" => {
+                let mut usage = std::mem::take(&mut self.turn_usage);
+                if let Some(res_usage) = extract_usage(value.get("usage"))
+                    && usage.is_empty()
+                {
+                    usage = res_usage;
+                }
                 let text = value
                     .get("result")
                     .and_then(Value::as_str)
                     .map(ToString::to_string)
                     .or_else(|| self.last_assistant_text.take())
                     .unwrap_or_default();
-                Some(TranscriptEvent::AssistantFinal { text })
+                Some(TranscriptEvent::AssistantFinal { text, usage })
             }
             _ => None,
         }
     }
+}
+
+fn extract_usage(val: Option<&Value>) -> Option<TokenUsage> {
+    let obj = val?.as_object()?;
+    let usage = TokenUsage {
+        input_tokens: obj.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+        output_tokens: obj
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_creation_input_tokens: obj
+            .get("cache_creation_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        cache_read_input_tokens: obj
+            .get("cache_read_input_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+    };
+    if usage.is_empty() { None } else { Some(usage) }
 }
 
 fn has_any_tool_use(content: Option<&Value>) -> bool {
@@ -201,6 +286,10 @@ struct MaterializedRecord {
     parent_uuid: Option<String>,
     #[serde(rename = "sessionId")]
     session_id: String,
+    #[serde(rename = "isSidechain")]
+    is_sidechain: bool,
+    #[serde(rename = "userType")]
+    user_type: String,
     timestamp: String,
     cwd: String,
     message: Value,
@@ -284,6 +373,8 @@ pub fn materialize_session_jsonl(
             uuid: id.clone(),
             parent_uuid: parent_uuid.clone(),
             session_id: session_id.to_string(),
+            is_sidechain: false,
+            user_type: "external".to_string(),
             timestamp: "2026-01-01T00:00:00.000Z".to_string(),
             cwd: cwd.clone(),
             message: message_val,
@@ -332,6 +423,7 @@ mod tests {
                 "message": {
                     "role": "assistant",
                     "stop_reason": "tool_use",
+                    "usage": { "input_tokens": 120, "output_tokens": 35 },
                     "content": [
                         {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "vat-oracle --tool a --args '{}'"}},
                         {"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {"command": "vat-oracle --tool b --args '{}'"}}
@@ -348,7 +440,11 @@ mod tests {
                 "message": {
                     "role": "assistant",
                     "stop_reason": "end_turn",
-                    "content": [{"type": "text", "text": "all done"}]
+                    "usage": { "input_tokens": 200, "output_tokens": 42, "cache_read_input_tokens": 90 },
+                    "content": [
+                        {"type": "thinking", "thinking": "internal thoughts"},
+                        {"type": "text", "text": "all done"}
+                    ]
                 }
             })
         )
@@ -359,11 +455,92 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                TranscriptEvent::OracleCallsDeclared { count: 2 },
+                TranscriptEvent::OracleCallsDeclared {
+                    count: 2,
+                    usage: TokenUsage {
+                        input_tokens: 120,
+                        output_tokens: 35,
+                        ..TokenUsage::default()
+                    },
+                },
                 TranscriptEvent::AssistantFinal {
-                    text: "all done".to_string()
+                    text: "all done".to_string(),
+                    usage: TokenUsage {
+                        input_tokens: 200,
+                        output_tokens: 42,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 90,
+                    },
                 },
             ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn skips_streaming_null_stop_reason_until_end_turn() {
+        let dir =
+            std::env::temp_dir().join(format!("vat-transcript-null-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sess.jsonl");
+
+        let mut f = std::fs::File::create(&file_path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": null,
+                    "usage": { "input_tokens": 50, "output_tokens": 10 },
+                    "content": [{"type": "thinking", "thinking": "planning..."}]
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": null,
+                    "content": [{"type": "text", "text": "partial answer"}]
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "usage": { "input_tokens": 0, "output_tokens": 25 },
+                    "content": [{"type": "text", "text": "final answer"}]
+                }
+            })
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let mut cursor = TranscriptCursor::new(file_path);
+        let events = cursor.poll_events().unwrap();
+        assert_eq!(
+            events,
+            vec![TranscriptEvent::AssistantFinal {
+                text: "final answer".to_string(),
+                usage: TokenUsage {
+                    input_tokens: 50,
+                    output_tokens: 35,
+                    ..TokenUsage::default()
+                },
+            }]
         );
 
         let _ = std::fs::remove_dir_all(&dir);

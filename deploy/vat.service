@@ -1,0 +1,31 @@
+[Unit]
+Description=Vat Brain-in-a-Vat Linux KVM Runtime Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vat
+Group=vat
+SupplementaryGroups=kvm
+EnvironmentFile=/etc/vat/vat.env
+StateDirectory=vat
+WorkingDirectory=/var/lib/vat
+ExecStart=/usr/local/bin/vat \
+  --listen ${VAT_LISTEN} \
+  --data-dir /var/lib/vat/runtime \
+  --isolation linux-kvm \
+  --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
+  --kvm-rootfs /var/lib/vat/claude-rootfs.ext4 \
+  --kvm-mem-mb ${VAT_KVM_MEM_MB} \
+  --kvm-vcpus ${VAT_KVM_VCPUS} \
+  --idle-ttl-secs ${VAT_IDLE_TTL_SECS} \
+  --max-vats ${VAT_MAX_VATS} \
+  --guest-cmd claude
+Restart=always
+RestartSec=3
+LimitNOFILE=65536
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

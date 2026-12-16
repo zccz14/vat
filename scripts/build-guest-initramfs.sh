@@ -5,9 +5,11 @@
 #   - static BusyBox + essential applets
 #   - `vat` binary (multicall for both `vat vm-init` and `/usr/local/bin/vat-oracle`)
 #   - Host kernel vsock + virtio_blk modules (decompressed from .ko.xz/.ko.zst/.ko)
+#   - Standard OS root CA bundle (`/etc/ssl/certs/ca-certificates.crt`) for TLS
 #   - Optional extra binaries (e.g. a guest agent or test harness) with ldd libs
 #   - Minimal `/init` mounting proc/sys/devtmpfs, loading vsock, bringing up `lo`,
-#     mounting virtiofs `vatfs` at `/vat`, and exec'ing `/bin/vat vm-init`.
+#     mounting virtiofs `vatfs` at `/vat`, mounting optional `/dev/vda` at
+#     `/mnt/rootfs`, and exec'ing `/bin/vat vm-init`.
 set -euo pipefail
 
 VAT_BIN=""
@@ -56,12 +58,12 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,lib,lib64,lib/modules,proc,sys,dev,run/vat,vat,mnt/rootfs,tmp,etc}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,lib,lib64,lib/modules,proc,sys,dev,run/vat,vat,mnt/rootfs,tmp,etc/ssl/certs}
 
 # Copy static busybox (and its shared libs if dynamically linked)
 cp "$BUSYBOX_BIN" "$STAGE/bin/busybox"
 chmod 755 "$STAGE/bin/busybox"
-for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail; do
+for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail dirname basename realpath find wc; do
   ln -sf busybox "$STAGE/bin/$applet"
 done
 
@@ -97,6 +99,14 @@ for extra in "${EXTRA_BINS[@]}"; do
   copy_with_libs "$extra" "$STAGE/usr/local/bin/$base"
 done
 
+# Copy standard OS CA root bundle so guest TLS verifies api.anthropic.com natively.
+for ca_src in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
+  if [[ -f "$ca_src" ]]; then
+    cp -L "$ca_src" "$STAGE/etc/ssl/certs/ca-certificates.crt"
+    break
+  fi
+done
+
 copy_kmod() {
   local name="$1"
   local mod_dir="/lib/modules/$KVER"
@@ -124,6 +134,13 @@ PASSWD
 cat > "$STAGE/etc/group" <<'GROUP'
 root:x:0:
 GROUP
+cat > "$STAGE/etc/hosts" <<'HOSTS'
+127.0.0.1 localhost
+::1 localhost
+HOSTS
+cat > "$STAGE/etc/nsswitch.conf" <<'NSS'
+hosts: files
+NSS
 
 cat > "$STAGE/init" <<'INIT'
 #!/bin/sh
@@ -132,7 +149,7 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run/vat /vat /mnt/rootfs /tmp
+mkdir -p /dev/pts /run/vat /vat /mnt/rootfs /tmp /etc/ssl/certs
 
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk; do
   if [ -f "/lib/modules/${mod}.ko" ]; then
@@ -149,7 +166,21 @@ if ! mount -t virtiofs vatfs /vat; then
 fi
 
 if [ -b /dev/vda ]; then
-  mount -o ro /dev/vda /mnt/rootfs 2>/dev/null || true
+  if mount -o ro /dev/vda /mnt/rootfs 2>/dev/null; then
+    # Expose rootfs dynamic linker & CA certs at canonical paths if missing in initramfs.
+    for ld in /mnt/rootfs/lib64/ld-linux-*.so.* /mnt/rootfs/lib/ld-linux-*.so.*; do
+      if [ -f "$ld" ]; then
+        rel="${ld#/mnt/rootfs}"
+        if [ ! -e "$rel" ]; then
+          mkdir -p "$(dirname "$rel")"
+          ln -sf "$ld" "$rel"
+        fi
+      fi
+    done
+    if [ ! -f /etc/ssl/certs/ca-certificates.crt ] && [ -f /mnt/rootfs/etc/ssl/certs/ca-certificates.crt ]; then
+      ln -sf /mnt/rootfs/etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+    fi
+  fi
 fi
 
 exec /bin/vat vm-init

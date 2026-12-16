@@ -1,22 +1,22 @@
 # vat — 面向未魔改 Agent CLI 的「缸中之脑」隔离运行时
 
-**`vat`** 将未魔改的有状态 Agent CLI（例如 Claude Code）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`）** 服务。
+**`vat`** 将未魔改的有状态 Agent CLI（例如 Claude Code）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
 
 架构不变量与设计原则见 [`SOUL.md`](./SOUL.md)。
 
 ## 整体架构
 
 ```
-下游调用方（Anthropic Messages API）
+下游调用方（Anthropic Messages API / SDK，支持 stream:true SSE 与 x-api-key）
         │  POST /v1/messages
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ 宿主机：vat 网关 + Observatory 控制台 (GET /) + 前缀树路由                 │
+│ 宿主机：vat 网关 + Observatory 控制台 (GET /) + 前缀树路由 + 凭据托管      │
 │                                                                         │
 │  ┌─────────────────────┐  ┌────────────────────┐  ┌──────────────────┐  │
-│  │ OracleBroker        │  │ EgressProxy (L3/4) │  │ QMP 控制器        │  │
-│  │ （并发工具栅栏）      │  │ 白名单 +            │  │ stop / cont      │  │
-│  └─────────▲───────────┘  │ 专用上游 HTTP/HTTPS │  │ （硬件级冻结时钟） │  │
+│  │ OracleBroker        │  │ EgressProxy (L3/4) │  │ QMP + 生命周期回收│  │
+│  │ （并发工具栅栏）      │  │ 白名单 +            │  │ stop / cont 冻结 │  │
+│  └─────────▲───────────┘  │ 专用上游 HTTP/HTTPS │  │ Idle TTL / LRU   │  │
 │            │ AF_VSOCK     │ Proxy 出口          │  └────────┬─────────┘  │
 │            │              └─────────▲──────────┘           │            │
 │            │                        │ AF_VSOCK             │ QMP        │
@@ -24,10 +24,11 @@
 │            │   (--cache never)      │                      │            │
 │  ┌─────────┴──────────────┬─────────┴──────────────────────▼─────────┐  │
 │  │ Linux KVM MicroVM      │  -enable-kvm -nic none（客机仅有 `lo`）    │  │
+│  │  /mnt/rootfs (只读)    │  ext4: claude CLI + 动态库 + OS 根 CA     │  │
 │  │  /vat/workspace ◄──────┘  CLAUDE.md + .oracle/schemas/*.json      │  │
-│  │  /vat/home/.claude/...    原生 .jsonl 会话记录零拷贝实时观测         │  │
+│  │  /vat/home/.claude/...    预置防弹窗 .claude.json & .jsonl 零拷贝   │  │
 │  │  vat vm-init (PID 1)      127.0.0.1:18080 & /run/vat/oracle.sock  │  │
-│  │  未魔改 Agent CLI          调用 `vat-oracle` -> 在宿主机阻塞挂起     │  │
+│  │  未魔改 claude CLI        调用 `vat-oracle` -> 在宿主机阻塞挂起     │  │
 │  └───────────────────────────────────────────────────────────────────┘  │
 └───────────────────────────────────┬─────────────────────────────────────┘
                                     │ CONNECT api.anthropic.com:443
@@ -45,16 +46,17 @@
 - **真 Linux KVM MicroVM 强隔离（`--isolation linux-kvm`）**：
   - 使用 `-enable-kvm -nic none` 启动 QEMU MicroVM——客机内核**没有任何外网/虚拟网卡**（仅有 `lo`），从内核与硬件层杜绝直连公网、宿主机回环或内网绕过（直接 `ENETUNREACH`）。
   - **VirtIO-vsock（`AF_VSOCK`）**：仅在宿主机 CID `2` 与每台 VM 唯一 `guest_cid` 之间建立三条鉴权通道，分别承载控制面、出站代理隧道与阻塞式 `vat-oracle` RPC。
-  - **VirtIO-FS（`virtiofsd --sandbox none --cache never`）**：向客机暴露 `/vat/workspace`（`CLAUDE.md`、`.oracle/schemas/*.json`）与 `/vat/home`，宿主机零延迟观测原生 `.jsonl` 对话轨迹，并在 `Idle` 安全点生成分支快照。
-  - **硬件级时间冻结**：当 Vat 处于 `Suspended`（等待下游返回 `tool_result`）时，通过 QMP `stop` 直接冻结全部 vCPU 与 `kvmclock`；收到 `WakeSuspended` 后由 QMP `cont` 瞬时解冻，并在 `Idle` 安全点将客机 `CLOCK_REALTIME` 对齐至宿主机 UTC。
+  - **只读 Claude Rootfs（`--kvm-rootfs`）**：由 `scripts/build-claude-rootfs.sh` 免 root 构建只读 ext4 镜像挂载至 `/mnt/rootfs`，`vm-init` 自动衔接 `PATH`、`LD_LIBRARY_PATH` 与系统根 CA 证书（`/etc/ssl/certs/ca-certificates.crt`）。
+  - **真实 `claude` CLI 无头契约**：自动生成标准 UUID v4 `--session-id`，并在调用 `claude` 时自动注入 `--print --dangerously-skip-permissions --output-format stream-json --verbose`（常驻模式自动加 `--input-format stream-json`）与 `--model`。
+  - **硬件级时间冻结与自动回收**：`Suspended` 时通过 QMP `stop` 冻结全部 vCPU 与 `kvmclock`；支持空闲 TTL（`--idle-ttl-secs`）与最大并发 VM 上限（`--max-vats` LRU 回收），回收后仍保留空闲安全点快照，后续请求无感命中 `fork_snapshot`。
+- **宿主机 Claude 账户凭据托管与防弹窗引导**：
+  - 支持在 Observatory 控制台或 `PUT /v1/auth` 中在线配置（宿主机 `0600` 落盘，GET 永不回显明文），也兼容环境变量 `CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY`。
+  - 每个 Vat 启动时自动预置 `.claude.json`（`hasCompletedOnboarding: true`、工作区信任）与 `.claude/settings.json`，在 `.credentials.json` 模式下自动剥离客机侧 `refreshToken`，防止并发 Vat 互相顶废一次性刷新令牌。
 - **专用上游 HTTP/HTTPS Proxy 出口（`--upstream-proxy`）**：
-  - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（也可通过环境变量 `VAT_UPSTREAM_PROXY` 配置），支持 `Proxy-Authorization: Basic` 鉴权。
-  - **零 TLS MITM / 客机零自定义 CA**：宿主机仅建立到上游代理的传输层连接，随后透传 `CONNECT api.anthropic.com:443` 的端到端密文字节流。
-  - **严格 Fail-Closed**：未在白名单中的目标一律返回 `403 Forbidden`；上游代理不可用时直接返回 `502 Bad Gateway`，**绝不回退直连**。
-- **纯 Anthropic Messages 接口与内置 Observatory 控制台**：
-  - `POST /v1/messages`：无状态 Anthropic Messages API，响应头附带 `x-vat-route`（`cold_replay` / `wake_suspended` / `resume_idle` / `fork_snapshot`）、`x-vat-id` 与 `x-vat-session-id`。
-  - `GET /`：内置 Web Observatory，实时查看 Vat 生命周期、MicroVM CID/状态/网卡、双时钟状态、出站与上游代理统计，并提供交互式 `/v1/messages` 调试面板。
-  - `GET /v1/vats` 与 `GET /healthz`：机器可读的运行时与出站代理遥测接口。
+  - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（`VAT_UPSTREAM_PROXY`），纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
+- **完整 Anthropic Messages 接口与网关鉴权**：
+  - `POST /v1/messages`：完整支持非流式 JSON 与 **`stream: true` 标准 Anthropic SSE 流式事件**，返回 `usage`（含缓存读写 token）及 `x-vat-route` / `x-vat-id` / `x-vat-session-id` 响应头。
+  - `--api-key` / `VAT_API_KEY`：对 `/v1/messages`、`/v1/vats`、`/v1/auth` 强制常量时间 `x-api-key` / `Authorization: Bearer` 校验。
 
 ## Linux（KVM）快速开始
 
@@ -62,44 +64,41 @@
 
 ```bash
 sudo apt-get update
-sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static cpio
+sudo apt-get install -y qemu-system-x86 virtiofsd busybox-static cpio e2fsprogs ca-certificates
 sudo usermod -aG kvm "$USER"   # 重新登录生效，或使用 `sg kvm` 运行
 ```
 
-### 2. 编译 `vat` 并构建最小客机 Initramfs
+### 2. 编译 `vat`、构建客机 Initramfs 与 Claude Rootfs
 
 ```bash
 cargo build --workspace --release --locked
+
+# 1) 构建最小客机 initramfs（含 vat、vat-oracle、busybox、vsock 模块与系统根 CA）
 ./scripts/build-guest-initramfs.sh \
   --vat-bin target/release/vat \
   --output /var/lib/vat/guest-initramfs.cpio.gz
+
+# 2) 构建只读 Claude ext4 rootfs（免 root；支持原生 claude 二进制或 Node 版 claude）
+./scripts/build-claude-rootfs.sh \
+  --claude-bin "$(command -v claude)" \
+  --output /var/lib/vat/claude-rootfs.ext4
 ```
 
-*(如需在 KVM 内运行真实的 `claude` CLI，可通过 `--kvm-rootfs /path/to/rootfs.ext4` 挂载包含 Node.js、`claude` 二进制与系统 CA 证书的只读 ext4 镜像。)*
+### 3. 配置 Claude 账户凭据（任选其一）
 
-### 3. 配置 Claude 账户凭据
+- **方式一：Observatory 控制台 / `PUT /v1/auth` 在线托管（推荐）**
+  启动网关后打开 `http://127.0.0.1:8787/`，在「Claude 账户凭据托管」卡片中粘贴以下任一种凭据并保存（仅写入宿主机 `0600` 凭据库）：
+  - `oauth_token`：在已登录机器运行 `claude setup-token` 签发的 `sk-ant-oat01-...` 订阅长期 Token；
+  - `api_key`：Anthropic Console 的 `sk-ant-api03-...`；
+  - `credentials_json`：`~/.claude/.credentials.json` 原文。
+- **方式二：环境变量直接注入**
+  直接导出 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`，`vat` 会自动识别并注入每个 Vat。
 
-每个 Vat 都会分配完全隔离的独立家目录（`HOME=/vat/home`、`CLAUDE_CONFIG_DIR=/vat/home/.claude`），并清空默认环境变量，仅放行 `--passthrough-env` 显式指定的变量：
-
-- **方式一：Claude Pro / Max 订阅账户（长期 OAuth Token）**
-  1. 在任意已安装 `claude` CLI 的机器上执行一次浏览器授权，签发长期 Token：
-     ```bash
-     claude setup-token
-     # 输出形如 sk-ant-oat01-... 的长期 OAuth Token
-     ```
-  2. 在启动 `vat` 前导出环境变量，并配合 `--passthrough-env CLAUDE_CODE_OAUTH_TOKEN` 透传进客机：
-     ```bash
-     export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
-     ```
-- **方式二：Anthropic Console API Key**
-  ```bash
-  export ANTHROPIC_API_KEY="sk-ant-api03-..."
-  # 启动时传入 --passthrough-env ANTHROPIC_API_KEY
-  ```
-
-### 4. 启动网关（KVM + 专用上游 HTTPS Proxy）
+### 4. 启动网关（KVM + 专用上游 HTTPS Proxy + 网关鉴权）
 
 ```bash
+export VAT_API_KEY="vat_sk_change_me"
+export VAT_UPSTREAM_PROXY="https://user:pass@proxy.corp.example:8443"
 export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
 
 ./target/release/vat \
@@ -107,53 +106,63 @@ export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
   --data-dir /var/lib/vat/runtime \
   --isolation linux-kvm \
   --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
-  --upstream-proxy 'https://user:pass@proxy.corp.example:8443' \
-  --passthrough-env CLAUDE_CODE_OAUTH_TOKEN \
+  --kvm-rootfs /var/lib/vat/claude-rootfs.ext4 \
+  --idle-ttl-secs 600 \
+  --max-vats 16 \
   --guest-cmd claude
 ```
 
-浏览器打开 `http://127.0.0.1:8787/` 即可访问 Observatory 控制台，也可直接调用 `POST /v1/messages`：
+流式调用 `POST /v1/messages` 示例：
 
 ```bash
-curl -sS http://127.0.0.1:8787/v1/messages \
+curl -N -sS http://127.0.0.1:8787/v1/messages \
   -H 'content-type: application/json' \
   -H 'anthropic-version: 2023-06-01' \
+  -H "x-api-key: $VAT_API_KEY" \
   -d '{
     "model": "claude-sonnet-4-5",
     "max_tokens": 1024,
+    "stream": true,
     "system": "请简明回答。",
-    "tools": [
-      {
-        "name": "get_weather",
-        "description": "查询指定城市天气",
-        "input_schema": {
-          "type": "object",
-          "properties": { "city": { "type": "string" } },
-          "required": ["city"]
-        }
-      }
-    ],
     "messages": [
       { "role": "user", "content": "东京今天天气怎么样？" }
     ]
   }'
 ```
 
+### 5. systemd 生产部署
+
+仓库已内置生产模板 `deploy/vat.service` 与 `deploy/vat.env.example`：
+
+```bash
+sudo useradd -r -s /usr/sbin/nologin -G kvm vat || true
+sudo install -Dm755 target/release/vat /usr/local/bin/vat
+sudo install -Dm600 deploy/vat.env.example /etc/vat/vat.env   # 按需填写代理与密钥
+sudo install -Dm644 deploy/vat.service /etc/systemd/system/vat.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vat
+```
+
 ## 验证与真机 KVM 端到端测试
 
 ```bash
-# 常规静态检查与单元测试（无需 KVM 的任意 Linux 宿主机均可运行）
+# 常规门禁（Sutra 契约 + 格式 + Clippy + 全套单测与 E2E）
+sutra check
 cargo fmt --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# 真机 Linux KVM MicroVM 全链路端到端测试（需具备 /dev/kvm 与 /dev/vhost-vsock）
+# 真机 Linux KVM MicroVM + 只读 Rootfs 全链路实测（需 /dev/kvm 与 /dev/vhost-vsock）
 cargo build --release --bin vat --example kvm_mock_guest
 ./scripts/build-guest-initramfs.sh \
   --vat-bin target/release/vat \
-  --extra-bin target/release/examples/kvm_mock_guest \
   --output /tmp/vat-test-initramfs.cpio.gz
+./scripts/build-claude-rootfs.sh \
+  --extra-bin target/release/examples/kvm_mock_guest \
+  --size-mb 64 \
+  --output /tmp/vat-test-rootfs.ext4
 VAT_TEST_KVM_INITRD=/tmp/vat-test-initramfs.cpio.gz \
+VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
   cargo test -p vat --test e2e e2e_linux_kvm_microvm_full_lifecycle_and_upstream_https_proxy -- --nocapture
 ```
 
@@ -162,16 +171,19 @@ VAT_TEST_KVM_INITRD=/tmp/vat-test-initramfs.cpio.gz \
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--listen <host:port>` | `127.0.0.1:8787` | 网关监听地址 |
-| `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 的工作区、virtiofs 共享目录与快照存储根路径 |
+| `--api-key <key>` | `$VAT_API_KEY` | 网关访问密钥（启用后校验 `x-api-key` / `Bearer`） |
+| `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 工作区、凭据库、virtiofs 共享目录与快照根路径 |
 | `--isolation <mode>` | `auto` | 隔离模式：`auto` \| `linux-kvm` \| `linux-userns` \| `process` |
 | `--driver <mode>` | `persistent` | 驱动模式：`persistent`（常驻 `stream-json`）\| `per-turn`（按轮 `--resume`） |
+| `--idle-ttl-secs <n>` | `600` | 空闲 Vat 自动回收 TTL（秒，`0` 关闭；回收时保留安全点快照） |
+| `--max-vats <n>` | `16` | 最大并发活跃 Vat 上限（`0` 不限制；超限时按 LRU 回收最旧空闲 Vat） |
 | `--upstream-proxy <url>` | `$VAT_UPSTREAM_PROXY` | 专用上游代理 `http(s)://[user:pass@]host:port` |
-| `--upstream-proxy-insecure` | `false` | 仅跳过上游 HTTPS 代理跳的 TLS 证书校验（不影响 Anthropic 端到端校验） |
+| `--upstream-proxy-insecure` | `false` | 仅跳过上游 HTTPS 代理跳的 TLS 证书校验 |
 | `--egress-allow <host:port>` | Anthropic 默认域名 | 可重复传入，覆盖 L3/L4 `CONNECT` 域名白名单 |
-| `--passthrough-env <name>` | 无 | 可重复传入，显式透传给客机的环境变量名（如 `CLAUDE_CODE_OAUTH_TOKEN`、`ANTHROPIC_API_KEY`） |
+| `--passthrough-env <name>` | 无 | 可重复传入，显式透传给客机的额外环境变量名 |
 | `--kvm-kernel <path>` | `/boot/vmlinuz-$(uname -r)` | KVM MicroVM 启动使用的 Linux 内核镜像 |
 | `--kvm-initrd <path>` | 无 | 由 `scripts/build-guest-initramfs.sh` 构建的客机 initramfs |
-| `--kvm-rootfs <path>` | 无 | 可选只读 ext4 根文件系统镜像（挂载至 `/mnt/rootfs`） |
+| `--kvm-rootfs <path>` | 无 | 由 `scripts/build-claude-rootfs.sh` 构建的只读 ext4 镜像（挂载至 `/mnt/rootfs`） |
 | `--kvm-mem-mb <mb>` | `512` | 单台 MicroVM 分配内存（MB） |
 | `--kvm-vcpus <n>` | `1` | 单台 MicroVM 分配 vCPU 核数 |
 | `--guest-cmd <prog>` | `claude` | 客机内运行的未魔改 Agent CLI 命令 |
