@@ -8,7 +8,7 @@ set -euo pipefail
 
 CODEX_BIN=""
 OUT_PATH="vat-codex-rootfs.ext4"
-SIZE_MB="192"
+SIZE_MB="auto"
 EXTRA_BINS=()
 
 while [[ $# -gt 0 ]]; do
@@ -26,7 +26,7 @@ while [[ $# -gt 0 ]]; do
 Usage: build-codex-rootfs.sh [OPTIONS]
   --codex-bin PATH       Path to native `codex` executable (auto-detected if on PATH)
   --extra-bin PATH       Additional guest executable to bundle (repeatable)
-  --size-mb N            ext4 image size in MiB (default: 192)
+  --size-mb N|auto       ext4 image size in MiB (default: auto = staged + 128 MiB, min 192)
   --output, -o PATH      Output ext4 image path (default: vat-codex-rootfs.ext4)
 HELP
       exit 0 ;;
@@ -96,6 +96,14 @@ for ca_src in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.cr
     break
   fi
 done
+
+if [[ "$SIZE_MB" == "auto" ]]; then
+  STAGED_MB="$(du -sm "$STAGE" | awk '{print $1}')"
+  SIZE_MB="$((STAGED_MB + 128))"
+  if [[ "$SIZE_MB" -lt 192 ]]; then
+    SIZE_MB=192
+  fi
+fi
 
 mkdir -p "$(dirname "$OUT_PATH")"
 rm -f "$OUT_PATH"

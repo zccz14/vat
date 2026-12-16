@@ -75,6 +75,12 @@
     }
     .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
     .grid-auth { display: grid; grid-template-columns: 220px 1fr; gap: 10px; align-items: start; }
+    .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .tab-btn { background: transparent; border: 1px solid var(--border); color: var(--muted); padding: 6px 12px; }
+    .tab-btn.active { background: rgba(76,201,240,.14); border-color: var(--accent); color: var(--accent); }
+    .pane { display: none; }
+    .pane.active { display: block; }
+    .code-box { font-size: 20px; font-weight: 700; letter-spacing: 2px; color: var(--accent); padding: 6px 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
     @media (max-width: 720px) { .grid-auth { grid-template-columns: 1fr; } }
   </style>
 </head>
@@ -117,21 +123,56 @@
 
     <section>
       <h2 id="auth-heading">客机账户凭据托管（宿主机 0600 落盘 + 自动预置无头配置）</h2>
-      <div class="grid-auth">
-        <select id="auth-mode">
-          <option value="oauth_token">订阅长期 Token（Claude setup-token / Codex Token）</option>
-          <option value="api_key">API Key（ANTHROPIC_API_KEY / OPENAI_API_KEY）</option>
-          <option value="credentials_json">凭据 JSON（.credentials.json / ~/.codex/auth.json）</option>
-        </select>
-        <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01 / codex-main）">
+      <div class="tabs">
+        <button type="button" class="tab-btn active" data-pane="pane-oauth">OAuth 回调登录（推荐）</button>
+        <button type="button" class="tab-btn" data-pane="pane-device">Device Code 登录</button>
+        <button type="button" class="tab-btn" data-pane="pane-manual">手动凭据 / API Key</button>
       </div>
-      <div style="margin-top:10px">
-        <textarea id="auth-secret" style="min-height:68px" placeholder="粘贴 setup-token / API Key / .credentials.json 或 ~/.codex/auth.json 内容（仅写入宿主机 0600 凭据库，GET 永不回显明文）"></textarea>
+
+      <div id="pane-oauth" class="pane active">
+        <div class="row" style="margin-top:0">
+          <input id="oauth-label" type="text" placeholder="备注标签（可选，如 codex-main）" style="width:220px">
+          <button type="button" id="oauth-start-btn">1. 生成 OAuth 授权链接</button>
+          <a id="oauth-link" href="#" target="_blank" rel="noopener" style="color:var(--accent);display:none">打开 OpenAI 授权页面 ↗</a>
+        </div>
+        <div style="margin-top:10px">
+          <input id="oauth-callback-url" type="text" style="width:100%" placeholder="2. 授权后浏览器跳转到 http://127.0.0.1:1455/auth/callback?code=...&state=... 时，粘贴完整地址栏 URL">
+        </div>
+        <div class="row">
+          <button type="button" id="oauth-complete-btn">3. 解析回调并完成登录</button>
+          <span class="meta" id="oauth-msg">适用于所有账号（无需开启 Device Code）</span>
+        </div>
       </div>
-      <div class="row">
-        <button id="auth-save-btn">保存并立即生效</button>
-        <button id="auth-clear-btn" class="secondary">清除宿主机凭据</button>
-        <span class="meta" id="auth-msg"></span>
+
+      <div id="pane-device" class="pane">
+        <div class="row" style="margin-top:0">
+          <input id="device-label" type="text" placeholder="备注标签（可选）" style="width:220px">
+          <button type="button" id="device-start-btn">获取一次性设备码</button>
+          <a id="device-link" href="#" target="_blank" rel="noopener" style="color:var(--accent);display:none">打开验证页面 ↗</a>
+          <span id="device-code" class="code-box" style="display:none"></span>
+        </div>
+        <div class="row">
+          <span class="meta" id="device-msg">需账号/Workspace 开启 Device Code 授权</span>
+        </div>
+      </div>
+
+      <div id="pane-manual" class="pane">
+        <div class="grid-auth">
+          <select id="auth-mode">
+            <option value="oauth_token">订阅长期 Token（Claude setup-token / Codex Token）</option>
+            <option value="api_key">API Key（ANTHROPIC_API_KEY / OPENAI_API_KEY）</option>
+            <option value="credentials_json">凭据 JSON（.credentials.json / ~/.codex/auth.json）</option>
+          </select>
+          <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01 / codex-main）">
+        </div>
+        <div style="margin-top:10px">
+          <textarea id="auth-secret" style="min-height:68px" placeholder="粘贴 setup-token / API Key / .credentials.json 或 ~/.codex/auth.json 内容（仅写入宿主机 0600 凭据库，GET 永不回显明文）"></textarea>
+        </div>
+        <div class="row">
+          <button id="auth-save-btn">保存并立即生效</button>
+          <button id="auth-clear-btn" class="secondary">清除宿主机凭据</button>
+          <span class="meta" id="auth-msg"></span>
+        </div>
       </div>
     </section>
 
@@ -310,6 +351,112 @@
         document.getElementById('meta').textContent = 'error: ' + err;
       }
     }
+
+    document.querySelectorAll('.tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+        btn.classList.add('active');
+        document.getElementById(btn.dataset.pane).classList.add('active');
+      });
+    });
+
+    let activeOAuthSessionId = null;
+    document.getElementById('oauth-start-btn').addEventListener('click', async () => {
+      const msg = document.getElementById('oauth-msg');
+      const link = document.getElementById('oauth-link');
+      msg.textContent = '生成中...';
+      try {
+        const res = await fetch('/v1/auth/oauth/start', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ label: document.getElementById('oauth-label').value }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msg.textContent = `失败 (${res.status}): ${body.error?.message || JSON.stringify(body)}`;
+          return;
+        }
+        activeOAuthSessionId = body.session_id;
+        link.href = body.authorize_url;
+        link.style.display = 'inline';
+        msg.textContent = '已生成 PKCE 授权链接，请在浏览器授权后粘贴 127.0.0.1:1455 回调 URL';
+      } catch (err) {
+        msg.textContent = String(err);
+      }
+    });
+
+    document.getElementById('oauth-complete-btn').addEventListener('click', async () => {
+      const msg = document.getElementById('oauth-msg');
+      const callbackUrl = document.getElementById('oauth-callback-url').value.trim();
+      if (!callbackUrl) { msg.textContent = '请先粘贴完整回调 URL'; return; }
+      msg.textContent = '解析并换取 Token...';
+      try {
+        const res = await fetch('/v1/auth/oauth/callback', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            callback_url: callbackUrl,
+            session_id: activeOAuthSessionId,
+            label: document.getElementById('oauth-label').value,
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msg.textContent = `失败 (${res.status}): ${body.error?.message || JSON.stringify(body)}`;
+        } else {
+          document.getElementById('oauth-callback-url').value = '';
+          activeOAuthSessionId = null;
+          msg.textContent = `登录成功并已入库: ${body.masked_preview || body.mode}`;
+          refresh();
+        }
+      } catch (err) {
+        msg.textContent = String(err);
+      }
+    });
+
+    let devicePollTimer = null;
+    document.getElementById('device-start-btn').addEventListener('click', async () => {
+      if (devicePollTimer) { clearInterval(devicePollTimer); devicePollTimer = null; }
+      const msg = document.getElementById('device-msg');
+      const link = document.getElementById('device-link');
+      const codeBox = document.getElementById('device-code');
+      msg.textContent = '申请设备码中...';
+      try {
+        const res = await fetch('/v1/auth/device/start', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ label: document.getElementById('device-label').value }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msg.textContent = `失败 (${res.status}): ${body.error?.message || JSON.stringify(body)}`;
+          return;
+        }
+        link.href = body.verification_url;
+        link.style.display = 'inline';
+        codeBox.textContent = body.user_code;
+        codeBox.style.display = 'inline-block';
+        msg.textContent = '等待浏览器确认授权（自动轮询中）...';
+        const sid = body.session_id;
+        devicePollTimer = setInterval(async () => {
+          try {
+            const sr = await fetch(`/v1/auth/device/${encodeURIComponent(sid)}`, { headers: authHeaders() });
+            const st = await sr.json();
+            if (st.status === 'completed') {
+              clearInterval(devicePollTimer); devicePollTimer = null;
+              msg.textContent = `Device Code 登录成功: ${st.auth?.masked_preview || 'configured'}`;
+              refresh();
+            } else if (st.status === 'expired' || st.status === 'error') {
+              clearInterval(devicePollTimer); devicePollTimer = null;
+              msg.textContent = `登录未完成 (${st.status}): ${st.error || ''}`;
+            }
+          } catch {}
+        }, 2000);
+      } catch (err) {
+        msg.textContent = String(err);
+      }
+    });
 
     document.getElementById('auth-save-btn').addEventListener('click', async () => {
       const msg = document.getElementById('auth-msg');

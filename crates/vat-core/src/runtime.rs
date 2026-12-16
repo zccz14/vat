@@ -24,6 +24,7 @@ use crate::kvm::{
     GUEST_HOME_DIR, GUEST_OTEL_ADDR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance,
     VmInfo, linux_kvm_supported,
 };
+use crate::oauth::{OAuthConfig, OAuthManager};
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
 use crate::oracle_server::OracleSocketServer;
 use crate::otel::{OtelCollector, OtelSummary};
@@ -128,6 +129,7 @@ pub struct VatConfig {
     pub egress_policy: EgressPolicy,
     pub enable_egress_proxy: bool,
     pub enable_otel: bool,
+    pub oauth: Option<OAuthConfig>,
     pub parallel_settle: Duration,
     pub turn_timeout: Duration,
     pub passthrough_env: Vec<String>,
@@ -152,6 +154,7 @@ impl VatConfig {
             egress_policy: EgressPolicy::default(),
             enable_egress_proxy: true,
             enable_otel: true,
+            oauth: None,
             parallel_settle: Duration::from_millis(80),
             turn_timeout: Duration::from_secs(120),
             passthrough_env: Vec::new(),
@@ -372,6 +375,7 @@ pub struct VatManager {
     egress_proxy: Option<EgressProxy>,
     otel_collector: Option<OtelCollector>,
     auth: Arc<ClaudeAuthStore>,
+    oauth: Arc<OAuthManager>,
     inner: Arc<ManagerInner>,
     snapshots: RwLock<HashMap<String, SnapshotRecord>>,
     reaper_task: Option<tokio::task::JoinHandle<()>>,
@@ -407,6 +411,10 @@ impl VatManager {
         }
 
         let auth = Arc::new(ClaudeAuthStore::open(&config.data_dir)?);
+        let oauth_cfg = config.oauth.clone().unwrap_or_else(|| {
+            OAuthConfig::codex_default(config.egress_policy.upstream_proxy.clone())
+        });
+        let oauth = Arc::new(OAuthManager::new(oauth_cfg));
 
         let egress_proxy = if config.enable_egress_proxy {
             let proxy = EgressProxy::bind(
@@ -454,6 +462,7 @@ impl VatManager {
             egress_proxy,
             otel_collector,
             auth,
+            oauth,
             inner,
             snapshots: RwLock::new(HashMap::new()),
             reaper_task,
@@ -462,6 +471,10 @@ impl VatManager {
 
     pub fn auth(&self) -> &Arc<ClaudeAuthStore> {
         &self.auth
+    }
+
+    pub fn oauth(&self) -> &Arc<OAuthManager> {
+        &self.oauth
     }
 
     /// Reclaims idle Vats whose inactivity exceeds `config.idle_ttl`.
