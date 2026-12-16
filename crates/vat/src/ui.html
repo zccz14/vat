@@ -1,9 +1,9 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Vat — Brain-in-a-Vat Observatory</title>
+  <title>Vat — 缸中之脑运行时控制台 (Brain-in-a-Vat Observatory)</title>
   <style>
     :root {
       --bg: #0b0f14;
@@ -25,17 +25,19 @@
       line-height: 1.5;
     }
     header {
-      padding: 16px 24px;
+      padding: 14px 24px;
       border-bottom: 1px solid var(--border);
       display: flex;
       justify-content: space-between;
       align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
       background: var(--panel);
     }
-    header h1 { margin: 0; font-size: 18px; letter-spacing: 0.5px; }
+    header h1 { margin: 0; font-size: 17px; letter-spacing: 0.4px; }
     .meta { color: var(--muted); font-size: 12px; }
-    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 20px; }
-    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+    main { max-width: 1280px; margin: 0 auto; padding: 20px 24px; display: grid; gap: 18px; }
+    .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
     .card, section {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -45,17 +47,18 @@
     .card .label { font-size: 11px; color: var(--muted); text-transform: uppercase; }
     .card .val { font-size: 20px; font-weight: 700; margin-top: 4px; color: var(--accent); word-break: break-all; }
     .card .sub { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
-    section h2 { margin: 0 0 12px; font-size: 14px; color: var(--muted); text-transform: uppercase; }
+    section h2 { margin: 0 0 12px; font-size: 14px; color: var(--muted); }
     table { width: 100%; border-collapse: collapse; font-size: 12px; }
     th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
     th { color: var(--muted); font-weight: 600; }
     .badge {
       display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
     }
-    .badge.idle { background: rgba(63,185,80,.15); color: var(--ok); }
-    .badge.suspended, .badge.paused { background: rgba(210,153,34,.18); color: var(--warn); }
+    .badge.idle, .badge.ok { background: rgba(63,185,80,.15); color: var(--ok); }
+    .badge.suspended, .badge.paused, .badge.warn { background: rgba(210,153,34,.18); color: var(--warn); }
     .badge.running { background: rgba(76,201,240,.18); color: var(--accent); }
-    textarea, input, button {
+    .badge.err { background: rgba(248,81,73,.18); color: var(--err); }
+    textarea, input, select, button {
       font-family: inherit; font-size: 12px; border-radius: 6px; border: 1px solid var(--border);
       background: var(--bg); color: var(--text); padding: 8px 10px;
     }
@@ -64,97 +67,168 @@
       background: #1f6feb; border-color: #388bfd; color: #fff; cursor: pointer; font-weight: 600;
     }
     button:hover { background: #388bfd; }
+    button.secondary { background: transparent; border-color: var(--border); color: var(--muted); }
+    button.secondary:hover { border-color: var(--err); color: var(--err); }
     pre {
       background: var(--bg); border: 1px solid var(--border); border-radius: 6px;
-      padding: 12px; overflow: auto; font-size: 12px; margin: 10px 0 0;
+      padding: 12px; overflow: auto; font-size: 12px; margin: 10px 0 0; max-height: 360px;
     }
-    .row { display: flex; gap: 10px; align-items: center; margin-top: 10px; }
+    .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+    .grid-auth { display: grid; grid-template-columns: 220px 1fr; gap: 10px; align-items: start; }
+    @media (max-width: 720px) { .grid-auth { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
   <header>
-    <h1>VAT // Brain-in-a-Vat Observatory</h1>
-    <div class="meta" id="meta">loading...</div>
+    <h1>VAT // 缸中之脑隔离运行时控制台</h1>
+    <div class="row" style="margin-top:0">
+      <input id="gw-key" type="password" placeholder="网关 x-api-key（启用鉴权时填写）" style="width:230px">
+      <div class="meta" id="meta">loading...</div>
+    </div>
   </header>
   <main>
     <div class="cards">
-      <div class="card"><div class="label">Active Vats</div><div class="val" id="m-vats">0</div></div>
-      <div class="card"><div class="label">Suspended / Pending</div><div class="val" id="m-susp">0 / 0</div></div>
-      <div class="card"><div class="label">Idle Snapshots</div><div class="val" id="m-snaps">0</div></div>
       <div class="card">
-        <div class="label">Egress Allow / Deny</div>
+        <div class="label">活跃 Vat / 上限</div>
+        <div class="val" id="m-vats">0 / -</div>
+        <div class="sub" id="m-reaped">已回收: 0 | TTL: -</div>
+      </div>
+      <div class="card">
+        <div class="label">挂起 / 待回填 Oracle</div>
+        <div class="val" id="m-susp">0 / 0</div>
+        <div class="sub" id="m-snaps">空闲快照: 0</div>
+      </div>
+      <div class="card">
+        <div class="label">Claude 账户凭据</div>
+        <div class="val" id="m-auth">未配置</div>
+        <div class="sub" id="m-auth-sub">支持 setup-token / API Key / credentials.json</div>
+      </div>
+      <div class="card">
+        <div class="label">出站放行 / 拦截</div>
         <div class="val" id="m-egress">-</div>
         <div class="sub" id="m-upstream">direct allowlist</div>
       </div>
     </div>
 
     <section>
-      <h2>Live Vats, KVM MicroVM &amp; Dual Clock Telemetry</h2>
+      <h2>Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）</h2>
+      <div class="grid-auth">
+        <select id="auth-mode">
+          <option value="oauth_token">订阅长期 Token（claude setup-token）</option>
+          <option value="api_key">Anthropic API Key</option>
+          <option value="credentials_json">~/.claude/.credentials.json 原文</option>
+        </select>
+        <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01）">
+      </div>
+      <div style="margin-top:10px">
+        <textarea id="auth-secret" style="min-height:68px" placeholder="粘贴 sk-ant-oat01-... / sk-ant-api03-... 或 .credentials.json 内容（仅写入宿主机 0600 凭据库，GET 永不回显明文）"></textarea>
+      </div>
+      <div class="row">
+        <button id="auth-save-btn">保存并立即生效</button>
+        <button id="auth-clear-btn" class="secondary">清除宿主机凭据</button>
+        <span class="meta" id="auth-msg"></span>
+      </div>
+    </section>
+
+    <section>
+      <h2>实时 Vat、KVM MicroVM 与双时钟遥测</h2>
       <table>
         <thead>
           <tr>
             <th>Vat ID</th>
-            <th>State</th>
-            <th>MicroVM (CID / NICs)</th>
-            <th>History</th>
-            <th>Guest Monotonic (ms)</th>
-            <th>Paused (ms)</th>
-            <th>Wall Drift (ms)</th>
-            <th>Prefix Hash</th>
+            <th>状态</th>
+            <th>MicroVM (CID / 网卡)</th>
+            <th>历史轮数</th>
+            <th>客机单调时钟 (ms)</th>
+            <th>累计冻结 (ms)</th>
+            <th>时钟偏移 (ms)</th>
+            <th>前缀哈希</th>
           </tr>
         </thead>
         <tbody id="vats-body">
-          <tr><td colspan="8" class="meta">No live vats yet.</td></tr>
+          <tr><td colspan="8" class="meta">暂无活跃 Vat。</td></tr>
         </tbody>
       </table>
     </section>
 
     <section>
-      <h2>Idle Safe-Point Snapshots</h2>
+      <h2>空闲安全点快照（Idle Safe-Point Snapshots）</h2>
       <table>
         <thead>
           <tr>
             <th>Snapshot ID</th>
-            <th>Source Vat</th>
-            <th>History Len</th>
-            <th>Prefix Hash</th>
+            <th>来源 Vat</th>
+            <th>历史长度</th>
+            <th>前缀哈希</th>
           </tr>
         </thead>
         <tbody id="snaps-body">
-          <tr><td colspan="4" class="meta">No snapshots yet.</td></tr>
+          <tr><td colspan="4" class="meta">暂无快照。</td></tr>
         </tbody>
       </table>
     </section>
 
     <section>
-      <h2>Anthropic Messages Playground (POST /v1/messages)</h2>
+      <h2>Anthropic Messages 调试台（POST /v1/messages）</h2>
       <textarea id="payload">{
   "model": "claude-sonnet-4-5",
   "max_tokens": 1024,
-  "system": "You are a concise assistant.",
+  "stream": true,
+  "system": "请简明回答。",
   "messages": [
-    {"role": "user", "content": "Hello from the observatory"}
+    {"role": "user", "content": "你好，请介绍一下你自己"}
   ]
 }</textarea>
       <div class="row">
-        <button id="send-btn">Send Request</button>
+        <button id="send-btn">发送请求</button>
         <span class="meta" id="resp-meta"></span>
       </div>
-      <pre id="resp-out">(response will appear here)</pre>
+      <pre id="resp-out">（响应将显示在此处）</pre>
     </section>
   </main>
 
   <script>
+    const keyInput = document.getElementById('gw-key');
+    keyInput.value = sessionStorage.getItem('vat_gw_key') || '';
+    keyInput.addEventListener('input', () => {
+      sessionStorage.setItem('vat_gw_key', keyInput.value);
+    });
+
+    function authHeaders(extra = {}) {
+      const h = { ...extra };
+      const k = keyInput.value.trim();
+      if (k) h['x-api-key'] = k;
+      return h;
+    }
+
     async function refresh() {
       try {
-        const res = await fetch('/v1/vats');
+        const res = await fetch('/v1/vats', { headers: authHeaders() });
+        if (res.status === 401) {
+          document.getElementById('meta').textContent = '需要填写右上角网关 x-api-key';
+          return;
+        }
         const data = await res.json();
         document.getElementById('meta').textContent =
           `isolation=${data.isolation_mode} | driver=${data.driver_mode}`;
-        document.getElementById('m-vats').textContent = data.active_vats;
+        document.getElementById('m-vats').textContent =
+          `${data.active_vats} / ${data.max_vats || '∞'}`;
+        document.getElementById('m-reaped').textContent =
+          `已回收: ${data.reaped_vats} | 空闲 TTL: ${data.idle_ttl_secs ? data.idle_ttl_secs + 's' : '关闭'}`;
         document.getElementById('m-susp').textContent =
           `${data.suspended_vats} / ${data.pending_oracle_calls}`;
-        document.getElementById('m-snaps').textContent = data.snapshots_count;
+        document.getElementById('m-snaps').textContent = `空闲快照: ${data.snapshots_count}`;
+
+        const auth = data.auth || {};
+        if (auth.configured) {
+          document.getElementById('m-auth').textContent = `${auth.mode}${auth.expired ? ' (已过期)' : ''}`;
+          document.getElementById('m-auth-sub').textContent =
+            `${auth.source} | ${auth.masked_preview || ''}${auth.label ? ' | ' + auth.label : ''}`;
+        } else {
+          document.getElementById('m-auth').textContent = '未配置';
+          document.getElementById('m-auth-sub').textContent = '请在下方填入 setup-token 或 API Key';
+        }
+
         if (data.egress) {
           document.getElementById('m-egress').textContent =
             `${data.egress.allowed_connections} / ${data.egress.denied_connections}`;
@@ -168,7 +242,7 @@
 
         const vb = document.getElementById('vats-body');
         if (!data.vats.length) {
-          vb.innerHTML = '<tr><td colspan="8" class="meta">No live vats yet.</td></tr>';
+          vb.innerHTML = '<tr><td colspan="8" class="meta">暂无活跃 Vat。</td></tr>';
         } else {
           vb.innerHTML = data.vats.map(v => {
             const vmCell = v.vm
@@ -190,7 +264,7 @@
 
         const sb = document.getElementById('snaps-body');
         if (!data.snapshots.length) {
-          sb.innerHTML = '<tr><td colspan="4" class="meta">No snapshots yet.</td></tr>';
+          sb.innerHTML = '<tr><td colspan="4" class="meta">暂无快照。</td></tr>';
         } else {
           sb.innerHTML = data.snapshots.map(s => `
             <tr>
@@ -205,6 +279,46 @@
       }
     }
 
+    document.getElementById('auth-save-btn').addEventListener('click', async () => {
+      const msg = document.getElementById('auth-msg');
+      msg.textContent = '保存中...';
+      try {
+        const res = await fetch('/v1/auth', {
+          method: 'PUT',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({
+            mode: document.getElementById('auth-mode').value,
+            label: document.getElementById('auth-label').value,
+            secret: document.getElementById('auth-secret').value,
+          }),
+        });
+        const body = await res.json();
+        if (!res.ok) {
+          msg.textContent = `失败 (${res.status}): ${body.error?.message || JSON.stringify(body)}`;
+        } else {
+          document.getElementById('auth-secret').value = '';
+          msg.textContent = `已保存: ${body.mode} (${body.masked_preview || 'ok'})`;
+          refresh();
+        }
+      } catch (err) {
+        msg.textContent = String(err);
+      }
+    });
+
+    document.getElementById('auth-clear-btn').addEventListener('click', async () => {
+      const msg = document.getElementById('auth-msg');
+      try {
+        const res = await fetch('/v1/auth', {
+          method: 'DELETE',
+          headers: authHeaders(),
+        });
+        msg.textContent = res.ok ? '已清除宿主机凭据' : `清除失败 (${res.status})`;
+        refresh();
+      } catch (err) {
+        msg.textContent = String(err);
+      }
+    });
+
     document.getElementById('send-btn').addEventListener('click', async () => {
       const out = document.getElementById('resp-out');
       const meta = document.getElementById('resp-meta');
@@ -212,10 +326,10 @@
       try {
         const res = await fetch('/v1/messages', {
           method: 'POST',
-          headers: {
+          headers: authHeaders({
             'Content-Type': 'application/json',
-            'anthropic-version': '2023-06-01'
-          },
+            'anthropic-version': '2023-06-01',
+          }),
           body: document.getElementById('payload').value,
         });
         meta.textContent =

@@ -766,6 +766,63 @@ fn read_guest_interfaces() -> Vec<String> {
     ifaces
 }
 
+/// Augments guest process environment with paths & system root CA bundle from
+/// an optional read-only `--kvm-rootfs` mounted at `/mnt/rootfs` (zero custom CA
+/// injection; uses standard OS root certificates only).
+fn augment_guest_rootfs_env(env: &mut BTreeMap<String, String>) {
+    let rootfs = Path::new("/mnt/rootfs");
+    if rootfs.join("usr").exists() || rootfs.join("bin").exists() {
+        let base_path = env
+            .get("PATH")
+            .cloned()
+            .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+        let rootfs_bins = [
+            "/mnt/rootfs/usr/local/bin",
+            "/mnt/rootfs/usr/bin",
+            "/mnt/rootfs/bin",
+        ];
+        let mut parts: Vec<&str> = rootfs_bins
+            .into_iter()
+            .filter(|d| Path::new(d).exists())
+            .collect();
+        parts.push(&base_path);
+        env.insert("PATH".to_string(), parts.join(":"));
+
+        if !env.contains_key("LD_LIBRARY_PATH") {
+            let lib_dirs = [
+                "/mnt/rootfs/lib",
+                "/mnt/rootfs/lib64",
+                "/mnt/rootfs/usr/lib",
+                "/mnt/rootfs/usr/lib/x86_64-linux-gnu",
+                "/mnt/rootfs/usr/lib/aarch64-linux-gnu",
+                "/lib",
+                "/lib64",
+                "/usr/lib",
+            ];
+            let existing: Vec<&str> = lib_dirs
+                .into_iter()
+                .filter(|d| Path::new(d).exists())
+                .collect();
+            if !existing.is_empty() {
+                env.insert("LD_LIBRARY_PATH".to_string(), existing.join(":"));
+            }
+        }
+    }
+
+    let ca_candidates = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/mnt/rootfs/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/mnt/rootfs/etc/pki/tls/certs/ca-bundle.crt",
+    ];
+    if let Some(ca) = ca_candidates.into_iter().find(|p| Path::new(p).exists()) {
+        env.entry("SSL_CERT_FILE".to_string())
+            .or_insert_with(|| ca.to_string());
+        env.entry("NODE_EXTRA_CA_CERTS".to_string())
+            .or_insert_with(|| ca.to_string());
+    }
+}
+
 fn read_guest_kernel() -> String {
     std::fs::read_to_string("/proc/sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
@@ -899,6 +956,9 @@ pub async fn run_vm_init() -> Result<(), String> {
                     let _ = tx.send(());
                 }
                 active_stdin = None;
+
+                let mut env = env;
+                augment_guest_rootfs_env(&mut env);
 
                 let mut c = Command::new(&prog);
                 c.args(&args)

@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod clock;
 pub mod egress;
 pub mod fs_layout;
