@@ -1022,6 +1022,7 @@ pub async fn run_vm_init() -> Result<(), String> {
                     .current_dir(&cwd)
                     .env_clear()
                     .envs(env)
+                    .env("SHELL", "/bin/sh")
                     .env("VAT_ORACLE_SOCKET", GUEST_ORACLE_SOCKET)
                     .env("HTTP_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("HTTPS_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
@@ -1063,7 +1064,10 @@ pub async fn run_vm_init() -> Result<(), String> {
                                 }
                                 _ = &mut kill_rx => {
                                     let _ = child.kill().await;
-                                    -9
+                                    let _ = child.wait().await;
+                                    // Do not emit Exited for a host-superseded/killed child;
+                                    // otherwise a late -9 event races with the newly spawned turn.
+                                    return;
                                 }
                             };
                             let err_text = stderr_task.await.unwrap_or_default();
