@@ -129,6 +129,7 @@ copy_kmod vsock
 copy_kmod vmw_vsock_virtio_transport_common
 copy_kmod vmw_vsock_virtio_transport
 copy_kmod virtio_blk
+copy_kmod fuse
 
 cat > "$STAGE/etc/passwd" <<'PASSWD'
 root:x:0:0:root:/root:/bin/sh
@@ -160,7 +161,7 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 mkdir -p /tmp/.codex-state
 hostname devbox 2>/dev/null || true
 
-for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk; do
+for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk fuse; do
   if [ -f "/lib/modules/${mod}.ko" ]; then
     insmod "/lib/modules/${mod}.ko" 2>/dev/null || true
   fi
@@ -178,14 +179,22 @@ fi
 # isolated `.codex` / `.claude` submounts so host zero-copy transcript tailing
 # works cleanly alongside optional `/home/user` virtual-fs interception.
 mkdir -p /.hostfs/workspace /.hostfs/home/.codex /.hostfs/home/.claude
-mount --bind /.hostfs/workspace /home/user
-mkdir -p /home/user/.codex /home/user/.claude
-mount --bind /.hostfs/home/.codex /home/user/.codex
-mount --bind /.hostfs/home/.claude /home/user/.claude
-if [ -f /.hostfs/home/.claude.json ]; then
-  touch /home/user/.claude.json
-  mount --bind /.hostfs/home/.claude.json /home/user/.claude.json
-fi
+case " $(cat /proc/cmdline) " in
+  *" vat.vfs=1 "*)
+    # Transparent /dev/fuse virtual filesystem mode: `vat vm-init` mounts FUSE
+    # on `/home/user` and immediately bind-mounts `.codex`/`.claude` on top.
+    ;;
+  *)
+    mount --bind /.hostfs/workspace /home/user
+    mkdir -p /home/user/.codex /home/user/.claude
+    mount --bind /.hostfs/home/.codex /home/user/.codex
+    mount --bind /.hostfs/home/.claude /home/user/.claude
+    if [ -f /.hostfs/home/.claude.json ]; then
+      touch /home/user/.claude.json
+      mount --bind /.hostfs/home/.claude.json /home/user/.claude.json
+    fi
+    ;;
+esac
 
 if [ -b /dev/vda ]; then
   if mount -o ro /dev/vda /mnt/rootfs 2>/dev/null; then

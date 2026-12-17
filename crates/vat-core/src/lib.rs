@@ -11,4 +11,6 @@ pub mod otel;
 pub mod prefix;
 pub mod runtime;
 pub mod transcript;
+pub mod vfs;
+pub mod vfs_proto;
 pub mod vsock;

@@ -152,6 +152,9 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
                     .parse()
                     .map_err(|e| format!("invalid --kvm-vcpus `{raw}`: {e}"))?;
             }
+            "--virtual-fs" => {
+                kvm.virtual_fs = true;
+            }
             "--kvm-boot-timeout-ms" => {
                 let raw = it
                     .next()
@@ -321,6 +324,7 @@ async fn main() -> ExitCode {
         guest_kind = guest_kind.as_str(),
         driver = ?manager.effective_driver_mode(),
         isolation = manager.effective_isolation().as_str(),
+        virtual_fs = manager.overview().await.virtual_fs,
         egress_proxy = ?manager.egress_proxy_url(),
         otel_endpoint = ?manager.otel_endpoint_url(),
         upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
@@ -411,6 +415,7 @@ mod tests {
                 "256",
                 "--kvm-vcpus",
                 "2",
+                "--virtual-fs",
             ]
             .into_iter()
             .map(String::from),
@@ -424,6 +429,7 @@ mod tests {
         assert_eq!(cli.config.isolation, IsolationMode::LinuxKvm);
         assert_eq!(cli.config.kvm.memory_mb, 256);
         assert_eq!(cli.config.kvm.vcpus, 2);
+        assert!(cli.config.kvm.virtual_fs);
         assert_eq!(
             cli.config.kvm.rootfs_path,
             Some(PathBuf::from("/tmp/claude-rootfs.ext4"))
