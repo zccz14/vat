@@ -966,6 +966,18 @@ pub fn is_probe_noise(rel: &str) -> bool {
         ".agents",
         "AGENTS.override.md",
         "CLAUDE.local.md",
+        ".bash_profile",
+        ".bash_login",
+        ".bashrc",
+        ".profile",
+        ".zprofile",
+        ".zshrc",
+        ".zshenv",
+        ".cloud-locale-test.skip",
+        ".gitconfig",
+        ".config",
+        ".local",
+        ".cache",
     ];
     PREFIXES.iter().any(|&p| {
         rel == p
@@ -1140,12 +1152,6 @@ pub fn mount_and_serve_vfs(
         has_claude_json,
     ));
 
-    let vfs_loop = Arc::clone(&vfs);
-    std::thread::Builder::new()
-        .name("vat-vfs-fuse".to_string())
-        .spawn(move || serve_fuse_fd(fuse_fd, vfs_loop))
-        .map_err(|e| format!("spawn fuse thread: {e}"))?;
-
     let src = CString::new("workspace").unwrap();
     let target = CString::new(mount_point.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
     let fstype = CString::new("fuse").unwrap();
@@ -1154,6 +1160,9 @@ pub fn mount_and_serve_vfs(
     ))
     .unwrap();
 
+    // Mount BEFORE spawning the reader thread: in Linux `fs/fuse/dev.c`,
+    // `mount(2)` attaches `fuse_dev` to `fuse_fd` synchronously without
+    // blocking on `FUSE_INIT`, whereas reading `fuse_fd` beforehand returns EPERM.
     let rc = unsafe {
         libc::mount(
             src.as_ptr(),
@@ -1167,6 +1176,12 @@ pub fn mount_and_serve_vfs(
         let err = std::io::Error::last_os_error();
         return Err(format!("mount fuse at {}: {err}", mount_point.display()));
     }
+
+    let vfs_loop = Arc::clone(&vfs);
+    std::thread::Builder::new()
+        .name("vat-vfs-fuse".to_string())
+        .spawn(move || serve_fuse_fd(fuse_fd, vfs_loop))
+        .map_err(|e| format!("spawn fuse thread: {e}"))?;
 
     bind_mount(&hostfs_home.join(".codex"), &mount_point.join(".codex"))?;
     bind_mount(&hostfs_home.join(".claude"), &mount_point.join(".claude"))?;
@@ -1416,6 +1431,9 @@ mod tests {
             ".agents\0",
             ".codex-plugin\0",
             "AGENTS.override.md\0",
+            ".bash_profile\0",
+            ".profile\0",
+            ".config\0",
         ] {
             let rep = vfs
                 .handle_frame(&build_frame(OP_LOOKUP, 2, FUSE_ROOT_ID, noise.as_bytes()))
