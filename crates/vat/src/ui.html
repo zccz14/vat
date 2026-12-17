@@ -223,7 +223,7 @@
         </select>
       </div>
       <textarea id="payload" style="margin-top:10px">{
-  "model": "claude-sonnet-4-5",
+  "model": "claude-sonnet-4-6-vat",
   "max_tokens": 1024,
   "stream": true,
   "system": "请简明回答。",
@@ -245,21 +245,25 @@
     keyInput.addEventListener('input', () => {
       sessionStorage.setItem('vat_gw_key', keyInput.value);
     });
-    const DEFAULT_PAYLOADS = {
-      responses: JSON.stringify({
-        model: 'gpt-5.4',
-        stream: true,
-        instructions: '请简明回答。',
-        input: '你好，请介绍一下你自己'
-      }, null, 2),
-      messages: JSON.stringify({
-        model: 'claude-sonnet-4-5',
+    let currentModelSuffix = '-vat';
+    function buildDefaultPayload(proto) {
+      const suf = currentModelSuffix || '';
+      if (proto === 'responses') {
+        return JSON.stringify({
+          model: `gpt-6.3-astra${suf}`,
+          stream: true,
+          instructions: '请简明回答。',
+          input: '你好，请介绍一下你自己'
+        }, null, 2);
+      }
+      return JSON.stringify({
+        model: `claude-sonnet-4-6${suf}`,
         max_tokens: 1024,
         stream: true,
         system: '请简明回答。',
         messages: [{ role: 'user', content: '你好，请介绍一下你自己' }]
-      }, null, 2),
-    };
+      }, null, 2);
+    }
     const protoSel = document.getElementById('pg-proto');
     const payloadTa = document.getElementById('payload');
     const pgHeading = document.getElementById('pg-heading');
@@ -269,7 +273,7 @@
         ? 'OpenAI Responses 调试台（POST /v1/responses）'
         : 'Anthropic Messages 调试台（POST /v1/messages）';
       if (forceTemplate || !window.__vatPayloadTouched) {
-        payloadTa.value = DEFAULT_PAYLOADS[proto];
+        payloadTa.value = buildDefaultPayload(proto);
       }
     }
     protoSel.addEventListener('change', () => {
@@ -297,15 +301,20 @@
         const data = await res.json();
         const guestKind = data.guest_kind || 'claude';
         document.getElementById('meta').textContent =
-          `guest=${guestKind} | isolation=${data.isolation_mode} | driver=${data.driver_mode}`;
+          `guest=${guestKind} | isolation=${data.isolation_mode} | driver=${data.driver_mode} | suffix=${data.model_suffix || '(none)'}`;
         document.getElementById('m-auth-label').textContent =
           guestKind === 'codex' ? 'Codex 账户凭据' : 'Claude 账户凭据';
         document.getElementById('auth-heading').textContent =
           guestKind === 'codex'
             ? 'Codex 账户凭据托管（宿主机 0600 落盘 + 自动预置 .codex/config.toml & 剥离 refresh_token）'
             : 'Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）';
+        if (typeof data.model_suffix === 'string') {
+          currentModelSuffix = data.model_suffix;
+        }
         if (guestKind === 'codex' && !window.__vatProtoTouched) {
           applyProto('responses', false);
+        } else if (!window.__vatPayloadTouched) {
+          payloadTa.value = buildDefaultPayload(protoSel.value);
         }
         document.getElementById('m-vats').textContent =
           `${data.active_vats} / ${data.max_vats || '∞'}`;

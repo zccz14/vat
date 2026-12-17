@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use vat_core::auth::{AuthStatus, AuthUpdate};
 use vat_core::clock::now_unix_ms;
 use vat_core::egress::EgressStats;
-use vat_core::fs_layout::ToolSpec;
+use vat_core::fs_layout::{GuestKind, ToolSpec};
 use vat_core::oauth::{DeviceAuthStartRequest, OAuthCallbackRequest, OAuthStartRequest};
 use vat_core::prefix::{Message, Role, ToolCallSummary};
 use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError, VatManager};
@@ -39,6 +39,7 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .route("/", get(index_ui))
         .route("/healthz", get(healthz))
         .route("/v1/vats", get(list_vats))
+        .route("/v1/models", get(list_models))
         .route("/v1/telemetry", get(get_telemetry))
         .route(
             "/v1/auth",
@@ -113,6 +114,7 @@ struct HealthResponse {
     guest_kind: String,
     isolation_mode: String,
     virtual_fs: bool,
+    model_suffix: String,
     active_vats: usize,
     max_vats: usize,
     reaped_vats: u64,
@@ -132,6 +134,7 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         guest_kind: overview.guest_kind,
         isolation_mode: overview.isolation_mode,
         virtual_fs: overview.virtual_fs,
+        model_suffix: overview.model_suffix,
         active_vats: overview.active_vats,
         max_vats: overview.max_vats,
         reaped_vats: overview.reaped_vats,
@@ -149,6 +152,40 @@ async fn list_vats(State(state): State<AppState>, headers: HeaderMap) -> Respons
         return resp;
     }
     Json(state.manager.overview().await).into_response()
+}
+
+async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let guest_kind = state.manager.effective_guest_kind();
+    let bases: &[&str] = match guest_kind {
+        GuestKind::Codex => &["gpt-6.3-astra", "gpt-5.4", "gpt-5.3-codex"],
+        GuestKind::Auto | GuestKind::Claude => {
+            &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
+        }
+    };
+    let created = now_unix_ms() / 1000;
+    let data: Vec<Value> = bases
+        .iter()
+        .map(|base| {
+            let exposed = state.manager.format_exposed_model(base);
+            json!({
+                "id": exposed,
+                "object": "model",
+                "created": created,
+                "owned_by": "vat",
+                "upstream_model": base,
+                "guest_kind": guest_kind.as_str(),
+            })
+        })
+        .collect();
+    Json(json!({
+        "object": "list",
+        "model_suffix": state.manager.model_suffix(),
+        "data": data,
+    }))
+    .into_response()
 }
 
 async fn get_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Response {

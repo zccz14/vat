@@ -2334,7 +2334,7 @@ async fn e2e_openai_responses_api_codex_streaming_tools_resume_and_auth() {
 
     // 2. Non-streaming ColdReplay via POST /v1/responses with string input + instructions.
     let req1 = json!({
-        "model": "gpt-5.4",
+        "model": "gpt-5.4-vat",
         "instructions": "You are a Codex guest.",
         "tools": tools,
         "input": "CHECK_CODEX_ENV"
@@ -2355,6 +2355,20 @@ async fn e2e_openai_responses_api_codex_streaming_tools_resume_and_auth() {
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
     assert_eq!(b1["object"], "response");
     assert_eq!(b1["status"], "completed");
+    assert_eq!(b1["model"], "gpt-5.4-vat");
+
+    let models_r = http_request_with_headers(addr, "GET", "/v1/models", &auth_hdrs, None).await;
+    assert_eq!(models_r.status, 200, "models failed: {}", models_r.body);
+    let models_b: Value = serde_json::from_str(&models_r.body).unwrap();
+    assert_eq!(models_b["object"], "list");
+    assert_eq!(models_b["model_suffix"], "-vat");
+    assert!(
+        models_b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "gpt-6.3-astra-vat" && m["upstream_model"] == "gpt-6.3-astra")
+    );
     assert_eq!(b1["output"][0]["type"], "message");
     assert_eq!(b1["output"][0]["role"], "assistant");
     let t1 = b1["output_text"].as_str().unwrap().to_string();

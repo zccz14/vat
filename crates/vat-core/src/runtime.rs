@@ -116,6 +116,31 @@ pub enum DriverMode {
     PerTurn,
 }
 
+/// Default suffix appended to exposed proxy model IDs so downstream clients
+/// clearly distinguish Vat-wrapped agent models from raw upstream models.
+pub const DEFAULT_MODEL_SUFFIX: &str = "-vat";
+
+/// Resolves an inbound requested model ID against the configured proxy
+/// `suffix`, returning `(upstream_model, exposed_model)`.
+///
+/// - When `suffix` is non-empty (default `"-vat"`):
+///   - `"gpt-6.3-astra-vat"` -> `("gpt-6.3-astra", "gpt-6.3-astra-vat")`
+///   - `"gpt-6.3-astra"` -> `("gpt-6.3-astra", "gpt-6.3-astra-vat")`
+/// - When `suffix` is empty, both values equal the trimmed requested model.
+pub fn resolve_proxy_model(requested: &str, suffix: &str) -> (String, String) {
+    let req = requested.trim();
+    let suf = suffix.trim();
+    if suf.is_empty() {
+        return (req.to_string(), req.to_string());
+    }
+    if let Some(base) = req.strip_suffix(suf)
+        && !base.is_empty()
+    {
+        return (base.to_string(), req.to_string());
+    }
+    (req.to_string(), format!("{req}{suf}"))
+}
+
 #[derive(Debug, Clone)]
 pub struct VatConfig {
     pub data_dir: PathBuf,
@@ -138,6 +163,8 @@ pub struct VatConfig {
     /// Maximum concurrent live Vats (`0` disables cap; oldest idle Vats are
     /// evicted LRU while preserving snapshots for transparent `ForkSnapshot`).
     pub max_vats: usize,
+    /// Suffix attached to exposed proxy model IDs (default `"-vat"`; empty disables).
+    pub model_suffix: String,
 }
 
 impl VatConfig {
@@ -160,6 +187,7 @@ impl VatConfig {
             passthrough_env: Vec::new(),
             idle_ttl: Duration::from_secs(600),
             max_vats: 16,
+            model_suffix: DEFAULT_MODEL_SUFFIX.to_string(),
         }
     }
 }
@@ -239,6 +267,7 @@ pub struct RuntimeOverview {
     pub guest_kind: String,
     pub isolation_mode: String,
     pub virtual_fs: bool,
+    pub model_suffix: String,
     pub driver_mode: DriverMode,
     pub active_vats: usize,
     pub suspended_vats: usize,
@@ -518,6 +547,14 @@ impl VatManager {
         self.effective_isolation
     }
 
+    pub fn model_suffix(&self) -> &str {
+        &self.config.model_suffix
+    }
+
+    pub fn format_exposed_model(&self, model: &str) -> String {
+        resolve_proxy_model(model, &self.config.model_suffix).1
+    }
+
     pub fn egress_proxy_url(&self) -> Option<String> {
         self.egress_proxy.as_ref().map(EgressProxy::proxy_url)
     }
@@ -609,6 +646,7 @@ impl VatManager {
             guest_kind: self.effective_guest_kind.as_str().to_string(),
             isolation_mode: self.effective_isolation.as_str().to_string(),
             virtual_fs: self.config.kvm.virtual_fs,
+            model_suffix: self.config.model_suffix.clone(),
             driver_mode: self.effective_driver_mode,
             active_vats: vats.len(),
             suspended_vats,
@@ -1100,6 +1138,8 @@ impl VatManager {
         resume: bool,
     ) -> Result<(), RuntimeError> {
         vat.last_activity_ms = now_unix_ms();
+        let (upstream_model, _) = resolve_proxy_model(model, &self.config.model_suffix);
+        let model = upstream_model.as_str();
         if vat.kvm.is_some() {
             return self.dispatch_prompt_kvm(vat, model, prompt, resume).await;
         }
@@ -1563,7 +1603,7 @@ impl VatManager {
                     vat_id: vat.vat_id.clone(),
                     session_id: vat.session_id.clone(),
                     route,
-                    model: req.model.clone(),
+                    model: self.format_exposed_model(&req.model),
                     finish_reason: FinishReason::ToolCalls,
                     content: String::new(),
                     tool_calls,
@@ -1627,7 +1667,7 @@ impl VatManager {
                     vat_id: vat.vat_id.clone(),
                     session_id: vat.session_id.clone(),
                     route,
-                    model: req.model.clone(),
+                    model: self.format_exposed_model(&req.model),
                     finish_reason: FinishReason::Stop,
                     content: text,
                     tool_calls: Vec::new(),
@@ -2002,6 +2042,29 @@ mod tests {
         assert_eq!(
             mock_args,
             vec!["--custom", "--resume", sid.as_str(), "-p", "hello"]
+        );
+    }
+
+    #[test]
+    fn resolves_proxy_model_suffix_for_upstream_and_exposed_ids() {
+        assert_eq!(
+            resolve_proxy_model("gpt-6.3-astra-vat", "-vat"),
+            ("gpt-6.3-astra".to_string(), "gpt-6.3-astra-vat".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_model("gpt-6.3-astra", "-vat"),
+            ("gpt-6.3-astra".to_string(), "gpt-6.3-astra-vat".to_string())
+        );
+        assert_eq!(
+            resolve_proxy_model("claude-sonnet-4-6-vat", "-vat"),
+            (
+                "claude-sonnet-4-6".to_string(),
+                "claude-sonnet-4-6-vat".to_string()
+            )
+        );
+        assert_eq!(
+            resolve_proxy_model("gpt-6.3-astra", ""),
+            ("gpt-6.3-astra".to_string(), "gpt-6.3-astra".to_string())
         );
     }
 
