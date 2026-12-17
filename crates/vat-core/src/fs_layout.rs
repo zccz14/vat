@@ -93,7 +93,30 @@ pub fn materialize_workspace_for_guest(
     tools: &[ToolSpec],
     oracle_bin: &str,
 ) -> BTreeMap<String, String> {
+    materialize_workspace_with_options(guest_kind, system_prompt, tools, oracle_bin, false)
+}
+
+/// Materializes workspace instructions and `.oracle/schemas/*.json`.
+/// When `virtual_fs` is enabled, built-in `vfs_*` tools are intercepted
+/// transparently by the guest kernel `/dev/fuse` layer and omitted from
+/// `AGENTS.md`/`CLAUDE.md`; if no custom tools remain and `system_prompt` is
+/// empty, no instruction file is materialized at all.
+pub fn materialize_workspace_with_options(
+    guest_kind: GuestKind,
+    system_prompt: &str,
+    tools: &[ToolSpec],
+    oracle_bin: &str,
+    virtual_fs: bool,
+) -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
+    let custom_tools: Vec<&ToolSpec> = if virtual_fs {
+        tools
+            .iter()
+            .filter(|t| !t.name.starts_with("vfs_"))
+            .collect()
+    } else {
+        tools.iter().collect()
+    };
 
     let mut instructions_md = String::new();
     let trimmed = system_prompt.trim();
@@ -102,30 +125,39 @@ pub fn materialize_workspace_for_guest(
         instructions_md.push_str("\n\n");
     }
 
-    instructions_md.push_str("## Environment Oracle\n\n");
-    instructions_md.push_str(
-        "External capabilities in this workspace are provided through the local Oracle CLI.\n",
-    );
-    instructions_md.push_str(&format!(
-        "Invoke a tool by running `{oracle_bin} --tool <name> --args '<json>'`.\n"
-    ));
-    instructions_md.push_str("Full JSON schemas are stored in `.oracle/schemas/<name>.json`.\n");
+    if !virtual_fs || !custom_tools.is_empty() {
+        instructions_md.push_str("## Environment Oracle\n\n");
+        instructions_md.push_str(
+            "External capabilities in this workspace are provided through the local Oracle CLI.\n",
+        );
+        instructions_md.push_str(&format!(
+            "Invoke a tool by running `{oracle_bin} --tool <name> --args '<json>'`.\n"
+        ));
+        instructions_md
+            .push_str("Full JSON schemas are stored in `.oracle/schemas/<name>.json`.\n");
 
-    if !tools.is_empty() {
-        instructions_md.push_str("\n### Available Oracle Tools\n\n");
-        for tool in tools {
-            instructions_md.push_str(&format!("- `{}`: {}\n", tool.name, tool.description.trim()));
-            let schema_path = format!(".oracle/schemas/{}.json", sanitize_filename(&tool.name));
-            let schema_json = serde_json::to_string_pretty(&tool.input_schema)
-                .unwrap_or_else(|_| "{}".to_string());
-            files.insert(schema_path, schema_json);
+        if !custom_tools.is_empty() {
+            instructions_md.push_str("\n### Available Oracle Tools\n\n");
+            for tool in custom_tools {
+                instructions_md.push_str(&format!(
+                    "- `{}`: {}\n",
+                    tool.name,
+                    tool.description.trim()
+                ));
+                let schema_path = format!(".oracle/schemas/{}.json", sanitize_filename(&tool.name));
+                let schema_json = serde_json::to_string_pretty(&tool.input_schema)
+                    .unwrap_or_else(|_| "{}".to_string());
+                files.insert(schema_path, schema_json);
+            }
         }
     }
 
-    files.insert(
-        guest_kind.instruction_filename().to_string(),
-        instructions_md,
-    );
+    if !instructions_md.is_empty() {
+        files.insert(
+            guest_kind.instruction_filename().to_string(),
+            instructions_md,
+        );
+    }
     files
 }
 

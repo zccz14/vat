@@ -70,6 +70,7 @@ pub struct KvmConfig {
     pub memory_mb: u32,
     pub vcpus: u32,
     pub boot_timeout: Duration,
+    pub virtual_fs: bool,
     pub extra_qemu_args: Vec<String>,
 }
 
@@ -84,6 +85,7 @@ impl Default for KvmConfig {
             memory_mb: 512,
             vcpus: 1,
             boot_timeout: Duration::from_secs(30),
+            virtual_fs: false,
             extra_qemu_args: Vec::new(),
         }
     }
@@ -143,6 +145,8 @@ pub struct VmInfo {
     pub status: String,
     pub kernel: String,
     pub interfaces: Vec<String>,
+    #[serde(default)]
+    pub virtual_fs: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +169,7 @@ pub enum HostControlCmd {
     SyncClock {
         unix_ms: i64,
     },
+    ClearVfsCache,
     Kill,
     Shutdown,
 }
@@ -279,6 +284,7 @@ pub struct KvmInstance {
     guest_cid: u32,
     kernel_release: String,
     interfaces: Vec<String>,
+    virtual_fs: bool,
     paused: bool,
     qemu_child: Child,
     virtiofsd_child: Child,
@@ -434,8 +440,9 @@ impl KvmInstance {
         bg_tasks.push(otel_task);
 
         // 4. Spawn QEMU KVM with `-nic none` (zero NICs), `vhost-user-fs-pci`, `vhost-vsock-pci`, and QMP.
+        let vfs_flag = if cfg.virtual_fs { " vat.vfs=1" } else { "" };
         let append = format!(
-            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.otel_port={otel_port} vat.id={vat_id}"
+            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.otel_port={otel_port} vat.id={vat_id}{vfs_flag}"
         );
         let mem_arg = format!("{}M", cfg.memory_mb);
         let memfd_obj = format!(
@@ -596,6 +603,7 @@ impl KvmInstance {
             guest_cid,
             kernel_release,
             interfaces,
+            virtual_fs: cfg.virtual_fs,
             paused: false,
             qemu_child,
             virtiofsd_child,
@@ -616,6 +624,7 @@ impl KvmInstance {
             },
             kernel: self.kernel_release.clone(),
             interfaces: self.interfaces.clone(),
+            virtual_fs: self.virtual_fs,
         }
     }
 
@@ -651,6 +660,13 @@ impl KvmInstance {
 
     pub async fn sync_wall_clock(&mut self, unix_ms: i64) -> std::io::Result<()> {
         self.send_cmd(&HostControlCmd::SyncClock { unix_ms }).await
+    }
+
+    pub async fn clear_vfs_cache(&mut self) -> std::io::Result<()> {
+        if self.virtual_fs {
+            self.send_cmd(&HostControlCmd::ClearVfsCache).await?;
+        }
+        Ok(())
     }
 
     pub async fn kill_guest(&mut self) -> std::io::Result<()> {
@@ -757,6 +773,7 @@ struct GuestCmdlineParams {
     oracle_port: u32,
     control_port: u32,
     otel_port: Option<u32>,
+    virtual_fs: bool,
 }
 
 fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
@@ -764,6 +781,7 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
     let mut oracle_port = None;
     let mut control_port = None;
     let mut otel_port = None;
+    let mut virtual_fs = false;
 
     for token in raw.split_whitespace() {
         if let Some(v) = token.strip_prefix("vat.egress_port=") {
@@ -786,6 +804,8 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
                 v.parse::<u32>()
                     .map_err(|e| format!("vat.otel_port: {e}"))?,
             );
+        } else if token == "vat.vfs=1" {
+            virtual_fs = true;
         }
     }
 
@@ -794,6 +814,7 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
         oracle_port: oracle_port.ok_or("missing vat.oracle_port in /proc/cmdline")?,
         control_port: control_port.ok_or("missing vat.control_port in /proc/cmdline")?,
         otel_port,
+        virtual_fs,
     })
 }
 
@@ -955,6 +976,21 @@ pub async fn run_vm_init() -> Result<(), String> {
         });
     }
 
+    // 2c. Optional OS-level transparent virtual filesystem (`/dev/fuse` on `/home/user`)
+    // with `.codex` / `.claude` / `.claude.json` bind-mounted directly onto `virtiofs`.
+    let vfs_handle = if params.virtual_fs {
+        let vfs = crate::vfs::mount_and_serve_vfs(
+            Path::new(GUEST_WORKSPACE_DIR),
+            &Path::new(GUEST_VAT_ROOT).join("workspace"),
+            &Path::new(GUEST_VAT_ROOT).join("home"),
+            params.oracle_port,
+            tokio::runtime::Handle::current(),
+        )?;
+        Some(vfs)
+    } else {
+        None
+    };
+
     // 3. Connect control stream to host (retry briefly while virtio-vsock finishes init).
     let mut ctrl_stream = None;
     for _ in 0..100 {
@@ -1032,7 +1068,6 @@ pub async fn run_vm_init() -> Result<(), String> {
                     .env_clear()
                     .envs(env)
                     .env("SHELL", "/bin/sh")
-                    .env("VAT_ORACLE_SOCKET", GUEST_ORACLE_SOCKET)
                     .env("HTTP_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("HTTPS_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("ALL_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
@@ -1109,6 +1144,11 @@ pub async fn run_vm_init() -> Result<(), String> {
             HostControlCmd::SyncClock { unix_ms } => {
                 apply_guest_wall_clock(unix_ms);
             }
+            HostControlCmd::ClearVfsCache => {
+                if let Some(vfs) = vfs_handle.as_ref() {
+                    vfs.clear_cache();
+                }
+            }
             HostControlCmd::Kill => {
                 if let Some(tx) = active_kill.take() {
                     let _ = tx.send(());
@@ -1135,11 +1175,12 @@ mod tests {
 
     #[test]
     fn parses_guest_kernel_cmdline_ports() {
-        let raw = "console=ttyS0 quiet panic=-1 vat.egress_port=10042 vat.oracle_port=20042 vat.control_port=30042 vat.otel_port=40042 vat.id=vat_abc";
+        let raw = "console=ttyS0 quiet panic=-1 vat.egress_port=10042 vat.oracle_port=20042 vat.control_port=30042 vat.otel_port=40042 vat.id=vat_abc vat.vfs=1";
         let p = parse_guest_cmdline(raw).unwrap();
         assert_eq!(p.egress_port, 10042);
         assert_eq!(p.oracle_port, 20042);
         assert_eq!(p.control_port, 30042);
         assert_eq!(p.otel_port, Some(40042));
+        assert!(p.virtual_fs);
     }
 }

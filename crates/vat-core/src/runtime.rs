@@ -17,7 +17,7 @@ use crate::auth::{AuthStatus, ClaudeAuthStore, configure_codex_otel};
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
-    GuestKind, ToolSpec, materialize_workspace_for_guest, session_file_path_for_guest,
+    GuestKind, ToolSpec, materialize_workspace_with_options, session_file_path_for_guest,
     write_workspace_files,
 };
 use crate::kvm::{
@@ -238,6 +238,7 @@ pub struct SnapshotSummary {
 pub struct RuntimeOverview {
     pub guest_kind: String,
     pub isolation_mode: String,
+    pub virtual_fs: bool,
     pub driver_mode: DriverMode,
     pub active_vats: usize,
     pub suspended_vats: usize,
@@ -607,6 +608,7 @@ impl VatManager {
         RuntimeOverview {
             guest_kind: self.effective_guest_kind.as_str().to_string(),
             isolation_mode: self.effective_isolation.as_str().to_string(),
+            virtual_fs: self.config.kvm.virtual_fs,
             driver_mode: self.effective_driver_mode,
             active_vats: vats.len(),
             suspended_vats,
@@ -766,6 +768,7 @@ impl VatManager {
         vat.clock.snap_wall_to_host();
         if let Some(kvm) = vat.kvm.as_mut() {
             let _ = kvm.sync_wall_clock(now).await;
+            let _ = kvm.clear_vfs_cache().await;
         }
         vat.state = VatState::Running;
         vat.last_activity_ms = now;
@@ -906,11 +909,12 @@ impl VatManager {
         }
 
         // Materialize downstream system prompt and tools over the workspace filesystem (SOUL #4).
-        let files = materialize_workspace_for_guest(
+        let files = materialize_workspace_with_options(
             self.effective_guest_kind,
             &req.system_prompt,
             &req.tools,
             "vat-oracle",
+            self.config.kvm.virtual_fs,
         );
         write_workspace_files(&workspace_dir, &files)?;
 
