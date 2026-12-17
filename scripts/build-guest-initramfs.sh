@@ -7,9 +7,11 @@
 #   - Host kernel vsock + virtio_blk modules (decompressed from .ko.xz/.ko.zst/.ko)
 #   - Standard OS root CA bundle (`/etc/ssl/certs/ca-certificates.crt`) for TLS
 #   - Optional extra binaries (e.g. a guest agent or test harness) with ldd libs
-#   - Minimal `/init` mounting proc/sys/devtmpfs, loading vsock, bringing up `lo`,
-#     mounting virtiofs `vatfs` at `/vat`, mounting optional `/dev/vda` at
-#     `/mnt/rootfs`, and exec'ing `/bin/vat vm-init`.
+#   - Minimal `/init` mounting proc/sys/devtmpfs/tmpfs/devpts, loading vsock,
+#     bringing up `lo`, mounting virtiofs `vatfs` internally at `/.hostfs`,
+#     bind-mounting workspace at `/home/user` with separate `.codex`/`.claude`
+#     submounts, symlinking `/mnt/rootfs` tools into `/usr/local/bin`, and
+#     exec'ing `/bin/vat vm-init`.
 set -euo pipefail
 
 VAT_BIN=""
@@ -58,12 +60,12 @@ fi
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 
-mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,lib,lib64,lib/modules,proc,sys,dev,run/vat,vat,mnt/rootfs,tmp,etc/ssl/certs}
+mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,usr/local/lib,lib,lib64,lib/modules,proc,sys,dev,run,home/user,root,.hostfs,mnt/rootfs,tmp,etc/ssl/certs}
 
 # Copy static busybox (and its shared libs if dynamically linked)
 cp "$BUSYBOX_BIN" "$STAGE/bin/busybox"
 chmod 755 "$STAGE/bin/busybox"
-for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail dirname basename realpath find wc mktemp id which pwd printf test "[" expr date true false kill sort uniq tee xargs; do
+for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail dirname basename realpath find wc mktemp id which pwd printf test "[" expr date true false kill sort uniq tee xargs hostname; do
   ln -sf busybox "$STAGE/bin/$applet"
 done
 
@@ -74,9 +76,9 @@ copy_with_libs() {
   cp "$src" "$dst"
   chmod 755 "$dst"
   if command -v strip >/dev/null 2>&1; then strip --strip-debug "$dst" 2>/dev/null || true; fi
-  # Copy any shared libraries reported by ldd (no-op for static musl binaries).
+  # Copy any shared libraries reported by ldd (no-op for static musl binaries or scripts).
   if command -v ldd >/dev/null 2>&1; then
-    ldd "$src" 2>/dev/null | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
+    { ldd "$src" 2>/dev/null || true; } | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
       if [[ -f "$lib" ]]; then
         local target="$STAGE$lib"
         mkdir -p "$(dirname "$target")"
@@ -99,7 +101,7 @@ for extra in "${EXTRA_BINS[@]}"; do
   copy_with_libs "$extra" "$STAGE/usr/local/bin/$base"
 done
 
-# Copy standard OS CA root bundle so guest TLS verifies api.anthropic.com natively.
+# Copy standard OS CA root bundle so guest TLS verifies upstream endpoints natively.
 for ca_src in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt; do
   if [[ -f "$ca_src" ]]; then
     cp -L "$ca_src" "$STAGE/etc/ssl/certs/ca-certificates.crt"
@@ -129,14 +131,16 @@ copy_kmod vmw_vsock_virtio_transport
 copy_kmod virtio_blk
 
 cat > "$STAGE/etc/passwd" <<'PASSWD'
-root:x:0:0:root:/vat/home:/bin/sh
+root:x:0:0:root:/root:/bin/sh
+user:x:1000:1000:user:/home/user:/bin/sh
 PASSWD
 cat > "$STAGE/etc/group" <<'GROUP'
 root:x:0:
+user:x:1000:
 GROUP
 cat > "$STAGE/etc/hosts" <<'HOSTS'
-127.0.0.1 localhost
-::1 localhost
+127.0.0.1 localhost devbox
+::1 localhost devbox
 HOSTS
 cat > "$STAGE/etc/nsswitch.conf" <<'NSS'
 hosts: files
@@ -149,11 +153,12 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run /vat /mnt/rootfs /tmp /etc/ssl/certs
+mkdir -p /dev/pts /run /tmp /home/user /.hostfs /mnt/rootfs /usr/local/bin /usr/local/lib /etc/ssl/certs
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp 2>/dev/null || true
 mount -t devpts devpts /dev/pts 2>/dev/null || true
-mkdir -p /run/vat /run/vat/codex-sqlite
+mkdir -p /tmp/.codex-state
+hostname devbox 2>/dev/null || true
 
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk; do
   if [ -f "/lib/modules/${mod}.ko" ]; then
@@ -163,21 +168,50 @@ done
 
 ifconfig lo 127.0.0.1 netmask 255.0.0.0 up 2>/dev/null || ip link set lo up 2>/dev/null || true
 
-if ! mount -t virtiofs vatfs /vat; then
-  echo "vat-init: failed to mount virtiofs tag vatfs at /vat" >&2
+if ! mount -t virtiofs vatfs /.hostfs; then
+  echo "vm-init: failed to mount virtiofs tag vatfs at /.hostfs" >&2
   sleep 1
   poweroff -f
 fi
 
+# Standard Linux $HOME workspace layout (`cwd == $HOME == /home/user`) with
+# isolated `.codex` / `.claude` submounts so host zero-copy transcript tailing
+# works cleanly alongside optional `/home/user` virtual-fs interception.
+mkdir -p /.hostfs/workspace /.hostfs/home/.codex /.hostfs/home/.claude
+mount --bind /.hostfs/workspace /home/user
+mkdir -p /home/user/.codex /home/user/.claude
+mount --bind /.hostfs/home/.codex /home/user/.codex
+mount --bind /.hostfs/home/.claude /home/user/.claude
+if [ -f /.hostfs/home/.claude.json ]; then
+  touch /home/user/.claude.json
+  mount --bind /.hostfs/home/.claude.json /home/user/.claude.json
+fi
+
 if [ -b /dev/vda ]; then
   if mount -o ro /dev/vda /mnt/rootfs 2>/dev/null; then
-    # Expose rootfs dynamic linker & CA certs at canonical paths if missing in initramfs.
+    # Expose rootfs dynamic linker, libraries, tools & CA certs at standard paths.
     for ld in /mnt/rootfs/lib64/ld-linux-*.so.* /mnt/rootfs/lib/ld-linux-*.so.*; do
       if [ -f "$ld" ]; then
         rel="${ld#/mnt/rootfs}"
         if [ ! -e "$rel" ]; then
           mkdir -p "$(dirname "$rel")"
           ln -sf "$ld" "$rel"
+        fi
+      fi
+    done
+    for lib_entry in /mnt/rootfs/usr/local/lib/*; do
+      if [ -e "$lib_entry" ]; then
+        base="$(basename "$lib_entry")"
+        if [ ! -e "/usr/local/lib/$base" ]; then
+          ln -sf "$lib_entry" "/usr/local/lib/$base"
+        fi
+      fi
+    done
+    for bin_entry in /mnt/rootfs/usr/local/bin/* /mnt/rootfs/usr/local/lib/codex/codex-path/*; do
+      if [ -e "$bin_entry" ]; then
+        base="$(basename "$bin_entry")"
+        if [ ! -e "/usr/local/bin/$base" ]; then
+          ln -sf "$bin_entry" "/usr/local/bin/$base"
         fi
       fi
     done

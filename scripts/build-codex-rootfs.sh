@@ -77,7 +77,7 @@ copy_elf_and_libs() {
   cp "$real_src" "$dst"
   chmod 755 "$dst"
   if command -v ldd >/dev/null 2>&1; then
-    ldd "$real_src" 2>/dev/null | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
+    { ldd "$real_src" 2>/dev/null || true; } | awk '/=> \// {print $3} /^\t\// {print $1}' | while read -r lib; do
       if [[ -f "$lib" ]]; then
         local target="$STAGE$lib"
         mkdir -p "$(dirname "$target")"
