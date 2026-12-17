@@ -2227,3 +2227,263 @@ async fn dual_mode_oauth_callback_and_device_code_http_api() {
     server.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_openai_responses_api_codex_streaming_tools_resume_and_auth() {
+    let dir = std::env::temp_dir().join(format!(
+        "vr-{}-{}",
+        std::process::id(),
+        vat_core::clock::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mock_path = dir.join("codex_mock_guest.py");
+    std::fs::write(&mock_path, CODEX_MOCK_GUEST_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let oracle_bin = PathBuf::from(vat_bin);
+    let gw_key = "sk-vat-responses-secret";
+
+    let mut child = Command::new(vat_bin)
+        .args([
+            "--listen",
+            &addr.to_string(),
+            "--api-key",
+            gw_key,
+            "--data-dir",
+            &dir.join("data").to_string_lossy(),
+            "--oracle-bin",
+            &oracle_bin.to_string_lossy(),
+            "--guest-kind",
+            "codex",
+            "--guest-cmd",
+            &mock_path.to_string_lossy(),
+            "--isolation",
+            "process",
+            "--no-egress",
+            "--parallel-settle-ms",
+            "40",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            drop(stream);
+            let h = http_request(addr, "GET", "/healthz", None).await;
+            if h.status == 200 {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "responses vat server failed to start");
+
+    // 1. Missing Bearer token returns OpenAI-shaped 401 authentication_error.
+    let unauth = http_request(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "gpt-5.4", "input": "hello"}).to_string()),
+    )
+    .await;
+    assert_eq!(unauth.status, 401);
+    let unauth_json: Value = serde_json::from_str(&unauth.body).unwrap();
+    assert_eq!(unauth_json["error"]["type"], "authentication_error");
+    assert_eq!(unauth_json["error"]["code"], "invalid_api_key");
+
+    let bearer = format!("Bearer {gw_key}");
+    let auth_hdrs = [("Authorization", bearer.as_str())];
+
+    // Seed Codex auth.json via PUT /v1/auth using Bearer auth.
+    let auth_put = json!({
+        "mode": "credentials_json",
+        "label": "codex-responses-e2e",
+        "secret": json!({
+            "auth_mode": "chatgpt",
+            "tokens": {
+                "access_token": "tok_codex_live",
+                "refresh_token": "tok_codex_refresh_secret"
+            }
+        }).to_string()
+    })
+    .to_string();
+    let put_res =
+        http_request_with_headers(addr, "PUT", "/v1/auth", &auth_hdrs, Some(&auth_put)).await;
+    assert_eq!(put_res.status, 200, "PUT /v1/auth failed: {}", put_res.body);
+
+    let tools = json!([{
+        "type": "function",
+        "name": "lookup",
+        "description": "Lookup key",
+        "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
+    }]);
+
+    // 2. Non-streaming ColdReplay via POST /v1/responses with string input + instructions.
+    let req1 = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are a Codex guest.",
+        "tools": tools,
+        "input": "CHECK_CODEX_ENV"
+    });
+    let r1 = http_request_with_headers(
+        addr,
+        "POST",
+        "/v1/responses",
+        &auth_hdrs,
+        Some(&req1.to_string()),
+    )
+    .await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    assert_eq!(
+        r1.headers.get("x-vat-route").map(String::as_str),
+        Some("cold_replay")
+    );
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    assert_eq!(b1["object"], "response");
+    assert_eq!(b1["status"], "completed");
+    assert_eq!(b1["output"][0]["type"], "message");
+    assert_eq!(b1["output"][0]["role"], "assistant");
+    let t1 = b1["output_text"].as_str().unwrap().to_string();
+    assert!(t1.contains("AGENTS=True"), "t1={t1}");
+    assert_eq!(b1["usage"]["input_tokens"], 500);
+    assert_eq!(b1["usage"]["input_tokens_details"]["cached_tokens"], 300);
+    assert_eq!(b1["usage"]["output_tokens"], 40);
+    assert_eq!(b1["usage"]["output_tokens_details"]["reasoning_tokens"], 12);
+    assert_eq!(b1["usage"]["total_tokens"], 540);
+
+    // 3. ResumeIdle -> Oracle suspend -> function_call SSE stream.
+    let req2 = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are a Codex guest.",
+        "tools": tools,
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": t1}]},
+            {"type": "message", "role": "user", "content": "USE_ORACLE"}
+        ]
+    });
+    let r2 = http_request_with_headers(
+        addr,
+        "POST",
+        "/v1/responses",
+        &auth_hdrs,
+        Some(&req2.to_string()),
+    )
+    .await;
+    assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
+    assert_eq!(
+        r2.headers.get("x-vat-route").map(String::as_str),
+        Some("resume_idle")
+    );
+    assert!(
+        r2.headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("text/event-stream")),
+        "expected SSE content-type, got {:?}",
+        r2.headers
+    );
+    assert!(r2.body.contains("event: response.created\n"));
+    assert!(
+        r2.body
+            .contains("event: response.function_call_arguments.delta\n")
+    );
+    assert!(r2.body.contains("event: response.completed\n"));
+
+    // Extract completed response payload from SSE stream to get call_id & arguments.
+    let completed_line = r2
+        .body
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("data: "))
+        .expect("missing final SSE data line");
+    let completed_ev: Value =
+        serde_json::from_str(completed_line.strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(completed_ev["type"], "response.completed");
+    let fc = &completed_ev["response"]["output"][0];
+    assert_eq!(fc["type"], "function_call");
+    let call_id = fc["call_id"].as_str().unwrap().to_string();
+    let call_name = fc["name"].as_str().unwrap().to_string();
+    let call_args = fc["arguments"].as_str().unwrap().to_string();
+
+    // 4. WakeSuspended with function_call + function_call_output -> SSE text stream.
+    let req3 = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are a Codex guest.",
+        "tools": tools,
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "USE_ORACLE"},
+            {"type": "function_call", "call_id": call_id, "name": call_name, "arguments": call_args},
+            {"type": "function_call_output", "call_id": call_id, "output": "99"}
+        ]
+    });
+    let r3 = http_request_with_headers(
+        addr,
+        "POST",
+        "/v1/responses",
+        &auth_hdrs,
+        Some(&req3.to_string()),
+    )
+    .await;
+    assert_eq!(r3.status, 200, "r3 failed: {}", r3.body);
+    assert_eq!(
+        r3.headers.get("x-vat-route").map(String::as_str),
+        Some("wake_suspended")
+    );
+    assert!(r3.body.contains("event: response.output_text.delta\n"));
+    assert!(r3.body.contains("CODEX_ORACLE=99"), "r3 body={}", r3.body);
+
+    // 5. ForkSnapshot from Turn 1 via POST /v1/responses non-streaming.
+    let req_fork = json!({
+        "model": "gpt-5.4",
+        "instructions": "You are a Codex guest.",
+        "tools": tools,
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "BRANCH_Z"}
+        ]
+    });
+    let r_fork = http_request_with_headers(
+        addr,
+        "POST",
+        "/v1/responses",
+        &auth_hdrs,
+        Some(&req_fork.to_string()),
+    )
+    .await;
+    assert_eq!(r_fork.status, 200, "r_fork failed: {}", r_fork.body);
+    assert_eq!(
+        r_fork.headers.get("x-vat-route").map(String::as_str),
+        Some("fork_snapshot")
+    );
+    let b_fork: Value = serde_json::from_str(&r_fork.body).unwrap();
+    assert!(
+        b_fork["output_text"]
+            .as_str()
+            .unwrap()
+            .contains("CODEX_ECHO=BRANCH_Z|RESUME=True"),
+        "b_fork={b_fork}"
+    );
+    assert_eq!(b_fork["usage"]["input_tokens"], 700);
+
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

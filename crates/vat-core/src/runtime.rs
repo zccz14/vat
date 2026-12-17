@@ -21,8 +21,8 @@ use crate::fs_layout::{
     write_workspace_files,
 };
 use crate::kvm::{
-    GUEST_HOME_DIR, GUEST_OTEL_ADDR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR, KvmConfig, KvmInstance,
-    VmInfo, linux_kvm_supported,
+    GUEST_CODEX_SQLITE_HOME, GUEST_HOME_DIR, GUEST_OTEL_ADDR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR,
+    KvmConfig, KvmInstance, VmInfo, linux_kvm_supported,
 };
 use crate::oauth::{OAuthConfig, OAuthManager};
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
@@ -1180,6 +1180,12 @@ impl VatManager {
                 .to_string_lossy()
                 .into_owned(),
         );
+        if self.effective_guest_kind == GuestKind::Codex {
+            guest_env.insert(
+                "CODEX_SQLITE_HOME".to_string(),
+                GUEST_CODEX_SQLITE_HOME.to_string(),
+            );
+        }
         guest_env.insert(
             "VAT_GUEST_KIND".to_string(),
             self.effective_guest_kind.as_str().to_string(),

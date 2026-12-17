@@ -45,6 +45,8 @@ pub const GUEST_TMP_DIR: &str = "/vat/tmp";
 pub const GUEST_EGRESS_PROXY_ADDR: &str = "127.0.0.1:18080";
 pub const GUEST_OTEL_ADDR: &str = "127.0.0.1:18082";
 pub const GUEST_ORACLE_SOCKET: &str = "/run/vat/oracle.sock";
+/// Guest-local tmpfs directory for Codex SQLite WAL/SHM state (avoids virtiofs --cache never mmap issues).
+pub const GUEST_CODEX_SQLITE_HOME: &str = "/run/vat/codex-sqlite";
 
 /// `VMADDR_PORT_ANY` lets the Linux kernel pick an unused host vsock port.
 const VMADDR_PORT_ANY: u32 = u32::MAX;
@@ -819,6 +821,7 @@ fn augment_guest_rootfs_env(env: &mut BTreeMap<String, String>) {
             .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
         let rootfs_bins = [
             "/mnt/rootfs/usr/local/bin",
+            "/mnt/rootfs/usr/local/lib/codex/codex-path",
             "/mnt/rootfs/usr/bin",
             "/mnt/rootfs/bin",
         ];
@@ -916,6 +919,7 @@ pub async fn run_vm_init() -> Result<(), String> {
     if let Some(parent) = Path::new(GUEST_ORACLE_SOCKET).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let _ = std::fs::create_dir_all(GUEST_CODEX_SQLITE_HOME);
     let _ = std::fs::remove_file(GUEST_ORACLE_SOCKET);
     let unix_listener = tokio::net::UnixListener::bind(GUEST_ORACLE_SOCKET)
         .map_err(|e| format!("bind {GUEST_ORACLE_SOCKET}: {e}"))?;

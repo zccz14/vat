@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Builds a read-only ext4 rootfs image (`--kvm-rootfs`) containing an unmodified
-# OpenAI `codex` CLI binary (static musl or dynamically linked), its required
+# OpenAI `codex` CLI binary (or full extracted `codex-package-*` layout with
+# `codex-code-mode-host`, `codex-exec-server`, `rg`, and `bwrap`), its required
 # shared libraries (if any), and the standard OS CA root certificate bundle.
 #
 # Uses `mke2fs -t ext4 -d <dir>` so no root privileges or loop mounts are needed.
 set -euo pipefail
 
 CODEX_BIN=""
+CODEX_PACKAGE_DIR=""
 OUT_PATH="vat-codex-rootfs.ext4"
 SIZE_MB="auto"
 EXTRA_BINS=()
@@ -15,6 +17,8 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --codex-bin)
       CODEX_BIN="$2"; shift 2 ;;
+    --codex-package-dir)
+      CODEX_PACKAGE_DIR="$2"; shift 2 ;;
     --extra-bin)
       EXTRA_BINS+=("$2"); shift 2 ;;
     --size-mb)
@@ -24,10 +28,11 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<'HELP'
 Usage: build-codex-rootfs.sh [OPTIONS]
-  --codex-bin PATH       Path to native `codex` executable (auto-detected if on PATH)
-  --extra-bin PATH       Additional guest executable to bundle (repeatable)
-  --size-mb N|auto       ext4 image size in MiB (default: auto = staged + 128 MiB, min 192)
-  --output, -o PATH      Output ext4 image path (default: vat-codex-rootfs.ext4)
+  --codex-package-dir DIR  Extracted `codex-package-*` directory containing codex-package.json & bin/
+  --codex-bin PATH         Path to native `codex` executable (auto-detects companion binaries & package layout)
+  --extra-bin PATH         Additional guest executable to bundle (repeatable)
+  --size-mb N|auto         ext4 image size in MiB (default: auto = staged + 128 MiB, min 192)
+  --output, -o PATH        Output ext4 image path (default: vat-codex-rootfs.ext4)
 HELP
       exit 0 ;;
     *)
@@ -41,11 +46,20 @@ if [[ -z "$MKE2FS_BIN" ]]; then
   exit 1
 fi
 
-if [[ -z "$CODEX_BIN" && ${#EXTRA_BINS[@]} -eq 0 ]]; then
+if [[ -z "$CODEX_PACKAGE_DIR" && -z "$CODEX_BIN" && ${#EXTRA_BINS[@]} -eq 0 ]]; then
   CODEX_BIN="$(command -v codex || true)"
   if [[ -z "$CODEX_BIN" ]]; then
-    echo "error: codex binary not found on PATH; pass --codex-bin <path> (e.g. codex-x86_64-unknown-linux-musl)" >&2
+    echo "error: codex binary not found on PATH; pass --codex-package-dir <dir> or --codex-bin <path>" >&2
     exit 1
+  fi
+fi
+
+# Auto-detect full codex-package layout when --codex-bin points to <pkg>/bin/codex.
+if [[ -z "$CODEX_PACKAGE_DIR" && -n "$CODEX_BIN" ]]; then
+  REAL_CODEX="$(readlink -f "$CODEX_BIN" 2>/dev/null || echo "$CODEX_BIN")"
+  CANDIDATE_PKG="$(dirname "$(dirname "$REAL_CODEX")")"
+  if [[ -f "$CANDIDATE_PKG/codex-package.json" && -x "$CANDIDATE_PKG/bin/codex" ]]; then
+    CODEX_PACKAGE_DIR="$CANDIDATE_PKG"
   fi
 fi
 
@@ -73,12 +87,46 @@ copy_elf_and_libs() {
   fi
 }
 
-if [[ -n "$CODEX_BIN" ]]; then
+if [[ -n "$CODEX_PACKAGE_DIR" ]]; then
+  if [[ ! -x "$CODEX_PACKAGE_DIR/bin/codex" ]]; then
+    echo "error: codex package directory missing executable bin/codex: $CODEX_PACKAGE_DIR" >&2
+    exit 1
+  fi
+  PKG_DST="$STAGE/usr/local/lib/codex"
+  mkdir -p "$PKG_DST/bin"
+  if [[ -f "$CODEX_PACKAGE_DIR/codex-package.json" ]]; then
+    cp "$CODEX_PACKAGE_DIR/codex-package.json" "$PKG_DST/codex-package.json"
+  fi
+  for helper in codex codex-code-mode-host codex-exec-server; do
+    if [[ -x "$CODEX_PACKAGE_DIR/bin/$helper" ]]; then
+      copy_elf_and_libs "$CODEX_PACKAGE_DIR/bin/$helper" "$PKG_DST/bin/$helper"
+      ln -sf "../lib/codex/bin/$helper" "$STAGE/usr/local/bin/$helper"
+    fi
+  done
+  if [[ -d "$CODEX_PACKAGE_DIR/codex-path" ]]; then
+    mkdir -p "$PKG_DST/codex-path"
+    for tool in "$CODEX_PACKAGE_DIR"/codex-path/*; do
+      if [[ -x "$tool" && -f "$tool" ]]; then
+        copy_elf_and_libs "$tool" "$PKG_DST/codex-path/$(basename "$tool")"
+      fi
+    done
+  fi
+  if [[ -x "$CODEX_PACKAGE_DIR/codex-resources/bwrap" ]]; then
+    mkdir -p "$PKG_DST/codex-resources"
+    copy_elf_and_libs "$CODEX_PACKAGE_DIR/codex-resources/bwrap" "$PKG_DST/codex-resources/bwrap"
+  fi
+elif [[ -n "$CODEX_BIN" ]]; then
   if [[ ! -x "$CODEX_BIN" ]]; then
     echo "error: codex binary is not executable: $CODEX_BIN" >&2
     exit 1
   fi
   copy_elf_and_libs "$CODEX_BIN" "$STAGE/usr/local/bin/codex"
+  CODEX_DIR="$(dirname "$(readlink -f "$CODEX_BIN" 2>/dev/null || echo "$CODEX_BIN")")"
+  for companion in codex-code-mode-host codex-exec-server; do
+    if [[ -x "$CODEX_DIR/$companion" ]]; then
+      copy_elf_and_libs "$CODEX_DIR/$companion" "$STAGE/usr/local/bin/$companion"
+    fi
+  done
 fi
 
 for extra in "${EXTRA_BINS[@]}"; do
