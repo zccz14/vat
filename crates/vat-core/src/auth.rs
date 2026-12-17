@@ -419,7 +419,11 @@ impl ClaudeAuthStore {
 approval_policy = \"never\"\n\
 sandbox_mode = \"danger-full-access\"\n\
 cli_auth_credentials_store = \"file\"\n\
-check_for_update_on_startup = false\n";
+check_for_update_on_startup = false\n\
+\n\
+[features]\n\
+code_mode = false\n\
+code_mode_host = false\n";
             std::fs::write(&config_path, config)?;
         }
 
