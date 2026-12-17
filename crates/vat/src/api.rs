@@ -18,7 +18,7 @@ use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError, V
 use vat_core::transcript::TokenUsage;
 
 const OBSERVATORY_HTML: &str = include_str!("ui.html");
-static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
+pub(crate) static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub struct AppState {
@@ -49,12 +49,13 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .route("/v1/auth/device/start", post(start_device_login))
         .route("/v1/auth/device/{session_id}", get(get_device_login_status))
         .route("/v1/messages", post(anthropic_messages))
+        .route("/v1/responses", post(crate::responses::openai_responses))
         .with_state(state)
 }
 
-fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> bool {
     let Some(expected) = state.api_key.as_deref() else {
-        return Ok(());
+        return true;
     };
 
     let candidate = headers
@@ -72,13 +73,21 @@ fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
                 .map(str::trim)
         });
 
-    match candidate {
-        Some(provided) if constant_time_eq(provided.as_bytes(), expected.as_bytes()) => Ok(()),
-        _ => Err(anthropic_error_response(
+    matches!(
+        candidate,
+        Some(provided) if constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    )
+}
+
+fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if extract_gateway_api_key(state, headers) {
+        Ok(())
+    } else {
+        Err(anthropic_error_response(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid or missing x-api-key".to_string(),
-        )),
+        ))
     }
 }
 
@@ -493,7 +502,7 @@ async fn anthropic_messages(
     }
 }
 
-fn vat_response_headers(resp: &ChatResponse) -> HeaderMap {
+pub(crate) fn vat_response_headers(resp: &ChatResponse) -> HeaderMap {
     let mut headers = HeaderMap::new();
     if let Ok(v) = HeaderValue::from_str(resp.route.as_str()) {
         headers.insert("x-vat-route", v);
@@ -532,7 +541,7 @@ fn usage_to_json(usage: &TokenUsage) -> Value {
     Value::Object(obj)
 }
 
-fn push_sse_event(out: &mut String, event: &str, data: &Value) {
+pub(crate) fn push_sse_event(out: &mut String, event: &str, data: &Value) {
     out.push_str("event: ");
     out.push_str(event);
     out.push('\n');

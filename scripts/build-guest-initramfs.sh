@@ -63,7 +63,7 @@ mkdir -p "$STAGE"/{bin,sbin,usr/bin,usr/local/bin,lib,lib64,lib/modules,proc,sys
 # Copy static busybox (and its shared libs if dynamically linked)
 cp "$BUSYBOX_BIN" "$STAGE/bin/busybox"
 chmod 755 "$STAGE/bin/busybox"
-for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail dirname basename realpath find wc; do
+for applet in sh ash mount umount mkdir insmod ifconfig ip sleep cat ls echo poweroff chmod env uname ps rm cp mv ln touch grep awk sed cut tr head tail dirname basename realpath find wc mktemp id which pwd printf test "[" expr date true false kill sort uniq tee xargs; do
   ln -sf busybox "$STAGE/bin/$applet"
 done
 
@@ -149,7 +149,11 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run/vat /vat /mnt/rootfs /tmp /etc/ssl/certs
+mkdir -p /dev/pts /run /vat /mnt/rootfs /tmp /etc/ssl/certs
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mkdir -p /run/vat /run/vat/codex-sqlite
 
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk; do
   if [ -f "/lib/modules/${mod}.ko" ]; then
