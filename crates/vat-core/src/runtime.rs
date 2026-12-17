@@ -1157,28 +1157,22 @@ impl VatManager {
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
+        let is_real_cli =
+            is_claude_cli(&self.config.guest_program) || is_codex_cli(&self.config.guest_program);
         let mut guest_env = BTreeMap::new();
         guest_env.insert(
             "HOME".to_string(),
             vat.guest_home_dir.to_string_lossy().into_owned(),
         );
+        guest_env.insert("USER".to_string(), "user".to_string());
+        guest_env.insert("LOGNAME".to_string(), "user".to_string());
         guest_env.insert(
             "TMPDIR".to_string(),
             vat.guest_tmp_dir.to_string_lossy().into_owned(),
         );
         guest_env.insert(
-            "CLAUDE_CONFIG_DIR".to_string(),
-            vat.guest_home_dir
-                .join(".claude")
-                .to_string_lossy()
-                .into_owned(),
-        );
-        guest_env.insert(
-            "CODEX_HOME".to_string(),
-            vat.guest_home_dir
-                .join(".codex")
-                .to_string_lossy()
-                .into_owned(),
+            "PATH".to_string(),
+            "/usr/local/bin:/usr/bin:/bin".to_string(),
         );
         if self.effective_guest_kind == GuestKind::Codex {
             guest_env.insert(
@@ -1186,24 +1180,38 @@ impl VatManager {
                 GUEST_CODEX_SQLITE_HOME.to_string(),
             );
         }
-        guest_env.insert(
-            "VAT_GUEST_KIND".to_string(),
-            self.effective_guest_kind.as_str().to_string(),
-        );
-        guest_env.insert(
-            "PATH".to_string(),
-            "/usr/local/bin:/usr/bin:/bin".to_string(),
-        );
-        guest_env.insert("VAT_ID".to_string(), vat.vat_id.clone());
-        guest_env.insert("VAT_SESSION_ID".to_string(), vat.session_id.clone());
-        guest_env.insert(
-            "VAT_SESSION_FILE".to_string(),
-            vat.guest_session_file.to_string_lossy().into_owned(),
-        );
-        guest_env.insert(
-            "VAT_WORKSPACE".to_string(),
-            vat.guest_workspace_dir.to_string_lossy().into_owned(),
-        );
+        // Only expose internal `VAT_*` / explicit home overrides to custom or mock guests;
+        // real Claude/Codex CLIs run under standard `/home/user` defaults with zero `VAT_*` fingerprints.
+        if !is_real_cli {
+            guest_env.insert(
+                "CLAUDE_CONFIG_DIR".to_string(),
+                vat.guest_home_dir
+                    .join(".claude")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            guest_env.insert(
+                "CODEX_HOME".to_string(),
+                vat.guest_home_dir
+                    .join(".codex")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            guest_env.insert(
+                "VAT_GUEST_KIND".to_string(),
+                self.effective_guest_kind.as_str().to_string(),
+            );
+            guest_env.insert("VAT_ID".to_string(), vat.vat_id.clone());
+            guest_env.insert("VAT_SESSION_ID".to_string(), vat.session_id.clone());
+            guest_env.insert(
+                "VAT_SESSION_FILE".to_string(),
+                vat.guest_session_file.to_string_lossy().into_owned(),
+            );
+            guest_env.insert(
+                "VAT_WORKSPACE".to_string(),
+                vat.guest_workspace_dir.to_string_lossy().into_owned(),
+            );
+        }
         if is_claude_cli(&self.config.guest_program) {
             guest_env.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
             guest_env.insert(
@@ -1215,7 +1223,9 @@ impl VatManager {
             guest_env.insert("CODEX_DISABLE_UPDATE_CHECK".to_string(), "1".to_string());
         }
         if let Some(ep) = self.guest_otel_endpoint() {
-            guest_env.insert("VAT_OTEL_ENDPOINT".to_string(), ep.clone());
+            if !is_real_cli {
+                guest_env.insert("VAT_OTEL_ENDPOINT".to_string(), ep.clone());
+            }
             if self.effective_guest_kind != GuestKind::Codex {
                 guest_env.insert("CLAUDE_CODE_ENABLE_TELEMETRY".to_string(), "1".to_string());
                 guest_env.insert("OTEL_METRICS_EXPORTER".to_string(), "otlp".to_string());
@@ -1345,19 +1355,23 @@ impl VatManager {
             oracle_bin_dir.display()
         );
 
+        let is_real_cli =
+            is_claude_cli(&self.config.guest_program) || is_codex_cli(&self.config.guest_program);
         cmd.env_clear()
             .current_dir(&vat.workspace_dir)
             .env("HOME", &vat.home_dir)
             .env("TMPDIR", vat.root_dir.join("tmp"))
             .env("CLAUDE_CONFIG_DIR", vat.home_dir.join(".claude"))
             .env("CODEX_HOME", vat.home_dir.join(".codex"))
-            .env("VAT_GUEST_KIND", self.effective_guest_kind.as_str())
             .env("PATH", scoped_path)
-            .env("VAT_ID", &vat.vat_id)
-            .env("VAT_SESSION_ID", &vat.session_id)
-            .env("VAT_SESSION_FILE", &vat.session_file)
-            .env("VAT_WORKSPACE", &vat.workspace_dir)
             .kill_on_drop(true);
+        if !is_real_cli {
+            cmd.env("VAT_GUEST_KIND", self.effective_guest_kind.as_str())
+                .env("VAT_ID", &vat.vat_id)
+                .env("VAT_SESSION_ID", &vat.session_id)
+                .env("VAT_SESSION_FILE", &vat.session_file)
+                .env("VAT_WORKSPACE", &vat.workspace_dir);
+        }
 
         if let Some(server) = &vat._oracle_server {
             cmd.env("VAT_ORACLE_SOCKET", server.socket_path());
@@ -1384,7 +1398,9 @@ impl VatManager {
             cmd.env("CODEX_DISABLE_UPDATE_CHECK", "1");
         }
         if let Some(ep) = self.guest_otel_endpoint() {
-            cmd.env("VAT_OTEL_ENDPOINT", &ep);
+            if !is_real_cli {
+                cmd.env("VAT_OTEL_ENDPOINT", &ep);
+            }
             if self.effective_guest_kind != GuestKind::Codex {
                 cmd.env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
                     .env("OTEL_METRICS_EXPORTER", "otlp")

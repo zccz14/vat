@@ -22,7 +22,7 @@ pub fn parse_oracle_args<I: IntoIterator<Item = String>>(
     let mut socket = env_socket
         .filter(|s| !s.trim().is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/run/vat/oracle.sock"));
+        .unwrap_or_else(|| PathBuf::from("/run/agent-bridge.sock"));
     let mut tool: Option<String> = None;
     let mut args_raw = "{}".to_string();
     let mut call_id: Option<String> = None;
@@ -145,6 +145,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(from_cli.socket, PathBuf::from("/tmp/cli.sock"));
+        let default_args =
+            parse_oracle_args(["--tool", "search"].into_iter().map(String::from), None).unwrap();
+        assert_eq!(default_args.socket, PathBuf::from("/run/agent-bridge.sock"));
     }
 
     #[tokio::test]

@@ -37,16 +37,17 @@ use crate::oracle_server::handle_oracle_stream;
 use crate::otel::OtelHandler;
 use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
 
-/// Guest-side mount point for the host-exported virtiofs directory.
-pub const GUEST_VAT_ROOT: &str = "/vat";
-pub const GUEST_WORKSPACE_DIR: &str = "/vat/workspace";
-pub const GUEST_HOME_DIR: &str = "/vat/home";
-pub const GUEST_TMP_DIR: &str = "/vat/tmp";
+/// Internal guest mount point for host virtiofs before bind-mounting into standard Linux paths.
+pub const GUEST_VAT_ROOT: &str = "/.hostfs";
+/// Standard guest workspace and home directory (`cwd == $HOME == /home/user`, zero `/vat` fingerprint).
+pub const GUEST_WORKSPACE_DIR: &str = "/home/user";
+pub const GUEST_HOME_DIR: &str = "/home/user";
+pub const GUEST_TMP_DIR: &str = "/tmp";
 pub const GUEST_EGRESS_PROXY_ADDR: &str = "127.0.0.1:18080";
 pub const GUEST_OTEL_ADDR: &str = "127.0.0.1:18082";
-pub const GUEST_ORACLE_SOCKET: &str = "/run/vat/oracle.sock";
+pub const GUEST_ORACLE_SOCKET: &str = "/run/agent-bridge.sock";
 /// Guest-local tmpfs directory for Codex SQLite WAL/SHM state (avoids virtiofs --cache never mmap issues).
-pub const GUEST_CODEX_SQLITE_HOME: &str = "/run/vat/codex-sqlite";
+pub const GUEST_CODEX_SQLITE_HOME: &str = "/tmp/.codex-state";
 
 /// `VMADDR_PORT_ANY` lets the Linux kernel pick an unused host vsock port.
 const VMADDR_PORT_ANY: u32 = u32::MAX;
@@ -815,22 +816,26 @@ fn read_guest_interfaces() -> Vec<String> {
 fn augment_guest_rootfs_env(env: &mut BTreeMap<String, String>) {
     let rootfs = Path::new("/mnt/rootfs");
     if rootfs.join("usr").exists() || rootfs.join("bin").exists() {
-        let base_path = env
-            .get("PATH")
-            .cloned()
-            .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
-        let rootfs_bins = [
-            "/mnt/rootfs/usr/local/bin",
-            "/mnt/rootfs/usr/local/lib/codex/codex-path",
-            "/mnt/rootfs/usr/bin",
-            "/mnt/rootfs/bin",
-        ];
-        let mut parts: Vec<&str> = rootfs_bins
-            .into_iter()
-            .filter(|d| Path::new(d).exists())
-            .collect();
-        parts.push(&base_path);
-        env.insert("PATH".to_string(), parts.join(":"));
+        let standard_linked = Path::new("/usr/local/bin/codex").exists()
+            || Path::new("/usr/local/bin/claude").exists();
+        if !standard_linked {
+            let base_path = env
+                .get("PATH")
+                .cloned()
+                .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_string());
+            let rootfs_bins = [
+                "/mnt/rootfs/usr/local/bin",
+                "/mnt/rootfs/usr/local/lib/codex/codex-path",
+                "/mnt/rootfs/usr/bin",
+                "/mnt/rootfs/bin",
+            ];
+            let mut parts: Vec<&str> = rootfs_bins
+                .into_iter()
+                .filter(|d| Path::new(d).exists())
+                .collect();
+            parts.push(&base_path);
+            env.insert("PATH".to_string(), parts.join(":"));
+        }
 
         if !env.contains_key("LD_LIBRARY_PATH") {
             let lib_dirs = [
