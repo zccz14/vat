@@ -9,7 +9,7 @@ use vat::api::build_app_with_api_key;
 use vat_core::egress::{EgressPolicy, UpstreamProxyConfig};
 use vat_core::fs_layout::GuestKind;
 use vat_core::kvm::KvmConfig;
-use vat_core::runtime::{DriverMode, IsolationMode, VatConfig, VatManager};
+use vat_core::runtime::{DEFAULT_MODEL_SUFFIX, DriverMode, IsolationMode, VatConfig, VatManager};
 
 struct GatewayCli {
     listen: SocketAddr,
@@ -41,6 +41,8 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     let mut turn_timeout_ms: u64 = 120_000;
     let mut idle_ttl_secs: u64 = 600;
     let mut max_vats: usize = 16;
+    let mut model_suffix: String =
+        std::env::var("VAT_MODEL_SUFFIX").unwrap_or_else(|_| DEFAULT_MODEL_SUFFIX.to_string());
     let mut passthrough_env: Vec<String> = Vec::new();
     let mut kvm = KvmConfig::default();
 
@@ -190,6 +192,11 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
                     .parse()
                     .map_err(|e| format!("invalid --max-vats `{raw}`: {e}"))?;
             }
+            "--model-suffix" => {
+                model_suffix = it.next().ok_or(
+                    "--model-suffix requires a suffix string (or empty string to disable)",
+                )?;
+            }
             "--passthrough-env" => {
                 passthrough_env.push(it.next().ok_or("--passthrough-env requires a var name")?);
             }
@@ -240,6 +247,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     config.turn_timeout = Duration::from_millis(turn_timeout_ms);
     config.idle_ttl = Duration::from_secs(idle_ttl_secs);
     config.max_vats = max_vats;
+    config.model_suffix = model_suffix;
     config.passthrough_env = passthrough_env;
 
     Ok(GatewayCli {
@@ -325,6 +333,7 @@ async fn main() -> ExitCode {
         driver = ?manager.effective_driver_mode(),
         isolation = manager.effective_isolation().as_str(),
         virtual_fs = manager.overview().await.virtual_fs,
+        model_suffix = manager.model_suffix(),
         egress_proxy = ?manager.egress_proxy_url(),
         otel_endpoint = ?manager.otel_endpoint_url(),
         upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
@@ -416,6 +425,8 @@ mod tests {
                 "--kvm-vcpus",
                 "2",
                 "--virtual-fs",
+                "--model-suffix",
+                "-truman",
             ]
             .into_iter()
             .map(String::from),
@@ -430,6 +441,7 @@ mod tests {
         assert_eq!(cli.config.kvm.memory_mb, 256);
         assert_eq!(cli.config.kvm.vcpus, 2);
         assert!(cli.config.kvm.virtual_fs);
+        assert_eq!(cli.config.model_suffix, "-truman");
         assert_eq!(
             cli.config.kvm.rootfs_path,
             Some(PathBuf::from("/tmp/claude-rootfs.ext4"))
@@ -459,6 +471,7 @@ mod tests {
         assert_eq!(cli.config.guest_kind, GuestKind::Codex);
         assert_eq!(cli.config.guest_program, "codex");
         assert_eq!(cli.config.driver_mode, DriverMode::PerTurn);
+        assert_eq!(cli.config.model_suffix, "-vat");
         assert!(
             cli.config
                 .egress_policy

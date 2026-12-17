@@ -53,7 +53,11 @@ pub(crate) async fn openai_responses(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| default_responses_model(state.manager.effective_guest_kind()));
+        .unwrap_or_else(|| {
+            state.manager.format_exposed_model(default_responses_model(
+                state.manager.effective_guest_kind(),
+            ))
+        });
 
     let (system_prompt, messages) =
         match parse_responses_input(req.instructions.as_deref(), &req.input) {
@@ -128,10 +132,10 @@ pub(crate) async fn openai_responses(
     }
 }
 
-fn default_responses_model(guest_kind: GuestKind) -> String {
+fn default_responses_model(guest_kind: GuestKind) -> &'static str {
     match guest_kind {
-        GuestKind::Codex => "gpt-5.4".to_string(),
-        GuestKind::Auto | GuestKind::Claude => "claude-sonnet-4-5".to_string(),
+        GuestKind::Codex => "gpt-6.3-astra",
+        GuestKind::Auto | GuestKind::Claude => "claude-sonnet-4-6",
     }
 }
 
