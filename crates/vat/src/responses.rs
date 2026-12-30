@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vat_core::clock::now_unix_ms;
-use vat_core::fs_layout::{GuestKind, ToolSpec};
+use vat_core::fs_layout::ToolSpec;
 use vat_core::prefix::{Message, Role, ToolCallSummary};
 use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError};
 use vat_core::transcript::TokenUsage;
@@ -54,9 +54,9 @@ pub(crate) async fn openai_responses(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
-            state.manager.format_exposed_model(default_responses_model(
-                state.manager.effective_guest_kind(),
-            ))
+            state
+                .manager
+                .format_exposed_model(state.manager.default_model())
         });
 
     let (system_prompt, messages) =
@@ -129,14 +129,6 @@ pub(crate) async fn openai_responses(
             (StatusCode::OK, resp_headers, Json(body)).into_response()
         }
         Err(err) => openai_runtime_error_response(err),
-    }
-}
-
-fn default_responses_model(guest_kind: GuestKind) -> &'static str {
-    match guest_kind {
-        GuestKind::Codex => "gpt-6.3-astra",
-        GuestKind::Antigravity => "gemini-3.1-pro-preview",
-        GuestKind::Auto | GuestKind::Claude => "claude-sonnet-4-6",
     }
 }
 
@@ -644,9 +636,18 @@ fn openai_runtime_error_response(err: RuntimeError) -> Response {
             "server_error",
             Some("overloaded"),
         ),
-        RuntimeError::GuestExited { .. } | RuntimeError::Oracle(_) | RuntimeError::Io(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "server_error", None)
+        RuntimeError::ConfigDb(vat_core::config_db::ConfigDbError::InvalidInput(_)) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            Some("invalid_request"),
+        ),
+        RuntimeError::ConfigDb(vat_core::config_db::ConfigDbError::NotFound(_)) => {
+            (StatusCode::NOT_FOUND, "not_found_error", Some("not_found"))
         }
+        RuntimeError::GuestExited { .. }
+        | RuntimeError::Oracle(_)
+        | RuntimeError::Io(_)
+        | RuntimeError::ConfigDb(_) => (StatusCode::INTERNAL_SERVER_ERROR, "server_error", None),
     };
     openai_error_response(status, error_type, None, code, err.to_string())
 }
@@ -743,6 +744,8 @@ mod tests {
         };
         let text_resp = ChatResponse {
             vat_id: "vat-1".into(),
+            profile_id: "default".into(),
+            guest_kind: "codex".into(),
             session_id: "sess-1".into(),
             route: RouteKind::ColdReplay,
             model: "gpt-6.3-astra".into(),

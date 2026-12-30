@@ -1,0 +1,1014 @@
+//! Host-side SQLite configuration & credential store (`default.sqlite3`).
+//!
+//! Enables a single `vat` instance to host multiple heterogeneous guest profiles
+//! (e.g. Claude Code, OpenAI Codex CLI, Google Antigravity CLI, or multiple
+//! accounts/configurations of the same family) simultaneously, each with its own
+//! binary, driver mode, model routing patterns, optional KVM ext4 rootfs,
+//! fail-closed egress allowlist, upstream proxy override, and isolated credentials.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::auth::{
+    AuthMode, AuthStatus, AuthUpdate, PersistedAuth, build_persisted_auth, status_from_stored,
+};
+use crate::clock::now_unix_ms;
+use crate::egress::{EgressPolicy, UpstreamProxyConfig};
+use crate::fs_layout::GuestKind;
+use crate::runtime::{DriverMode, resolve_proxy_model};
+
+#[derive(Debug, Error)]
+pub enum ConfigDbError {
+    #[error("invalid profile configuration: {0}")]
+    InvalidInput(String),
+    #[error("profile not found: {0}")]
+    NotFound(String),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Persisted configuration for one runnable guest CLI profile inside a single
+/// multi-guest `vat` host instance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestProfile {
+    pub id: String,
+    pub label: String,
+    pub guest_kind: GuestKind,
+    pub enabled: bool,
+    pub is_default: bool,
+    pub guest_program: String,
+    #[serde(default)]
+    pub guest_args: Vec<String>,
+    pub driver_mode: DriverMode,
+    #[serde(default)]
+    pub model_patterns: Vec<String>,
+    #[serde(default)]
+    pub exposed_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kvm_rootfs_path: Option<String>,
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy_url: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl GuestProfile {
+    /// Effective model routing patterns (falling back to family defaults when
+    /// none were explicitly configured).
+    pub fn effective_model_patterns(&self) -> Vec<String> {
+        if self.model_patterns.is_empty() {
+            default_model_patterns(self.guest_kind)
+        } else {
+            self.model_patterns.clone()
+        }
+    }
+
+    /// Effective upstream models exposed on `GET /v1/models` (without proxy suffix).
+    pub fn effective_exposed_models(&self) -> Vec<String> {
+        if self.exposed_models.is_empty() {
+            default_exposed_models(self.guest_kind)
+        } else {
+            self.exposed_models.clone()
+        }
+    }
+
+    /// Effective fail-closed L3/L4 egress policy for this profile.
+    pub fn build_egress_policy(
+        &self,
+        fallback_upstream: Option<UpstreamProxyConfig>,
+        allow_private_ips: bool,
+    ) -> Result<EgressPolicy, ConfigDbError> {
+        let upstream = match self.upstream_proxy_url.as_deref().map(str::trim) {
+            Some(url) if !url.is_empty() => Some(
+                UpstreamProxyConfig::parse(url)
+                    .map_err(|e| ConfigDbError::InvalidInput(format!("upstream_proxy_url: {e}")))?,
+            ),
+            _ => fallback_upstream,
+        };
+        let mut policy = if self.egress_allow.is_empty() {
+            EgressPolicy::for_guest(self.guest_kind)
+        } else {
+            EgressPolicy::with_allowed(self.egress_allow.iter().cloned(), allow_private_ips)
+        };
+        policy.allow_private_ips = allow_private_ips;
+        Ok(policy.with_upstream_proxy(upstream))
+    }
+}
+
+/// Control-plane payload accepted by `POST /v1/profiles` and `PUT /v1/profiles/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestProfileInput {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub guest_kind: GuestKind,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub guest_program: Option<String>,
+    #[serde(default)]
+    pub guest_args: Vec<String>,
+    #[serde(default)]
+    pub driver_mode: Option<DriverMode>,
+    #[serde(default)]
+    pub model_patterns: Vec<String>,
+    #[serde(default)]
+    pub exposed_models: Vec<String>,
+    #[serde(default)]
+    pub kvm_rootfs_path: Option<String>,
+    #[serde(default)]
+    pub egress_allow: Vec<String>,
+    #[serde(default)]
+    pub upstream_proxy_url: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// API-safe view combining a `GuestProfile` with its redacted credential status.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileView {
+    #[serde(flatten)]
+    pub profile: GuestProfile,
+    pub effective_model_patterns: Vec<String>,
+    pub effective_exposed_models: Vec<String>,
+    pub auth: AuthStatus,
+}
+
+/// Resolved routing target for an inbound model request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedProfileRoute {
+    pub profile: GuestProfile,
+    pub upstream_model: String,
+    pub exposed_model: String,
+}
+
+pub fn default_program_for_guest(kind: GuestKind) -> &'static str {
+    match kind {
+        GuestKind::Codex => "codex",
+        GuestKind::Antigravity => "agy",
+        GuestKind::Auto | GuestKind::Claude => "claude",
+    }
+}
+
+pub fn default_driver_for_guest(kind: GuestKind) -> DriverMode {
+    match kind {
+        GuestKind::Codex => DriverMode::PerTurn,
+        GuestKind::Auto | GuestKind::Claude | GuestKind::Antigravity => DriverMode::Persistent,
+    }
+}
+
+pub fn default_model_for_guest(kind: GuestKind) -> &'static str {
+    match kind {
+        GuestKind::Codex => "gpt-5.4",
+        GuestKind::Antigravity => "gemini-3.1-pro-preview",
+        GuestKind::Auto | GuestKind::Claude => "claude-opus-4-6",
+    }
+}
+
+pub fn default_model_patterns(kind: GuestKind) -> Vec<String> {
+    match kind {
+        GuestKind::Codex => vec![
+            "gpt-*".to_string(),
+            "o1*".to_string(),
+            "o3*".to_string(),
+            "o4*".to_string(),
+            "codex-*".to_string(),
+        ],
+        GuestKind::Antigravity => vec!["gemini-*".to_string(), "antigravity-*".to_string()],
+        GuestKind::Auto | GuestKind::Claude => vec!["claude-*".to_string()],
+    }
+}
+
+pub fn default_exposed_models(kind: GuestKind) -> Vec<String> {
+    match kind {
+        GuestKind::Codex => vec![
+            "gpt-5.4".to_string(),
+            "gpt-5.4-mini".to_string(),
+            "gpt-5.3-codex".to_string(),
+            "gpt-6.3-astra".to_string(),
+        ],
+        GuestKind::Antigravity => vec![
+            "gemini-3.1-pro-preview".to_string(),
+            "gemini-3.8-flash-high".to_string(),
+            "gemini-4-neon-xhigh".to_string(),
+        ],
+        GuestKind::Auto | GuestKind::Claude => vec![
+            "claude-opus-4-6".to_string(),
+            "claude-sonnet-4-6".to_string(),
+            "claude-haiku-4-5".to_string(),
+        ],
+    }
+}
+
+/// Resolves an inbound requested model string to an enabled `GuestProfile`,
+/// returning `(profile, upstream_model, exposed_model)`.
+///
+/// Precedence:
+/// 1. Explicit `<profile_id>/<model>` prefix targeting an enabled profile.
+/// 2. Exact match against a profile's effective `exposed_models` (with or without `model_suffix`).
+/// 3. Longest prefix/wildcard match against `model_patterns` (e.g. `claude-*`, `gpt-*`, `gemini-*`).
+/// 4. Fallback to the enabled `is_default` profile (or first enabled profile).
+pub fn resolve_profile_for_model(
+    profiles: &[GuestProfile],
+    requested_model: &str,
+    model_suffix: &str,
+) -> Option<ResolvedProfileRoute> {
+    let enabled: Vec<&GuestProfile> = profiles.iter().filter(|p| p.enabled).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+
+    let trimmed = requested_model.trim();
+    if let Some((prefix_id, rest)) = trimmed.split_once('/')
+        && !prefix_id.is_empty()
+        && !rest.is_empty()
+        && let Some(profile) = enabled.iter().copied().find(|p| p.id == prefix_id)
+    {
+        let (upstream, exposed) = resolve_proxy_model(rest, model_suffix);
+        return Some(ResolvedProfileRoute {
+            profile: profile.clone(),
+            upstream_model: upstream,
+            exposed_model: exposed,
+        });
+    }
+
+    let (upstream, exposed) = resolve_proxy_model(trimmed, model_suffix);
+    if !upstream.is_empty() {
+        // 2. Exact match against exposed_models.
+        if let Some(profile) = enabled.iter().copied().find(|p| {
+            p.effective_exposed_models()
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case(&upstream) || m.eq_ignore_ascii_case(trimmed))
+        }) {
+            return Some(ResolvedProfileRoute {
+                profile: profile.clone(),
+                upstream_model: upstream,
+                exposed_model: exposed,
+            });
+        }
+
+        // 3. Longest matching pattern across enabled profiles.
+        let mut best: Option<(usize, &GuestProfile)> = None;
+        for profile in &enabled {
+            for pat in profile.effective_model_patterns() {
+                if let Some(score) = pattern_match_score(&pat, &upstream)
+                    && best.is_none_or(|(best_score, _)| score > best_score)
+                {
+                    best = Some((score, *profile));
+                }
+            }
+        }
+        if let Some((_, profile)) = best {
+            return Some(ResolvedProfileRoute {
+                profile: profile.clone(),
+                upstream_model: upstream,
+                exposed_model: exposed,
+            });
+        }
+    }
+
+    // 4. Default enabled profile fallback.
+    let fallback = enabled
+        .iter()
+        .copied()
+        .find(|p| p.is_default)
+        .unwrap_or(enabled[0]);
+    let target_model = if upstream.is_empty() {
+        default_model_for_guest(fallback.guest_kind).to_string()
+    } else {
+        upstream
+    };
+    let (final_upstream, final_exposed) = resolve_proxy_model(&target_model, model_suffix);
+    Some(ResolvedProfileRoute {
+        profile: fallback.clone(),
+        upstream_model: final_upstream,
+        exposed_model: final_exposed,
+    })
+}
+
+fn pattern_match_score(pattern: &str, model: &str) -> Option<usize> {
+    let pat = pattern.trim().to_ascii_lowercase();
+    let cand = model.trim().to_ascii_lowercase();
+    if pat.is_empty() || cand.is_empty() {
+        return None;
+    }
+    if pat == "*" {
+        return Some(1);
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        if cand.starts_with(prefix) {
+            return Some(prefix.len() + 10);
+        }
+        return None;
+    }
+    if cand == pat {
+        return Some(pat.len() + 1000);
+    }
+    None
+}
+
+/// Host-side SQLite database storing `app_meta`, `guest_profiles`, and per-profile
+/// `guest_auth` records in WAL mode.
+pub struct ConfigDb {
+    path: PathBuf,
+    conn: Mutex<Connection>,
+}
+
+impl ConfigDb {
+    /// Opens or initializes the SQLite configuration database at `path` in WAL mode.
+    pub fn open(path: &Path) -> Result<Self, ConfigDbError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guest_profiles (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                guest_kind TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                is_default INTEGER NOT NULL DEFAULT 0,
+                guest_program TEXT NOT NULL,
+                guest_args_json TEXT NOT NULL DEFAULT '[]',
+                driver_mode TEXT NOT NULL,
+                model_patterns_json TEXT NOT NULL DEFAULT '[]',
+                exposed_models_json TEXT NOT NULL DEFAULT '[]',
+                kvm_rootfs_path TEXT,
+                egress_allow_json TEXT NOT NULL DEFAULT '[]',
+                upstream_proxy_url TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS guest_auth (
+                profile_id TEXT PRIMARY KEY REFERENCES guest_profiles(id) ON DELETE CASCADE,
+                mode TEXT NOT NULL,
+                secret TEXT,
+                label TEXT,
+                expires_at_ms INTEGER,
+                updated_at_ms INTEGER NOT NULL
+            );",
+        )?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        let db = Self {
+            path: path.to_path_buf(),
+            conn: Mutex::new(conn),
+        };
+        if db.get_meta("schema_version")?.is_none() {
+            db.set_meta("schema_version", "1")?;
+        }
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn journal_mode(&self) -> Result<String, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+        Ok(mode)
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let val = conn
+            .query_row("SELECT value FROM app_meta WHERE key = ?1", [key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), ConfigDbError> {
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ConfigDbError::InvalidInput(
+                "meta key cannot be empty".to_string(),
+            ));
+        }
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        conn.execute(
+            "INSERT INTO app_meta (key, value, updated_at_ms) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at_ms = excluded.updated_at_ms",
+            params![key, value, now_unix_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_meta(&self, key: &str) -> Result<bool, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let rows = conn.execute("DELETE FROM app_meta WHERE key = ?1", [key])?;
+        Ok(rows > 0)
+    }
+
+    pub fn list_meta(&self) -> Result<BTreeMap<String, String>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare("SELECT key, value FROM app_meta ORDER BY key ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+        Ok(out)
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<GuestProfile>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
+                    driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
+                    egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
+             FROM guest_profiles
+             ORDER BY is_default DESC, created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_profile)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_profile(&self, id: &str) -> Result<Option<GuestProfile>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let profile = conn
+            .query_row(
+                "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
+                        driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
+                        egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
+                 FROM guest_profiles WHERE id = ?1",
+                [id],
+                row_to_profile,
+            )
+            .optional()?;
+        Ok(profile)
+    }
+
+    pub fn default_profile(&self) -> Result<Option<GuestProfile>, ConfigDbError> {
+        let profiles = self.list_profiles()?;
+        Ok(profiles
+            .iter()
+            .find(|p| p.enabled && p.is_default)
+            .or_else(|| profiles.iter().find(|p| p.enabled))
+            .or_else(|| profiles.first())
+            .cloned())
+    }
+
+    /// Creates or updates a `GuestProfile` transactionally.
+    pub fn upsert_profile(&self, input: GuestProfileInput) -> Result<GuestProfile, ConfigDbError> {
+        let id = validate_profile_id(&input.id)?;
+        let resolved_kind = match input.guest_kind {
+            GuestKind::Auto => {
+                let prog = input.guest_program.as_deref().unwrap_or("claude");
+                GuestKind::Auto.resolve(prog)
+            }
+            explicit => explicit,
+        };
+        let guest_program = input
+            .guest_program
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| default_program_for_guest(resolved_kind).to_string());
+        let label = input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| id.clone());
+        let driver_mode = input
+            .driver_mode
+            .unwrap_or_else(|| default_driver_for_guest(resolved_kind));
+        let kvm_rootfs_path = input
+            .kvm_rootfs_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let upstream_proxy_url = input
+            .upstream_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if let Some(url) = upstream_proxy_url.as_deref() {
+            UpstreamProxyConfig::parse(url)
+                .map_err(|e| ConfigDbError::InvalidInput(format!("upstream_proxy_url: {e}")))?;
+        }
+
+        let clean_vec = |items: Vec<String>| -> Vec<String> {
+            items
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        };
+        let guest_args = clean_vec(input.guest_args);
+        let model_patterns = clean_vec(input.model_patterns);
+        let exposed_models = clean_vec(input.exposed_models);
+        let egress_allow = clean_vec(input.egress_allow);
+
+        let guest_args_json = serde_json::to_string(&guest_args)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let model_patterns_json = serde_json::to_string(&model_patterns)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let exposed_models_json = serde_json::to_string(&exposed_models)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let egress_allow_json = serde_json::to_string(&egress_allow)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+
+        let now = now_unix_ms();
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let tx = conn.transaction()?;
+
+        let existing_count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM guest_profiles", [], |r| r.get(0))?;
+        let existing_created: Option<(i64, i64)> = tx
+            .query_row(
+                "SELECT created_at_ms, is_default FROM guest_profiles WHERE id = ?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let is_default = if existing_count == 0 || input.is_default {
+            true
+        } else {
+            existing_created.is_some_and(|(_, was_def)| was_def != 0)
+        };
+        if is_default {
+            tx.execute(
+                "UPDATE guest_profiles SET is_default = 0 WHERE id != ?1",
+                [&id],
+            )?;
+        }
+
+        let created_at_ms = existing_created.map(|(c, _)| c).unwrap_or(now);
+        tx.execute(
+            "INSERT INTO guest_profiles (
+                id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
+                driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
+                egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+            ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                guest_kind = excluded.guest_kind,
+                enabled = excluded.enabled,
+                is_default = excluded.is_default,
+                guest_program = excluded.guest_program,
+                guest_args_json = excluded.guest_args_json,
+                driver_mode = excluded.driver_mode,
+                model_patterns_json = excluded.model_patterns_json,
+                exposed_models_json = excluded.exposed_models_json,
+                kvm_rootfs_path = excluded.kvm_rootfs_path,
+                egress_allow_json = excluded.egress_allow_json,
+                upstream_proxy_url = excluded.upstream_proxy_url,
+                updated_at_ms = excluded.updated_at_ms",
+            params![
+                id,
+                label,
+                resolved_kind.as_str(),
+                if input.enabled { 1_i64 } else { 0_i64 },
+                if is_default { 1_i64 } else { 0_i64 },
+                guest_program,
+                guest_args_json,
+                driver_mode_to_str(driver_mode),
+                model_patterns_json,
+                exposed_models_json,
+                kvm_rootfs_path,
+                egress_allow_json,
+                upstream_proxy_url,
+                created_at_ms,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        drop(conn);
+
+        self.get_profile(&id)?
+            .ok_or_else(|| ConfigDbError::NotFound(id))
+    }
+
+    /// Deletes a profile (and cascades its `guest_auth` row). Refuses deleting
+    /// the sole remaining profile so the gateway always retains a valid target.
+    pub fn delete_profile(&self, id: &str) -> Result<bool, ConfigDbError> {
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let tx = conn.transaction()?;
+        let total: i64 = tx.query_row("SELECT COUNT(*) FROM guest_profiles", [], |r| r.get(0))?;
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT is_default FROM guest_profiles WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(was_default) = exists else {
+            return Ok(false);
+        };
+        if total <= 1 {
+            return Err(ConfigDbError::InvalidInput(
+                "cannot delete the last remaining guest profile".to_string(),
+            ));
+        }
+        tx.execute("DELETE FROM guest_profiles WHERE id = ?1", [id])?;
+        if was_default != 0
+            && let Some(next_id) = tx
+                .query_row(
+                    "SELECT id FROM guest_profiles ORDER BY enabled DESC, created_at_ms ASC, id ASC LIMIT 1",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+        {
+            tx.execute(
+                "UPDATE guest_profiles SET is_default = 1 WHERE id = ?1",
+                [next_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn get_profile_auth(&self, profile_id: &str) -> Result<PersistedAuth, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let row = conn
+            .query_row(
+                "SELECT mode, secret, label, expires_at_ms, updated_at_ms
+                 FROM guest_auth WHERE profile_id = ?1",
+                [profile_id],
+                |r| {
+                    let mode_str: String = r.get(0)?;
+                    Ok(PersistedAuth {
+                        mode: AuthMode::parse(&mode_str),
+                        secret: r.get(1)?,
+                        label: r.get(2)?,
+                        expires_at_ms: r.get(3)?,
+                        updated_at_ms: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row.unwrap_or_default())
+    }
+
+    pub fn set_profile_auth(
+        &self,
+        profile_id: &str,
+        auth: &PersistedAuth,
+    ) -> Result<(), ConfigDbError> {
+        if self.get_profile(profile_id)?.is_none() {
+            return Err(ConfigDbError::NotFound(profile_id.to_string()));
+        }
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        conn.execute(
+            "INSERT INTO guest_auth (profile_id, mode, secret, label, expires_at_ms, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                 mode = excluded.mode,
+                 secret = excluded.secret,
+                 label = excluded.label,
+                 expires_at_ms = excluded.expires_at_ms,
+                 updated_at_ms = excluded.updated_at_ms",
+            params![
+                profile_id,
+                auth.mode.as_str(),
+                auth.secret,
+                auth.label,
+                auth.expires_at_ms,
+                auth.updated_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_profile_auth(
+        &self,
+        profile_id: &str,
+        req: AuthUpdate,
+    ) -> Result<AuthStatus, ConfigDbError> {
+        let profile = self
+            .get_profile(profile_id)?
+            .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))?;
+        let next = build_persisted_auth(req).map_err(ConfigDbError::InvalidInput)?;
+        self.set_profile_auth(profile_id, &next)?;
+        Ok(status_from_stored(profile.guest_kind, &next))
+    }
+
+    pub fn clear_profile_auth(&self, profile_id: &str) -> Result<AuthStatus, ConfigDbError> {
+        self.update_profile_auth(
+            profile_id,
+            AuthUpdate {
+                mode: AuthMode::None,
+                secret: None,
+                label: None,
+            },
+        )
+    }
+
+    pub fn profile_auth_status(&self, profile: &GuestProfile) -> Result<AuthStatus, ConfigDbError> {
+        let stored = self.get_profile_auth(&profile.id)?;
+        Ok(status_from_stored(profile.guest_kind, &stored))
+    }
+
+    pub fn list_profile_views(&self) -> Result<Vec<ProfileView>, ConfigDbError> {
+        let profiles = self.list_profiles()?;
+        let mut views = Vec::with_capacity(profiles.len());
+        for profile in profiles {
+            let auth = self.profile_auth_status(&profile)?;
+            let effective_model_patterns = profile.effective_model_patterns();
+            let effective_exposed_models = profile.effective_exposed_models();
+            views.push(ProfileView {
+                profile,
+                effective_model_patterns,
+                effective_exposed_models,
+                auth,
+            });
+        }
+        Ok(views)
+    }
+}
+
+fn validate_profile_id(raw: &str) -> Result<String, ConfigDbError> {
+    let id = raw.trim().to_ascii_lowercase();
+    if id.is_empty() || id.len() > 64 {
+        return Err(ConfigDbError::InvalidInput(
+            "profile `id` must be 1..=64 ASCII characters".to_string(),
+        ));
+    }
+    let mut chars = id.chars();
+    let first_ok = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let rest_ok =
+        chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+    if !first_ok || !rest_ok {
+        return Err(ConfigDbError::InvalidInput(format!(
+            "invalid profile `id` `{id}` (use lowercase letters, digits, `-`, `_`)"
+        )));
+    }
+    Ok(id)
+}
+
+fn driver_mode_to_str(mode: DriverMode) -> &'static str {
+    match mode {
+        DriverMode::Persistent => "persistent",
+        DriverMode::PerTurn => "per-turn",
+    }
+}
+
+fn parse_driver_mode(raw: &str) -> DriverMode {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "per-turn" | "per_turn" => DriverMode::PerTurn,
+        _ => DriverMode::Persistent,
+    }
+}
+
+fn parse_guest_kind(raw: &str) -> GuestKind {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => GuestKind::Codex,
+        "antigravity" | "agy" => GuestKind::Antigravity,
+        _ => GuestKind::Claude,
+    }
+}
+
+fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
+    let guest_kind_str: String = r.get(2)?;
+    let enabled_int: i64 = r.get(3)?;
+    let default_int: i64 = r.get(4)?;
+    let args_json: String = r.get(6)?;
+    let driver_str: String = r.get(7)?;
+    let patterns_json: String = r.get(8)?;
+    let models_json: String = r.get(9)?;
+    let egress_json: String = r.get(11)?;
+
+    Ok(GuestProfile {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        guest_kind: parse_guest_kind(&guest_kind_str),
+        enabled: enabled_int != 0,
+        is_default: default_int != 0,
+        guest_program: r.get(5)?,
+        guest_args: serde_json::from_str(&args_json).unwrap_or_default(),
+        driver_mode: parse_driver_mode(&driver_str),
+        model_patterns: serde_json::from_str(&patterns_json).unwrap_or_default(),
+        exposed_models: serde_json::from_str(&models_json).unwrap_or_default(),
+        kvm_rootfs_path: r.get(10)?,
+        egress_allow: serde_json::from_str(&egress_json).unwrap_or_default(),
+        upstream_proxy_url: r.get(12)?,
+        created_at_ms: r.get(13)?,
+        updated_at_ms: r.get(14)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn temp_db_path(tag: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("vat-cfgdb-{tag}-{}", Uuid::new_v4().simple()));
+        let db = dir.join("default.sqlite3");
+        (dir, db)
+    }
+
+    #[test]
+    fn sqlite_wal_meta_profiles_auth_and_cascade_work() {
+        let (dir, path) = temp_db_path("crud");
+        let db = ConfigDb::open(&path).unwrap();
+        assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
+        assert_eq!(db.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+
+        db.set_meta("site_name", "vat-prod").unwrap();
+        assert_eq!(
+            db.get_meta("site_name").unwrap().as_deref(),
+            Some("vat-prod")
+        );
+        assert!(db.delete_meta("site_name").unwrap());
+        assert_eq!(db.get_meta("site_name").unwrap(), None);
+
+        let claude = db
+            .upsert_profile(GuestProfileInput {
+                id: "claude".to_string(),
+                label: Some("Claude Code".to_string()),
+                guest_kind: GuestKind::Claude,
+                enabled: true,
+                is_default: false,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: Some("/srv/vat/claude-rootfs.ext4".to_string()),
+                egress_allow: vec![],
+                upstream_proxy_url: None,
+            })
+            .unwrap();
+        assert!(claude.is_default);
+        assert_eq!(claude.guest_program, "claude");
+
+        let codex = db
+            .upsert_profile(GuestProfileInput {
+                id: "codex".to_string(),
+                label: Some("OpenAI Codex".to_string()),
+                guest_kind: GuestKind::Codex,
+                enabled: true,
+                is_default: true,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: Some("/srv/vat/codex-rootfs.ext4".to_string()),
+                egress_allow: vec![],
+                upstream_proxy_url: None,
+            })
+            .unwrap();
+        assert!(codex.is_default);
+        assert_eq!(codex.driver_mode, DriverMode::PerTurn);
+        assert!(!db.get_profile("claude").unwrap().unwrap().is_default);
+
+        let st = db
+            .update_profile_auth(
+                "codex",
+                AuthUpdate {
+                    mode: AuthMode::ApiKey,
+                    secret: Some("sk-proj-testkey123456".to_string()),
+                    label: Some("codex-team".to_string()),
+                },
+            )
+            .unwrap();
+        assert!(st.configured);
+        assert_eq!(st.label.as_deref(), Some("codex-team"));
+        assert_eq!(db.get_profile_auth("claude").unwrap().mode, AuthMode::None);
+
+        // Deleting default promotes the remaining profile.
+        assert!(db.delete_profile("codex").unwrap());
+        assert!(db.get_profile("claude").unwrap().unwrap().is_default);
+        // Deleting the last profile is refused.
+        assert!(db.delete_profile("claude").is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_models_across_heterogeneous_and_explicit_prefixed_profiles() {
+        let (dir, path) = temp_db_path("route");
+        let db = ConfigDb::open(&path).unwrap();
+        let claude = db
+            .upsert_profile(GuestProfileInput {
+                id: "claude".to_string(),
+                label: None,
+                guest_kind: GuestKind::Claude,
+                enabled: true,
+                is_default: true,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: None,
+                egress_allow: vec![],
+                upstream_proxy_url: None,
+            })
+            .unwrap();
+        let codex = db
+            .upsert_profile(GuestProfileInput {
+                id: "codex-work".to_string(),
+                label: None,
+                guest_kind: GuestKind::Codex,
+                enabled: true,
+                is_default: false,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: None,
+                egress_allow: vec![],
+                upstream_proxy_url: None,
+            })
+            .unwrap();
+        let agy = db
+            .upsert_profile(GuestProfileInput {
+                id: "agy".to_string(),
+                label: None,
+                guest_kind: GuestKind::Antigravity,
+                enabled: true,
+                is_default: false,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: None,
+                egress_allow: vec![],
+                upstream_proxy_url: None,
+            })
+            .unwrap();
+
+        let profiles = vec![claude, codex, agy];
+
+        let r1 = resolve_profile_for_model(&profiles, "gpt-5.4-vat", "-vat").unwrap();
+        assert_eq!(r1.profile.id, "codex-work");
+        assert_eq!(r1.upstream_model, "gpt-5.4");
+        assert_eq!(r1.exposed_model, "gpt-5.4-vat");
+
+        let r2 =
+            resolve_profile_for_model(&profiles, "gemini-3.1-pro-preview-vat", "-vat").unwrap();
+        assert_eq!(r2.profile.id, "agy");
+        assert_eq!(r2.upstream_model, "gemini-3.1-pro-preview");
+
+        let r3 = resolve_profile_for_model(&profiles, "claude-opus-4-6", "-vat").unwrap();
+        assert_eq!(r3.profile.id, "claude");
+
+        let r4 =
+            resolve_profile_for_model(&profiles, "codex-work/custom-model-vat", "-vat").unwrap();
+        assert_eq!(r4.profile.id, "codex-work");
+        assert_eq!(r4.upstream_model, "custom-model");
+        assert_eq!(r4.exposed_model, "custom-model-vat");
+
+        let r5 = resolve_profile_for_model(&profiles, "unknown-model", "-vat").unwrap();
+        assert_eq!(r5.profile.id, "claude");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

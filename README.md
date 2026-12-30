@@ -214,6 +214,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--listen <host:port>` | `127.0.0.1:8787` | 网关监听地址 |
 | `--api-key <key>` | `$VAT_API_KEY` | 网关访问密钥（启用后校验 `x-api-key` / `Bearer`） |
 | `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 工作区、凭据库、virtiofs 共享目录与快照根路径 |
+| `--db <path>` | `<data-dir>/default.sqlite3`（或 `$VAT_DB_PATH`） | 宿主机 SQLite WAL 配置与凭据库，持久化多客机档案（`guest_profiles`）、独立凭据（`guest_auth`）与键值元数据（`app_meta`） |
 | `--guest-kind <kind>` | `auto` | 客机 CLI 家族：`auto` \| `claude` \| `codex` \| `antigravity`（按客机自动默认二进制名、驱动模式与出站白名单） |
 | `--guest-cmd <prog>` | 按 `guest-kind` 推导 | 客机内运行的未魔改 Agent CLI 命令（`claude` / `codex` 或自定义路径） |
 | `--guest-arg <arg>` | 无 | 可重复传入，追加给客机 CLI 的额外启动参数 |
@@ -231,6 +232,15 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--kvm-rootfs <path>` | 无 | 由 `build-claude-rootfs.sh` 或 `build-codex-rootfs.sh` 构建的只读 ext4 镜像（挂载至 `/mnt/rootfs`） |
 | `--kvm-mem-mb <mb>` | `512` | 单台 MicroVM 分配内存（MB） |
 | `--kvm-vcpus <n>` | `1` | 单台 MicroVM 分配 vCPU 核数 |
+
+## 单实例多客机混跑与控制面板
+
+单个 `vat` 实例可在宿主机 SQLite 数据库（WAL 模式，默认 `<data-dir>/default.sqlite3`，可用 `--db` 覆盖）中持久化管理多组异构客机档案（同时混跑 Claude Code、OpenAI Codex CLI、Google Antigravity CLI 或多账号配置）：
+
+- **四级模型路由**：① `<profile_id>/<model>` 显式定向路由 → ② 精确匹配 `exposed_models` → ③ 最长通配前缀匹配 `model_patterns`（如 `claude-*` / `gpt-*` / `gemini-*`）→ ④ 默认已启用档案回落；响应头携带 `x-vat-profile-id` 与 `x-vat-guest-kind`。
+- **按档案硬隔离**：每组档案各自绑定独立的 `guest_auth` 凭据行、独立的 Fail-Closed L3/L4 出站代理（绝不合并三家白名单）、按 `profile_id` 隔离的前缀树命名空间，以及可选的独立 KVM ext4 `kvm_rootfs_path`。
+- **控制面 API**：提供 `GET/POST /v1/profiles`、`GET/PUT/DELETE /v1/profiles/{id}`、`GET/PUT/DELETE /v1/profiles/{id}/auth`、`GET /v1/meta`、`PUT/DELETE /v1/meta/{key}` 与聚合多档案模型的 `GET /v1/models`。
+- **内嵌控制面板**：打开网关根路径 `http://<listen>/` 即可使用内置的 React 控制面板（支持中英双语切换、客机档案增删改与凭据/OAuth 配置、活跃 Vat / 模型路由观测、多模型在线调试台与 SQLite `app_meta` 管理）。前端源码位于 `web/`，由 `pnpm --dir web build` 编译为单文件并经 `crates/vat/build.rs` 自动内嵌至二进制。
 
 ## 开源协议
 

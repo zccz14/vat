@@ -567,7 +567,7 @@ async fn e2e_anthropic_full_lifecycle_parallel_tools_dual_clock_resume_and_fork(
     // 6. Verify Observatory Web GUI serves cleanly and targets /v1/messages
     let ui = http_request(srv.addr, "GET", "/", None).await;
     assert_eq!(ui.status, 200);
-    assert!(ui.body.contains("Brain-in-a-Vat Observatory"));
+    assert!(ui.body.contains("vat · Control Panel") || ui.body.contains("vat control panel"));
     assert!(ui.body.contains("/v1/messages"));
 }
 
@@ -1999,7 +1999,7 @@ if __name__ == "__main__":
                 "--listen",
                 &addr.to_string(),
                 "--data-dir",
-                &dir.join(&guest_kind[..1]).to_string_lossy(),
+                &dir.join(&guest_kind[..2]).to_string_lossy(),
                 "--oracle-bin",
                 vat_bin,
                 "--guest-kind",
@@ -3001,5 +3001,310 @@ async fn e2e_antigravity_per_turn_responses_api_and_gemini_api_key() {
     );
 
     let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "vm-mg-{}-{}",
+        std::process::id(),
+        vat_core::clock::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let claude_mock = dir.join("mock_claude.py");
+    let codex_mock = dir.join("codex");
+    let agy_mock = dir.join("agy");
+    std::fs::write(&claude_mock, MOCK_GUEST_PY).unwrap();
+    std::fs::write(&codex_mock, CODEX_MOCK_GUEST_PY).unwrap();
+    std::fs::write(&agy_mock, ANTIGRAVITY_MOCK_GUEST_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for p in [&claude_mock, &codex_mock, &agy_mock] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    let db_path = dir.join("host-config.sqlite3");
+    let data_dir = dir.join("data");
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let oracle_bin = PathBuf::from(vat_bin);
+
+    let spawn_gateway = |addr: SocketAddr| {
+        Command::new(vat_bin)
+            .args([
+                "--listen",
+                &addr.to_string(),
+                "--data-dir",
+                &data_dir.to_string_lossy(),
+                "--db",
+                &db_path.to_string_lossy(),
+                "--oracle-bin",
+                &oracle_bin.to_string_lossy(),
+                "--guest-kind",
+                "claude",
+                "--guest-cmd",
+                &claude_mock.to_string_lossy(),
+                "--isolation",
+                "process",
+                "--no-otel",
+                "--parallel-settle-ms",
+                "40",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap()
+    };
+
+    let wait_ready = |addr: SocketAddr| async move {
+        for _ in 0..80 {
+            if let Ok(stream) = TcpStream::connect(addr).await {
+                drop(stream);
+                let h = http_request(addr, "GET", "/healthz", None).await;
+                if h.status == 200 {
+                    return serde_json::from_str::<Value>(&h.body).unwrap();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("multi-guest vat server failed to start");
+    };
+
+    // --- Boot #1: seed default claude profile and add codex + antigravity hot via API ---
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr1 = listener1.local_addr().unwrap();
+    drop(listener1);
+    let mut child1 = spawn_gateway(addr1);
+    let h1 = wait_ready(addr1).await;
+    assert_eq!(h1["profiles_count"], 1);
+    assert_eq!(h1["db_path"], db_path.display().to_string());
+
+    // Control panel HTML is embedded and served on GET /
+    let ui_res = http_request(addr1, "GET", "/", None).await;
+    assert_eq!(ui_res.status, 200);
+    assert!(ui_res.body.contains("<!doctype html>") || ui_res.body.contains("<!DOCTYPE html>"));
+
+    // Add Codex profile
+    let codex_create = json!({
+        "id": "codex-team",
+        "label": "Codex Team",
+        "guest_kind": "codex",
+        "enabled": true,
+        "is_default": false,
+        "guest_program": codex_mock.to_string_lossy(),
+        "driver_mode": "per-turn",
+        "model_patterns": ["gpt-*"],
+        "exposed_models": ["gpt-6.3-astra"]
+    })
+    .to_string();
+    let res_codex = http_request(addr1, "POST", "/v1/profiles", Some(&codex_create)).await;
+    assert_eq!(res_codex.status, 201, "create codex: {}", res_codex.body);
+
+    // Add Antigravity profile
+    let agy_create = json!({
+        "id": "agy-flash",
+        "label": "Antigravity Flash",
+        "guest_kind": "antigravity",
+        "enabled": true,
+        "is_default": false,
+        "guest_program": agy_mock.to_string_lossy(),
+        "driver_mode": "per-turn",
+        "model_patterns": ["gemini-*"],
+        "exposed_models": ["gemini-3.8-flash-high"]
+    })
+    .to_string();
+    let res_agy = http_request(addr1, "POST", "/v1/profiles", Some(&agy_create)).await;
+    assert_eq!(res_agy.status, 201, "create agy: {}", res_agy.body);
+
+    // Configure per-profile isolated credentials and app_meta in SQLite
+    let agy_auth = json!({
+        "mode": "api_key",
+        "label": "gemini-team-key",
+        "secret": "AIzaSyMultiGuestTestKey987654"
+    })
+    .to_string();
+    let res_agy_auth =
+        http_request(addr1, "PUT", "/v1/profiles/agy-flash/auth", Some(&agy_auth)).await;
+    assert_eq!(res_agy_auth.status, 200, "agy auth: {}", res_agy_auth.body);
+
+    let meta_put = http_request(
+        addr1,
+        "PUT",
+        "/v1/meta/deployment.cluster",
+        Some(&json!({"value": "multi-guest-e2e"}).to_string()),
+    )
+    .await;
+    assert_eq!(meta_put.status, 200);
+
+    // 1. Auto-route Claude via /v1/messages
+    let r_claude = http_request(
+        addr1,
+        "POST",
+        "/v1/messages",
+        Some(
+            &json!({
+                "model": "claude-sonnet-4-6-vat",
+                "messages": [{"role": "user", "content": "HELLO_CLAUDE"}]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_claude.status, 200, "claude failed: {}", r_claude.body);
+    assert_eq!(
+        r_claude.headers.get("x-vat-profile-id").map(String::as_str),
+        Some("claude")
+    );
+    assert_eq!(
+        r_claude.headers.get("x-vat-guest-kind").map(String::as_str),
+        Some("claude")
+    );
+
+    // 2. Auto-route Codex via /v1/responses
+    let r_codex = http_request(
+        addr1,
+        "POST",
+        "/v1/responses",
+        Some(
+            &json!({
+                "model": "gpt-6.3-astra-vat",
+                "input": "HELLO_CODEX"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_codex.status, 200, "codex failed: {}", r_codex.body);
+    assert_eq!(
+        r_codex.headers.get("x-vat-profile-id").map(String::as_str),
+        Some("codex-team")
+    );
+    assert_eq!(
+        r_codex.headers.get("x-vat-guest-kind").map(String::as_str),
+        Some("codex")
+    );
+
+    // 3. Explicit `<profile_id>/<model>` route to Antigravity + verify isolated Gemini credential
+    let r_agy = http_request(
+        addr1,
+        "POST",
+        "/v1/responses",
+        Some(
+            &json!({
+                "model": "agy-flash/gemini-3.8-flash-high-vat",
+                "input": "CHECK_AGY_ENV"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r_agy.status, 200, "agy failed: {}", r_agy.body);
+    assert_eq!(
+        r_agy.headers.get("x-vat-profile-id").map(String::as_str),
+        Some("agy-flash")
+    );
+    assert_eq!(
+        r_agy.headers.get("x-vat-guest-kind").map(String::as_str),
+        Some("antigravity")
+    );
+    let agy_json: Value = serde_json::from_str(&r_agy.body).unwrap();
+    let agy_text = agy_json["output_text"].as_str().unwrap();
+    assert!(agy_text.contains("PROVIDER=gemini"), "agy_text={agy_text}");
+    assert!(agy_text.contains("APIKEY=True"), "agy_text={agy_text}");
+
+    // Verify per-profile isolated egress proxies are all active on distinct ports with isolated allowlists
+    let vats_res = http_request(addr1, "GET", "/v1/vats", None).await;
+    assert_eq!(vats_res.status, 200);
+    let overview: Value = serde_json::from_str(&vats_res.body).unwrap();
+    let egress_map = overview["egress_by_profile"].as_object().unwrap();
+    assert!(egress_map.contains_key("claude"), "missing claude egress");
+    assert!(
+        egress_map.contains_key("codex-team"),
+        "missing codex egress"
+    );
+    assert!(egress_map.contains_key("agy-flash"), "missing agy egress");
+    let claude_hosts = egress_map["claude"]["allow_hosts"].to_string();
+    let codex_hosts = egress_map["codex-team"]["allow_hosts"].to_string();
+    let agy_hosts = egress_map["agy-flash"]["allow_hosts"].to_string();
+    assert!(
+        claude_hosts.contains("api.anthropic.com:443")
+            && !claude_hosts.contains("api.openai.com:443")
+    );
+    assert!(
+        codex_hosts.contains("api.openai.com:443")
+            && !codex_hosts.contains("api.anthropic.com:443")
+    );
+    assert!(
+        agy_hosts.contains("generativelanguage.googleapis.com:443")
+            && !agy_hosts.contains("api.openai.com:443")
+    );
+
+    let _ = child1.kill().await;
+    let _ = child1.wait().await;
+
+    // --- Boot #2: restart against same SQLite DB and verify persistence ---
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    drop(listener2);
+    let mut child2 = spawn_gateway(addr2);
+    let h2 = wait_ready(addr2).await;
+    assert_eq!(
+        h2["profiles_count"], 3,
+        "SQLite profiles must survive restart"
+    );
+
+    let meta_res = http_request(addr2, "GET", "/v1/meta", None).await;
+    let meta_json: Value = serde_json::from_str(&meta_res.body).unwrap();
+    assert_eq!(
+        meta_json["entries"]["deployment.cluster"],
+        "multi-guest-e2e"
+    );
+
+    let models_res = http_request(addr2, "GET", "/v1/models", None).await;
+    let models_json: Value = serde_json::from_str(&models_res.body).unwrap();
+    let models = models_json["data"].as_array().unwrap();
+    assert!(models.iter().any(|m| m["profile_id"] == "claude"));
+    assert!(models.iter().any(|m| m["profile_id"] == "codex-team"));
+    assert!(models.iter().any(|m| m["profile_id"] == "agy-flash"));
+
+    // Verify Antigravity credential persisted in SQLite after restart
+    let r_agy_after = http_request(
+        addr2,
+        "POST",
+        "/v1/responses",
+        Some(
+            &json!({
+                "model": "gemini-3.8-flash-high-vat",
+                "input": "CHECK_AGY_ENV"
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        r_agy_after.status, 200,
+        "agy after restart failed: {}",
+        r_agy_after.body
+    );
+    assert_eq!(
+        r_agy_after
+            .headers
+            .get("x-vat-profile-id")
+            .map(String::as_str),
+        Some("agy-flash")
+    );
+    let agy_after_json: Value = serde_json::from_str(&r_agy_after.body).unwrap();
+    assert!(
+        agy_after_json["output_text"]
+            .as_str()
+            .unwrap()
+            .contains("APIKEY=True")
+    );
+
+    let _ = child2.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }

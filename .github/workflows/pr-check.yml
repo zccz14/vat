@@ -23,6 +23,18 @@ jobs:
         run: curl -fsSL https://github.com/zccz14/sutra/releases/download/rolling/install.sh | sh
       - name: Sutra contract check
         run: PATH="$HOME/.local/bin:$PATH" sutra check
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build control panel web bundle
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

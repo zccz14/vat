@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod clock;
+pub mod config_db;
 pub mod egress;
 pub mod fs_layout;
 pub mod kvm;

@@ -13,9 +13,16 @@ use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{Mutex, RwLock};
 use uuid::Uuid;
 
-use crate::auth::{AuthStatus, ClaudeAuthStore, configure_codex_otel};
+use crate::auth::{
+    AuthMode, AuthStatus, AuthUpdate, ClaudeAuthStore, PersistedAuth, configure_codex_otel,
+    env_overrides_from_stored, seed_vat_home_from_stored, status_from_stored,
+};
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
-use crate::egress::{EgressPolicy, EgressProxy, EgressStats};
+use crate::config_db::{
+    ConfigDb, ConfigDbError, GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute,
+    default_model_for_guest, resolve_profile_for_model,
+};
+use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
     GuestKind, ToolSpec, materialize_workspace_with_options, session_file_path_for_guest,
     write_workspace_files,
@@ -144,6 +151,8 @@ pub fn resolve_proxy_model(requested: &str, suffix: &str) -> (String, String) {
 #[derive(Debug, Clone)]
 pub struct VatConfig {
     pub data_dir: PathBuf,
+    /// Optional explicit SQLite database path (defaults to `<data_dir>/default.sqlite3`).
+    pub db_path: Option<PathBuf>,
     pub oracle_bin: PathBuf,
     pub guest_kind: GuestKind,
     pub guest_program: String,
@@ -171,6 +180,7 @@ impl VatConfig {
     pub fn new(data_dir: PathBuf, oracle_bin: PathBuf, guest_program: impl Into<String>) -> Self {
         Self {
             data_dir,
+            db_path: None,
             oracle_bin,
             guest_kind: GuestKind::Auto,
             guest_program: guest_program.into(),
@@ -231,6 +241,8 @@ pub enum FinishReason {
 pub struct ChatResponse {
     pub vat_id: String,
     pub session_id: String,
+    pub profile_id: String,
+    pub guest_kind: String,
     pub route: RouteKind,
     pub model: String,
     pub finish_reason: FinishReason,
@@ -240,9 +252,20 @@ pub struct ChatResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExposedModelEntry {
+    pub id: String,
+    pub upstream_model: String,
+    pub profile_id: String,
+    pub guest_kind: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VatSummary {
     pub vat_id: String,
     pub session_id: String,
+    pub profile_id: String,
+    pub guest_kind: String,
     pub state: String,
     pub pending_oracle_calls: usize,
     pub history_len: usize,
@@ -257,6 +280,8 @@ pub struct SnapshotSummary {
     pub snapshot_id: String,
     pub source_vat_id: String,
     pub session_id: String,
+    pub profile_id: String,
+    pub guest_kind: String,
     pub prefix_hash: String,
     pub history_len: usize,
     pub created_at_ms: i64,
@@ -269,6 +294,7 @@ pub struct RuntimeOverview {
     pub virtual_fs: bool,
     pub model_suffix: String,
     pub driver_mode: DriverMode,
+    pub db_path: String,
     pub active_vats: usize,
     pub suspended_vats: usize,
     pub idle_vats: usize,
@@ -279,8 +305,12 @@ pub struct RuntimeOverview {
     pub idle_ttl_secs: u64,
     pub auth: AuthStatus,
     pub egress: Option<EgressStats>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub egress_by_profile: BTreeMap<String, EgressStats>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub otel: Option<OtelSummary>,
+    #[serde(default)]
+    pub profiles: Vec<ProfileView>,
     pub vats: Vec<VatSummary>,
     pub snapshots: Vec<SnapshotSummary>,
 }
@@ -303,6 +333,8 @@ pub enum RuntimeError {
     CapacityExceeded(usize),
     #[error("oracle error: {0}")]
     Oracle(#[from] crate::oracle::OracleError),
+    #[error("config db error: {0}")]
+    ConfigDb(#[from] ConfigDbError),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -338,6 +370,12 @@ struct PerTurnGuest {
 struct VatInstance {
     vat_id: String,
     session_id: String,
+    profile_id: String,
+    guest_kind: GuestKind,
+    guest_program: String,
+    guest_args: Vec<String>,
+    driver_mode: DriverMode,
+    egress_proxy_url: Option<String>,
     root_dir: PathBuf,
     workspace_dir: PathBuf,
     home_dir: PathBuf,
@@ -365,6 +403,8 @@ struct SnapshotRecord {
     snapshot_id: String,
     source_vat_id: String,
     session_id: String,
+    profile_id: String,
+    guest_kind: GuestKind,
     prefix_hash: PrefixHash,
     history: Vec<Message>,
     workspace_dir: PathBuf,
@@ -399,10 +439,13 @@ struct ManagerInner {
 
 pub struct VatManager {
     config: VatConfig,
+    db: Arc<ConfigDb>,
+    seeded_profile_id: String,
     effective_guest_kind: GuestKind,
     effective_driver_mode: DriverMode,
     effective_isolation: IsolationMode,
     egress_proxy: Option<EgressProxy>,
+    profile_egress: RwLock<HashMap<String, EgressProxy>>,
     otel_collector: Option<OtelCollector>,
     auth: Arc<ClaudeAuthStore>,
     oauth: Arc<OAuthManager>,
@@ -440,7 +483,53 @@ impl VatManager {
             )));
         }
 
+        let db_path = config
+            .db_path
+            .clone()
+            .unwrap_or_else(|| config.data_dir.join("default.sqlite3"));
+        let db = Arc::new(ConfigDb::open(&db_path)?);
         let auth = Arc::new(ClaudeAuthStore::open(&config.data_dir)?);
+
+        // Seed the initial default guest profile from CLI/VatConfig when the SQLite
+        // database is brand new, preserving user-managed profiles across restarts.
+        let seeded_profile_id = if db.list_profiles()?.is_empty() {
+            let id = effective_guest_kind.as_str().to_string();
+            let label = match effective_guest_kind {
+                GuestKind::Codex => "OpenAI Codex CLI",
+                GuestKind::Antigravity => "Google Antigravity CLI",
+                GuestKind::Auto | GuestKind::Claude => "Claude Code",
+            };
+            db.upsert_profile(GuestProfileInput {
+                id: id.clone(),
+                label: Some(label.to_string()),
+                guest_kind: effective_guest_kind,
+                enabled: true,
+                is_default: true,
+                guest_program: Some(config.guest_program.clone()),
+                guest_args: config.guest_args.clone(),
+                driver_mode: Some(effective_driver_mode),
+                model_patterns: Vec::new(),
+                exposed_models: Vec::new(),
+                kvm_rootfs_path: config
+                    .kvm
+                    .rootfs_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned()),
+                egress_allow: Vec::new(),
+                upstream_proxy_url: None,
+            })?;
+            // One-time import of legacy `<data_dir>/auth/claude-auth.json` if populated.
+            let legacy = auth.snapshot();
+            if legacy.mode != AuthMode::None {
+                let _ = db.set_profile_auth(&id, &legacy);
+            }
+            id
+        } else {
+            db.default_profile()?
+                .map(|p| p.id)
+                .unwrap_or_else(|| effective_guest_kind.as_str().to_string())
+        };
+
         let oauth_cfg = config.oauth.clone().unwrap_or_else(|| {
             OAuthConfig::codex_default(config.egress_policy.upstream_proxy.clone())
         });
@@ -486,10 +575,13 @@ impl VatManager {
 
         Ok(Self {
             config,
+            db,
+            seeded_profile_id,
             effective_guest_kind,
             effective_driver_mode,
             effective_isolation,
             egress_proxy,
+            profile_egress: RwLock::new(HashMap::new()),
             otel_collector,
             auth,
             oauth,
@@ -499,12 +591,220 @@ impl VatManager {
         })
     }
 
+    pub fn db(&self) -> &Arc<ConfigDb> {
+        &self.db
+    }
+
     pub fn auth(&self) -> &Arc<ClaudeAuthStore> {
         &self.auth
     }
 
     pub fn oauth(&self) -> &Arc<OAuthManager> {
         &self.oauth
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<ProfileView>, ConfigDbError> {
+        let mut views = self.db.list_profile_views()?;
+        // If legacy `self.auth` was updated directly in-process (e.g. unit/E2E helper)
+        // and the seeded default profile has no SQLite auth row yet, reflect it.
+        let legacy = self.auth.snapshot();
+        if legacy.mode != AuthMode::None {
+            for view in &mut views {
+                if view.profile.id == self.seeded_profile_id && !view.auth.configured {
+                    view.auth = status_from_stored(view.profile.guest_kind, &legacy);
+                }
+            }
+        }
+        Ok(views)
+    }
+
+    pub fn get_profile_view(&self, id: &str) -> Result<Option<ProfileView>, ConfigDbError> {
+        let Some(profile) = self.db.get_profile(id)? else {
+            return Ok(None);
+        };
+        let stored = self.effective_stored_auth(&profile);
+        let auth = status_from_stored(profile.guest_kind, &stored);
+        let effective_model_patterns = profile.effective_model_patterns();
+        let effective_exposed_models = profile.effective_exposed_models();
+        Ok(Some(ProfileView {
+            profile,
+            effective_model_patterns,
+            effective_exposed_models,
+            auth,
+        }))
+    }
+
+    pub async fn upsert_profile(
+        &self,
+        input: GuestProfileInput,
+    ) -> Result<ProfileView, ConfigDbError> {
+        let profile = self.db.upsert_profile(input)?;
+        // Drop cached per-profile egress proxy so updated allowlists / upstream
+        // proxy rules take effect immediately on the next Vat spawn.
+        self.profile_egress.write().await.remove(&profile.id);
+        let stored = self.effective_stored_auth(&profile);
+        let auth = status_from_stored(profile.guest_kind, &stored);
+        let effective_model_patterns = profile.effective_model_patterns();
+        let effective_exposed_models = profile.effective_exposed_models();
+        Ok(ProfileView {
+            profile,
+            effective_model_patterns,
+            effective_exposed_models,
+            auth,
+        })
+    }
+
+    pub async fn delete_profile(&self, id: &str) -> Result<bool, ConfigDbError> {
+        let deleted = self.db.delete_profile(id)?;
+        if deleted {
+            self.profile_egress.write().await.remove(id);
+        }
+        Ok(deleted)
+    }
+
+    pub fn default_profile(&self) -> Option<GuestProfile> {
+        self.db.default_profile().ok().flatten()
+    }
+
+    pub fn default_model(&self) -> &'static str {
+        let kind = self
+            .default_profile()
+            .map(|p| p.guest_kind)
+            .unwrap_or(self.effective_guest_kind);
+        default_model_for_guest(kind)
+    }
+
+    pub fn list_all_exposed_models(&self) -> Vec<ExposedModelEntry> {
+        let profiles = self.db.list_profiles().unwrap_or_default();
+        let mut out = Vec::new();
+        for p in profiles.into_iter().filter(|p| p.enabled) {
+            for upstream in p.effective_exposed_models() {
+                let (_, exposed) = resolve_proxy_model(&upstream, &self.config.model_suffix);
+                out.push(ExposedModelEntry {
+                    id: exposed,
+                    upstream_model: upstream,
+                    profile_id: p.id.clone(),
+                    guest_kind: p.guest_kind.as_str().to_string(),
+                    is_default: p.is_default,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn get_profile_auth_status(&self, profile_id: &str) -> Result<AuthStatus, ConfigDbError> {
+        let profile = self
+            .db
+            .get_profile(profile_id)?
+            .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))?;
+        let stored = self.effective_stored_auth(&profile);
+        Ok(status_from_stored(profile.guest_kind, &stored))
+    }
+
+    pub fn update_profile_auth(
+        &self,
+        profile_id: &str,
+        req: AuthUpdate,
+    ) -> Result<AuthStatus, ConfigDbError> {
+        let status = self.db.update_profile_auth(profile_id, req.clone())?;
+        if profile_id == self.seeded_profile_id
+            && let Ok(Some(profile)) = self.db.get_profile(profile_id)
+        {
+            let _ = self.auth.update_for(profile.guest_kind, req);
+        }
+        Ok(status)
+    }
+
+    pub fn clear_profile_auth(&self, profile_id: &str) -> Result<AuthStatus, ConfigDbError> {
+        let status = self.db.clear_profile_auth(profile_id)?;
+        if profile_id == self.seeded_profile_id
+            && let Ok(Some(profile)) = self.db.get_profile(profile_id)
+        {
+            let _ = self.auth.clear_for(profile.guest_kind);
+        }
+        Ok(status)
+    }
+
+    pub fn sync_legacy_auth_to_profile(
+        &self,
+        profile_id: Option<&str>,
+    ) -> Result<(), ConfigDbError> {
+        let target_id = match profile_id {
+            Some(id) => id.to_string(),
+            None => self
+                .default_profile()
+                .map(|p| p.id)
+                .unwrap_or_else(|| self.seeded_profile_id.clone()),
+        };
+        let snap = self.auth.snapshot();
+        self.db.set_profile_auth(&target_id, &snap)
+    }
+
+    pub fn resolve_model_route(
+        &self,
+        requested_model: &str,
+    ) -> Result<ResolvedProfileRoute, RuntimeError> {
+        let profiles = self.db.list_profiles()?;
+        resolve_profile_for_model(&profiles, requested_model, &self.config.model_suffix).ok_or_else(
+            || RuntimeError::InvalidRequest("no enabled guest profile is configured".to_string()),
+        )
+    }
+
+    fn effective_stored_auth(&self, profile: &GuestProfile) -> PersistedAuth {
+        let stored = self.db.get_profile_auth(&profile.id).unwrap_or_default();
+        if stored.mode != AuthMode::None {
+            return stored;
+        }
+        if profile.id == self.seeded_profile_id {
+            let legacy = self.auth.snapshot();
+            if legacy.mode != AuthMode::None {
+                return legacy;
+            }
+        }
+        stored
+    }
+
+    fn effective_driver_for_profile(profile: &GuestProfile) -> DriverMode {
+        if is_codex_cli(&profile.guest_program) && profile.driver_mode == DriverMode::Persistent {
+            DriverMode::PerTurn
+        } else {
+            profile.driver_mode
+        }
+    }
+
+    async fn ensure_profile_egress(
+        &self,
+        profile: &GuestProfile,
+    ) -> Result<Option<(String, EgressHandler)>, RuntimeError> {
+        if !self.config.enable_egress_proxy {
+            return Ok(None);
+        }
+        // Keep the bootstrap egress_proxy for the seeded default profile when its
+        // allowlist/upstream were not overridden in SQLite (preserves CLI/test overrides).
+        if profile.id == self.seeded_profile_id
+            && profile.egress_allow.is_empty()
+            && profile.upstream_proxy_url.is_none()
+            && let Some(proxy) = &self.egress_proxy
+        {
+            return Ok(Some((proxy.proxy_url(), proxy.handler())));
+        }
+
+        if let Some(existing) = self.profile_egress.read().await.get(&profile.id) {
+            return Ok(Some((existing.proxy_url(), existing.handler())));
+        }
+
+        let policy = profile.build_egress_policy(
+            self.config.egress_policy.upstream_proxy.clone(),
+            self.config.egress_policy.allow_private_ips,
+        )?;
+        let proxy =
+            EgressProxy::bind("127.0.0.1:0".parse().expect("valid loopback"), policy).await?;
+        let res = (proxy.proxy_url(), proxy.handler());
+        self.profile_egress
+            .write()
+            .await
+            .insert(profile.id.clone(), proxy);
+        Ok(Some(res))
     }
 
     /// Reclaims idle Vats whose inactivity exceeds `config.idle_ttl`.
@@ -616,6 +916,8 @@ impl VatManager {
             vats.push(VatSummary {
                 vat_id: vat.vat_id.clone(),
                 session_id: vat.session_id.clone(),
+                profile_id: vat.profile_id.clone(),
+                guest_kind: vat.guest_kind.as_str().to_string(),
                 state: vat.state.label().to_string(),
                 pending_oracle_calls: pending,
                 history_len: vat.history.len(),
@@ -635,6 +937,8 @@ impl VatManager {
                 snapshot_id: s.snapshot_id.clone(),
                 source_vat_id: s.source_vat_id.clone(),
                 session_id: s.session_id.clone(),
+                profile_id: s.profile_id.clone(),
+                guest_kind: s.guest_kind.as_str().to_string(),
                 prefix_hash: s.prefix_hash.as_str().to_string(),
                 history_len: s.history.len(),
                 created_at_ms: s.created_at_ms,
@@ -642,12 +946,74 @@ impl VatManager {
             .collect();
         snapshots.sort_by_key(|s| s.created_at_ms);
 
+        let profiles = self.list_profiles().unwrap_or_default();
+        let default_view = profiles
+            .iter()
+            .find(|p| p.profile.enabled && p.profile.is_default)
+            .or_else(|| profiles.first());
+        let default_kind = default_view
+            .map(|p| p.profile.guest_kind)
+            .unwrap_or(self.effective_guest_kind);
+        let default_driver = default_view
+            .map(|p| Self::effective_driver_for_profile(&p.profile))
+            .unwrap_or(self.effective_driver_mode);
+        let default_auth = default_view
+            .map(|p| p.auth.clone())
+            .unwrap_or_else(|| self.auth.status_for(self.effective_guest_kind));
+
+        let mut egress_by_profile = BTreeMap::new();
+        if let Some(proxy) = &self.egress_proxy {
+            egress_by_profile.insert(self.seeded_profile_id.clone(), proxy.stats());
+        }
+        for (pid, proxy) in self.profile_egress.read().await.iter() {
+            egress_by_profile.insert(pid.clone(), proxy.stats());
+        }
+        let egress = if egress_by_profile.is_empty() {
+            None
+        } else {
+            let mut total_allowed = 0u64;
+            let mut total_denied = 0u64;
+            let mut total_forwarded = 0u64;
+            let mut hosts: Vec<String> = Vec::new();
+            let mut allow_private_ips = false;
+            let mut upstream_proxy = None;
+            for st in egress_by_profile.values() {
+                total_allowed += st.allowed_connections;
+                total_denied += st.denied_connections;
+                total_forwarded += st.upstream_forwarded_connections;
+                allow_private_ips |= st.allow_private_ips;
+                for h in &st.allow_hosts {
+                    if !hosts.contains(h) {
+                        hosts.push(h.clone());
+                    }
+                }
+                if upstream_proxy.is_none() {
+                    upstream_proxy = st.upstream_proxy.clone();
+                }
+            }
+            hosts.sort();
+            Some(EgressStats {
+                listen_addr: self
+                    .egress_proxy
+                    .as_ref()
+                    .map(|p| p.local_addr().to_string())
+                    .unwrap_or_default(),
+                allowed_connections: total_allowed,
+                denied_connections: total_denied,
+                upstream_forwarded_connections: total_forwarded,
+                upstream_proxy,
+                allow_hosts: hosts,
+                allow_private_ips,
+            })
+        };
+
         RuntimeOverview {
-            guest_kind: self.effective_guest_kind.as_str().to_string(),
+            guest_kind: default_kind.as_str().to_string(),
             isolation_mode: self.effective_isolation.as_str().to_string(),
             virtual_fs: self.config.kvm.virtual_fs,
             model_suffix: self.config.model_suffix.clone(),
-            driver_mode: self.effective_driver_mode,
+            driver_mode: default_driver,
+            db_path: self.db.path().to_string_lossy().into_owned(),
             active_vats: vats.len(),
             suspended_vats,
             idle_vats,
@@ -656,15 +1022,18 @@ impl VatManager {
             reaped_vats: self.inner.reaped_vats.load(Ordering::Relaxed),
             max_vats: self.config.max_vats,
             idle_ttl_secs: self.config.idle_ttl.as_secs(),
-            auth: self.auth.status_for(self.effective_guest_kind),
-            egress: self.egress_stats(),
+            auth: default_auth,
+            egress,
+            egress_by_profile,
             otel: self.otel_summary(),
+            profiles,
             vats,
             snapshots,
         }
     }
 
-    /// Executes a stateless Anthropic Messages request through the Brain-in-a-Vat runtime.
+    /// Executes a stateless Messages/Responses request through the Brain-in-a-Vat runtime,
+    /// routing automatically to the matching enabled `GuestProfile` from the host SQLite DB.
     pub async fn execute(&self, req: ChatRequest) -> Result<ChatResponse, RuntimeError> {
         if req.messages.is_empty() {
             return Err(RuntimeError::InvalidRequest(
@@ -672,10 +1041,12 @@ impl VatManager {
             ));
         }
 
+        let resolved = self.resolve_model_route(&req.model)?;
+        let scoped_sys = scoped_system_prompt(&resolved.profile.id, &req.system_prompt);
         let tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
         let decision = {
             let router = self.inner.router.read().await;
-            router.route(&req.system_prompt, &tool_names, &req.messages)
+            router.route(&scoped_sys, &tool_names, &req.messages)
         };
 
         match decision {
@@ -683,30 +1054,41 @@ impl VatManager {
                 vat_id,
                 delta_start,
             } => {
-                self.handle_wake_suspended(&vat_id, &req, &tool_names, delta_start)
+                self.handle_wake_suspended(&vat_id, &resolved, &req, &tool_names, delta_start)
                     .await
             }
             RouteDecision::ResumeIdle {
                 vat_id,
                 delta_start,
             } => {
-                self.handle_resume_idle(&vat_id, &req, &tool_names, delta_start)
+                self.handle_resume_idle(&vat_id, &resolved, &req, &tool_names, delta_start)
                     .await
             }
             RouteDecision::ForkSnapshot {
                 snapshot_id,
                 delta_start,
             } => {
-                self.handle_fork_snapshot(&snapshot_id, &req, &tool_names, delta_start)
+                self.handle_fork_snapshot(
+                    &snapshot_id,
+                    &resolved,
+                    &scoped_sys,
+                    &req,
+                    &tool_names,
+                    delta_start,
+                )
+                .await
+            }
+            RouteDecision::ColdReplay => {
+                self.handle_cold_replay(&resolved, &scoped_sys, &req, &tool_names)
                     .await
             }
-            RouteDecision::ColdReplay => self.handle_cold_replay(&req, &tool_names).await,
         }
     }
 
     async fn handle_wake_suspended(
         &self,
         vat_id: &str,
+        resolved: &ResolvedProfileRoute,
         req: &ChatRequest,
         tool_names: &[String],
         delta_start: usize,
@@ -773,13 +1155,20 @@ impl VatManager {
         }
 
         let outcome = self.await_turn_outcome(&mut vat).await?;
-        self.finalize_turn(&mut vat, req, tool_names, RouteKind::WakeSuspended, outcome)
-            .await
+        self.finalize_turn(
+            &mut vat,
+            &resolved.exposed_model,
+            tool_names,
+            RouteKind::WakeSuspended,
+            outcome,
+        )
+        .await
     }
 
     async fn handle_resume_idle(
         &self,
         vat_id: &str,
+        resolved: &ResolvedProfileRoute,
         req: &ChatRequest,
         tool_names: &[String],
         delta_start: usize,
@@ -813,17 +1202,25 @@ impl VatManager {
         vat.history = req.messages.clone();
 
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
-        self.dispatch_prompt(&mut vat, &req.model, &prompt, true)
+        self.dispatch_prompt(&mut vat, &resolved.upstream_model, &prompt, true)
             .await?;
 
         let outcome = self.await_turn_outcome(&mut vat).await?;
-        self.finalize_turn(&mut vat, req, tool_names, RouteKind::ResumeIdle, outcome)
-            .await
+        self.finalize_turn(
+            &mut vat,
+            &resolved.exposed_model,
+            tool_names,
+            RouteKind::ResumeIdle,
+            outcome,
+        )
+        .await
     }
 
     async fn handle_fork_snapshot(
         &self,
         snapshot_id: &str,
+        resolved: &ResolvedProfileRoute,
+        scoped_sys: &str,
         req: &ChatRequest,
         tool_names: &[String],
         delta_start: usize,
@@ -848,32 +1245,25 @@ impl VatManager {
             self.compute_vat_paths(&root_dir);
         std::fs::create_dir_all(&tmp_dir)?;
 
+        let profile = &resolved.profile;
+        let guest_kind = profile.guest_kind;
         copy_dir_recursive(&snap_ws, &workspace_dir)?;
         copy_dir_recursive(&snap_home, &home_dir)?;
-        self.auth
-            .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
-        if self.effective_guest_kind == GuestKind::Codex
+        let stored_auth = self.effective_stored_auth(profile);
+        seed_vat_home_from_stored(guest_kind, &stored_auth, &home_dir, &guest_ws)?;
+        if guest_kind == GuestKind::Codex
             && let Some(ep) = self.guest_otel_endpoint()
         {
             configure_codex_otel(&home_dir, &ep, &vat_id)?;
         }
 
-        // Map native session transcript path (Claude project slug or Codex rollout file).
-        let new_session_file = session_file_path_for_guest(
-            self.effective_guest_kind,
-            &home_dir,
-            &guest_ws,
-            &snap_session_id,
-        );
+        // Map native session transcript path (Claude project slug, Codex rollout, or Antigravity log).
+        let new_session_file =
+            session_file_path_for_guest(guest_kind, &home_dir, &guest_ws, &snap_session_id);
         let guest_session_file = if let Ok(rel) = new_session_file.strip_prefix(&home_dir) {
             guest_home.join(rel)
         } else {
-            session_file_path_for_guest(
-                self.effective_guest_kind,
-                &guest_home,
-                &guest_ws,
-                &snap_session_id,
-            )
+            session_file_path_for_guest(guest_kind, &guest_home, &guest_ws, &snap_session_id)
         };
         if snap_session_file.exists() && snap_session_file != new_session_file {
             if let Some(parent) = new_session_file.parent() {
@@ -886,6 +1276,7 @@ impl VatManager {
             .create_vat_instance(
                 vat_id.clone(),
                 snap_session_id,
+                profile,
                 root_dir,
                 workspace_dir,
                 home_dir,
@@ -894,7 +1285,7 @@ impl VatManager {
                 guest_home,
                 guest_tmp,
                 guest_session_file,
-                &req.system_prompt,
+                scoped_sys,
                 req.messages.clone(),
             )
             .await?;
@@ -910,13 +1301,13 @@ impl VatManager {
 
         let mut locked = vat_arc.lock().await;
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
-        self.dispatch_prompt(&mut locked, &req.model, &prompt, true)
+        self.dispatch_prompt(&mut locked, &resolved.upstream_model, &prompt, true)
             .await?;
 
         let outcome = self.await_turn_outcome(&mut locked).await?;
         self.finalize_turn(
             &mut locked,
-            req,
+            &resolved.exposed_model,
             tool_names,
             RouteKind::ForkSnapshot,
             outcome,
@@ -926,6 +1317,8 @@ impl VatManager {
 
     async fn handle_cold_replay(
         &self,
+        resolved: &ResolvedProfileRoute,
+        scoped_sys: &str,
         req: &ChatRequest,
         tool_names: &[String],
     ) -> Result<ChatResponse, RuntimeError> {
@@ -935,12 +1328,14 @@ impl VatManager {
         let root_dir = self.config.data_dir.join("vats").join(&vat_id);
         let (workspace_dir, home_dir, tmp_dir, guest_ws, guest_home, guest_tmp) =
             self.compute_vat_paths(&root_dir);
+        let profile = &resolved.profile;
+        let guest_kind = profile.guest_kind;
         std::fs::create_dir_all(&workspace_dir)?;
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
-        self.auth
-            .seed_vat_home_for(self.effective_guest_kind, &home_dir, &guest_ws)?;
-        if self.effective_guest_kind == GuestKind::Codex
+        let stored_auth = self.effective_stored_auth(profile);
+        seed_vat_home_from_stored(guest_kind, &stored_auth, &home_dir, &guest_ws)?;
+        if guest_kind == GuestKind::Codex
             && let Some(ep) = self.guest_otel_endpoint()
         {
             configure_codex_otel(&home_dir, &ep, &vat_id)?;
@@ -948,7 +1343,7 @@ impl VatManager {
 
         // Materialize downstream system prompt and tools over the workspace filesystem (SOUL #4).
         let files = materialize_workspace_with_options(
-            self.effective_guest_kind,
+            guest_kind,
             &req.system_prompt,
             &req.tools,
             "vat-oracle",
@@ -956,21 +1351,12 @@ impl VatManager {
         );
         write_workspace_files(&workspace_dir, &files)?;
 
-        let session_file = session_file_path_for_guest(
-            self.effective_guest_kind,
-            &home_dir,
-            &guest_ws,
-            &session_id,
-        );
+        let session_file =
+            session_file_path_for_guest(guest_kind, &home_dir, &guest_ws, &session_id);
         let guest_session_file = if let Ok(rel) = session_file.strip_prefix(&home_dir) {
             guest_home.join(rel)
         } else {
-            session_file_path_for_guest(
-                self.effective_guest_kind,
-                &guest_home,
-                &guest_ws,
-                &session_id,
-            )
+            session_file_path_for_guest(guest_kind, &guest_home, &guest_ws, &session_id)
         };
 
         // If the request includes prior turns, synthesize a native `.jsonl`
@@ -987,7 +1373,7 @@ impl VatManager {
 
         if !prior_history.is_empty() {
             materialize_session_for_guest(
-                self.effective_guest_kind,
+                guest_kind,
                 &session_file,
                 &session_id,
                 &guest_ws,
@@ -999,6 +1385,7 @@ impl VatManager {
             .create_vat_instance(
                 vat_id.clone(),
                 session_id,
+                profile,
                 root_dir,
                 workspace_dir,
                 home_dir,
@@ -1007,7 +1394,7 @@ impl VatManager {
                 guest_home,
                 guest_tmp,
                 guest_session_file,
-                &req.system_prompt,
+                scoped_sys,
                 req.messages.clone(),
             )
             .await?;
@@ -1021,21 +1408,31 @@ impl VatManager {
             .insert(vat_id.clone(), Arc::clone(&vat_arc));
 
         let mut locked = vat_arc.lock().await;
-        let (prompt, should_resume) =
-            if self.effective_guest_kind == GuestKind::Antigravity && has_prior_history {
-                (
-                    format_antigravity_cold_replay_prompt(prior_history, delta_slice),
-                    false,
-                )
-            } else {
-                (format_delta_prompt(delta_slice), has_prior_history)
-            };
-        self.dispatch_prompt(&mut locked, &req.model, &prompt, should_resume)
-            .await?;
+        let (prompt, should_resume) = if guest_kind == GuestKind::Antigravity && has_prior_history {
+            (
+                format_antigravity_cold_replay_prompt(prior_history, delta_slice),
+                false,
+            )
+        } else {
+            (format_delta_prompt(delta_slice), has_prior_history)
+        };
+        self.dispatch_prompt(
+            &mut locked,
+            &resolved.upstream_model,
+            &prompt,
+            should_resume,
+        )
+        .await?;
 
         let outcome = self.await_turn_outcome(&mut locked).await?;
-        self.finalize_turn(&mut locked, req, tool_names, RouteKind::ColdReplay, outcome)
-            .await
+        self.finalize_turn(
+            &mut locked,
+            &resolved.exposed_model,
+            tool_names,
+            RouteKind::ColdReplay,
+            outcome,
+        )
+        .await
     }
 
     fn compute_vat_paths(
@@ -1068,6 +1465,7 @@ impl VatManager {
         &self,
         vat_id: String,
         session_id: String,
+        profile: &GuestProfile,
         root_dir: PathBuf,
         workspace_dir: PathBuf,
         home_dir: PathBuf,
@@ -1080,17 +1478,23 @@ impl VatManager {
         history: Vec<Message>,
     ) -> Result<VatInstance, RuntimeError> {
         let oracle = OracleBroker::new();
+        let egress_pair = self.ensure_profile_egress(profile).await?;
+        let egress_proxy_url = egress_pair.as_ref().map(|(url, _)| url.clone());
+        let egress_handler = egress_pair.map(|(_, h)| h);
 
         let (oracle_server, kvm) = if self.effective_isolation == IsolationMode::LinuxKvm {
             let run_dir = root_dir.join("run");
             let share_dir = root_dir.join("share");
-            let egress_handler = self.egress_proxy.as_ref().map(EgressProxy::handler);
             let otel_handler = self.otel_collector.as_ref().map(OtelCollector::handler);
+            let mut kvm_cfg = self.config.kvm.clone();
+            if let Some(rootfs) = &profile.kvm_rootfs_path {
+                kvm_cfg.rootfs_path = Some(PathBuf::from(rootfs));
+            }
             let vm = KvmInstance::boot(
                 &vat_id,
                 &run_dir,
                 &share_dir,
-                &self.config.kvm,
+                &kvm_cfg,
                 oracle.clone(),
                 egress_handler,
                 otel_handler,
@@ -1105,15 +1509,22 @@ impl VatManager {
             (Some(server), None)
         };
 
+        let driver_mode = Self::effective_driver_for_profile(profile);
         let cursor = TranscriptCursor::new_for_guest(
             session_file.clone(),
-            self.effective_guest_kind,
+            profile.guest_kind,
             Some(home_dir.clone()),
             Some(session_id.clone()),
         );
         Ok(VatInstance {
             vat_id,
             session_id,
+            profile_id: profile.id.clone(),
+            guest_kind: profile.guest_kind,
+            guest_program: profile.guest_program.clone(),
+            guest_args: profile.guest_args.clone(),
+            driver_mode,
+            egress_proxy_url,
             root_dir,
             workspace_dir,
             home_dir,
@@ -1152,10 +1563,10 @@ impl VatManager {
             return self.dispatch_prompt_kvm(vat, model, prompt, resume).await;
         }
 
-        let capture_stdout = self.effective_guest_kind == GuestKind::Antigravity
-            && is_antigravity_cli(&self.config.guest_program);
+        let capture_stdout =
+            vat.guest_kind == GuestKind::Antigravity && is_antigravity_cli(&vat.guest_program);
 
-        match self.effective_driver_mode {
+        match vat.driver_mode {
             DriverMode::Persistent => {
                 if vat.persistent.is_none() {
                     let stdout_stdio = open_guest_stdout_stdio(capture_stdout, &vat.session_file)?;
@@ -1176,7 +1587,7 @@ impl VatManager {
                 }
 
                 let persistent = vat.persistent.as_mut().expect("persistent guest spawned");
-                let line = format_persistent_user_line(self.effective_guest_kind, prompt);
+                let line = format_persistent_user_line(vat.guest_kind, prompt);
                 persistent.stdin.write_all(line.as_bytes()).await?;
                 persistent.stdin.write_all(b"\n").await?;
                 persistent.stdin.flush().await?;
@@ -1207,9 +1618,9 @@ impl VatManager {
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
-        let is_real_cli = is_claude_cli(&self.config.guest_program)
-            || is_codex_cli(&self.config.guest_program)
-            || is_antigravity_cli(&self.config.guest_program);
+        let is_real_cli = is_claude_cli(&vat.guest_program)
+            || is_codex_cli(&vat.guest_program)
+            || is_antigravity_cli(&vat.guest_program);
         let mut guest_env = BTreeMap::new();
         guest_env.insert(
             "HOME".to_string(),
@@ -1225,7 +1636,7 @@ impl VatManager {
             "PATH".to_string(),
             "/usr/local/bin:/usr/bin:/bin".to_string(),
         );
-        if self.effective_guest_kind == GuestKind::Codex {
+        if vat.guest_kind == GuestKind::Codex {
             guest_env.insert(
                 "CODEX_SQLITE_HOME".to_string(),
                 GUEST_CODEX_SQLITE_HOME.to_string(),
@@ -1250,8 +1661,9 @@ impl VatManager {
             );
             guest_env.insert(
                 "VAT_GUEST_KIND".to_string(),
-                self.effective_guest_kind.as_str().to_string(),
+                vat.guest_kind.as_str().to_string(),
             );
+            guest_env.insert("VAT_PROFILE_ID".to_string(), vat.profile_id.clone());
             guest_env.insert("VAT_ID".to_string(), vat.vat_id.clone());
             guest_env.insert("VAT_SESSION_ID".to_string(), vat.session_id.clone());
             guest_env.insert(
@@ -1263,17 +1675,17 @@ impl VatManager {
                 vat.guest_workspace_dir.to_string_lossy().into_owned(),
             );
         }
-        if is_claude_cli(&self.config.guest_program) {
+        if is_claude_cli(&vat.guest_program) {
             guest_env.insert("DISABLE_AUTOUPDATER".to_string(), "1".to_string());
             guest_env.insert(
                 "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_string(),
                 "1".to_string(),
             );
         }
-        if is_codex_cli(&self.config.guest_program) {
+        if is_codex_cli(&vat.guest_program) {
             guest_env.insert("CODEX_DISABLE_UPDATE_CHECK".to_string(), "1".to_string());
         }
-        if is_antigravity_cli(&self.config.guest_program) {
+        if is_antigravity_cli(&vat.guest_program) {
             guest_env.insert(
                 "SSH_CONNECTION".to_string(),
                 "127.0.0.1 1 127.0.0.1 22".to_string(),
@@ -1286,7 +1698,7 @@ impl VatManager {
             if !is_real_cli {
                 guest_env.insert("VAT_OTEL_ENDPOINT".to_string(), ep.clone());
             }
-            if self.effective_guest_kind == GuestKind::Claude {
+            if vat.guest_kind == GuestKind::Claude {
                 guest_env.insert("CLAUDE_CODE_ENABLE_TELEMETRY".to_string(), "1".to_string());
                 guest_env.insert("OTEL_METRICS_EXPORTER".to_string(), "otlp".to_string());
                 guest_env.insert("OTEL_LOGS_EXPORTER".to_string(), "otlp".to_string());
@@ -1306,7 +1718,8 @@ impl VatManager {
                 guest_env.insert("OTEL_LOGS_EXPORT_INTERVAL".to_string(), "2000".to_string());
             }
         }
-        for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
+        let stored_auth = self.stored_auth_for_profile_id(&vat.profile_id);
+        for (k, v) in env_overrides_from_stored(vat.guest_kind, &stored_auth) {
             guest_env.insert(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -1317,10 +1730,10 @@ impl VatManager {
 
         let build_args = |per_turn_prompt: Option<&str>| {
             build_guest_args_for(
-                self.effective_guest_kind,
-                &self.config.guest_program,
-                &self.config.guest_args,
-                self.effective_driver_mode,
+                vat.guest_kind,
+                &vat.guest_program,
+                &vat.guest_args,
+                vat.driver_mode,
                 &vat.session_id,
                 model,
                 resume,
@@ -1329,37 +1742,43 @@ impl VatManager {
         };
 
         let cwd = vat.guest_workspace_dir.to_string_lossy().into_owned();
-        let stdout_path = if self.effective_guest_kind == GuestKind::Antigravity
-            && is_antigravity_cli(&self.config.guest_program)
-        {
-            Some(vat.guest_session_file.to_string_lossy().into_owned())
+        let stdout_path =
+            if vat.guest_kind == GuestKind::Antigravity && is_antigravity_cli(&vat.guest_program) {
+                Some(vat.guest_session_file.to_string_lossy().into_owned())
+            } else {
+                None
+            };
+        let guest_program = vat.guest_program.clone();
+        let guest_kind = vat.guest_kind;
+        let driver_mode = vat.driver_mode;
+        let persistent_args =
+            if driver_mode == DriverMode::Persistent && !vat.kvm_persistent_started {
+                Some(build_args(None))
+            } else {
+                None
+            };
+        let per_turn_args = if driver_mode == DriverMode::PerTurn {
+            Some(build_args(Some(prompt)))
         } else {
             None
         };
         let kvm = vat.kvm.as_mut().expect("kvm instance present");
 
-        match self.effective_driver_mode {
+        match driver_mode {
             DriverMode::Persistent => {
-                if !vat.kvm_persistent_started {
-                    kvm.spawn_guest(
-                        self.config.guest_program.clone(),
-                        build_args(None),
-                        cwd,
-                        guest_env,
-                        true,
-                        stdout_path,
-                    )
-                    .await?;
+                if let Some(args) = persistent_args {
+                    kvm.spawn_guest(guest_program, args, cwd, guest_env, true, stdout_path)
+                        .await?;
                     vat.kvm_persistent_started = true;
                 }
-                let line = format_persistent_user_line(self.effective_guest_kind, prompt);
+                let line = format_persistent_user_line(guest_kind, prompt);
                 kvm.write_stdin_line(line).await?;
                 Ok(())
             }
             DriverMode::PerTurn => {
                 kvm.spawn_guest(
-                    self.config.guest_program.clone(),
-                    build_args(Some(prompt)),
+                    guest_program,
+                    per_turn_args.expect("per-turn args"),
                     cwd,
                     guest_env,
                     false,
@@ -1371,6 +1790,20 @@ impl VatManager {
         }
     }
 
+    fn stored_auth_for_profile_id(&self, profile_id: &str) -> PersistedAuth {
+        let stored = self.db.get_profile_auth(profile_id).unwrap_or_default();
+        if stored.mode != AuthMode::None {
+            return stored;
+        }
+        if profile_id == self.seeded_profile_id {
+            let legacy = self.auth.snapshot();
+            if legacy.mode != AuthMode::None {
+                return legacy;
+            }
+        }
+        stored
+    }
+
     fn build_guest_command(
         &self,
         vat: &VatInstance,
@@ -1379,10 +1812,10 @@ impl VatManager {
         per_turn_prompt: Option<&str>,
     ) -> Command {
         let guest_args = build_guest_args_for(
-            self.effective_guest_kind,
-            &self.config.guest_program,
-            &self.config.guest_args,
-            self.effective_driver_mode,
+            vat.guest_kind,
+            &vat.guest_program,
+            &vat.guest_args,
+            vat.driver_mode,
             &vat.session_id,
             model,
             resume,
@@ -1400,12 +1833,12 @@ impl VatManager {
                     "--mount-proc",
                     "--",
                 ]);
-                c.arg(&self.config.guest_program);
+                c.arg(&vat.guest_program);
                 c.args(&guest_args);
                 c
             }
             IsolationMode::Process | IsolationMode::Auto | IsolationMode::LinuxKvm => {
-                let mut c = Command::new(&self.config.guest_program);
+                let mut c = Command::new(&vat.guest_program);
                 c.args(&guest_args);
                 c
             }
@@ -1417,9 +1850,9 @@ impl VatManager {
             oracle_bin_dir.display()
         );
 
-        let is_real_cli = is_claude_cli(&self.config.guest_program)
-            || is_codex_cli(&self.config.guest_program)
-            || is_antigravity_cli(&self.config.guest_program);
+        let is_real_cli = is_claude_cli(&vat.guest_program)
+            || is_codex_cli(&vat.guest_program)
+            || is_antigravity_cli(&vat.guest_program);
         cmd.env_clear()
             .current_dir(&vat.workspace_dir)
             .env("HOME", &vat.home_dir)
@@ -1429,7 +1862,8 @@ impl VatManager {
             .env("PATH", scoped_path)
             .kill_on_drop(true);
         if !is_real_cli {
-            cmd.env("VAT_GUEST_KIND", self.effective_guest_kind.as_str())
+            cmd.env("VAT_GUEST_KIND", vat.guest_kind.as_str())
+                .env("VAT_PROFILE_ID", &vat.profile_id)
                 .env("VAT_ID", &vat.vat_id)
                 .env("VAT_SESSION_ID", &vat.session_id)
                 .env("VAT_SESSION_FILE", &vat.session_file)
@@ -1440,27 +1874,27 @@ impl VatManager {
             cmd.env("VAT_ORACLE_SOCKET", server.socket_path());
         }
 
-        if let Some(proxy_url) = self.egress_proxy_url() {
+        if let Some(proxy_url) = vat.egress_proxy_url.as_deref() {
             let no_proxy = if self.otel_collector.is_some() {
                 "127.0.0.1,localhost"
             } else {
                 ""
             };
-            cmd.env("HTTP_PROXY", &proxy_url)
-                .env("HTTPS_PROXY", &proxy_url)
-                .env("ALL_PROXY", &proxy_url)
+            cmd.env("HTTP_PROXY", proxy_url)
+                .env("HTTPS_PROXY", proxy_url)
+                .env("ALL_PROXY", proxy_url)
                 .env("NO_PROXY", no_proxy)
                 .env("no_proxy", no_proxy);
         }
 
-        if is_claude_cli(&self.config.guest_program) {
+        if is_claude_cli(&vat.guest_program) {
             cmd.env("DISABLE_AUTOUPDATER", "1")
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
-        if is_codex_cli(&self.config.guest_program) {
+        if is_codex_cli(&vat.guest_program) {
             cmd.env("CODEX_DISABLE_UPDATE_CHECK", "1");
         }
-        if is_antigravity_cli(&self.config.guest_program) {
+        if is_antigravity_cli(&vat.guest_program) {
             cmd.env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
                 .env("SSH_CLIENT", "127.0.0.1 1 22")
                 .env("SSH_TTY", "/dev/pts/0")
@@ -1470,7 +1904,7 @@ impl VatManager {
             if !is_real_cli {
                 cmd.env("VAT_OTEL_ENDPOINT", &ep);
             }
-            if self.effective_guest_kind == GuestKind::Claude {
+            if vat.guest_kind == GuestKind::Claude {
                 cmd.env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
                     .env("OTEL_METRICS_EXPORTER", "otlp")
                     .env("OTEL_LOGS_EXPORTER", "otlp")
@@ -1484,7 +1918,8 @@ impl VatManager {
                     .env("OTEL_LOGS_EXPORT_INTERVAL", "2000");
             }
         }
-        for (k, v) in self.auth.env_overrides_for(self.effective_guest_kind) {
+        let stored_auth = self.stored_auth_for_profile_id(&vat.profile_id);
+        for (k, v) in env_overrides_from_stored(vat.guest_kind, &stored_auth) {
             cmd.env(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -1596,7 +2031,7 @@ impl VatManager {
     async fn finalize_turn(
         &self,
         vat: &mut VatInstance,
-        req: &ChatRequest,
+        exposed_model: &str,
         tool_names: &[String],
         route: RouteKind,
         outcome: TurnOutcome,
@@ -1648,8 +2083,10 @@ impl VatManager {
                 Ok(ChatResponse {
                     vat_id: vat.vat_id.clone(),
                     session_id: vat.session_id.clone(),
+                    profile_id: vat.profile_id.clone(),
+                    guest_kind: vat.guest_kind.as_str().to_string(),
                     route,
-                    model: self.format_exposed_model(&req.model),
+                    model: exposed_model.to_string(),
                     finish_reason: FinishReason::ToolCalls,
                     content: String::new(),
                     tool_calls,
@@ -1694,6 +2131,8 @@ impl VatManager {
                         snapshot_id: snapshot_id.clone(),
                         source_vat_id: vat.vat_id.clone(),
                         session_id: vat.session_id.clone(),
+                        profile_id: vat.profile_id.clone(),
+                        guest_kind: vat.guest_kind,
                         prefix_hash: prefix.clone(),
                         history: vat.history.clone(),
                         workspace_dir: snap_ws,
@@ -1712,8 +2151,10 @@ impl VatManager {
                 Ok(ChatResponse {
                     vat_id: vat.vat_id.clone(),
                     session_id: vat.session_id.clone(),
+                    profile_id: vat.profile_id.clone(),
+                    guest_kind: vat.guest_kind.as_str().to_string(),
                     route,
-                    model: self.format_exposed_model(&req.model),
+                    model: exposed_model.to_string(),
                     finish_reason: FinishReason::Stop,
                     content: text,
                     tool_calls: Vec::new(),
@@ -1722,6 +2163,10 @@ impl VatManager {
             }
         }
     }
+}
+
+fn scoped_system_prompt(profile_id: &str, system_prompt: &str) -> String {
+    format!("__vat_profile__:{profile_id}\n{system_prompt}")
 }
 
 fn format_delta_prompt(delta: &[Message]) -> String {

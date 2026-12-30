@@ -1,5 +1,7 @@
 /target
 /.worktrees
+/web/node_modules
+/web/dist
 .DS_Store
 *.db
 *.db-shm
