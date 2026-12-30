@@ -114,6 +114,29 @@
   - 三个端点均返回 `x-vat-route` / `x-vat-id` / `x-vat-session-id` / `x-vat-profile-id` / `x-vat-guest-kind` 响应头，且任何跨协议调用均返回 `400` 明确拒绝（`vat` 不承担协议转换职责）。
   - SQLite `app_meta`（`gateway.api_key` / `gateway.admin_key`）或 `--api-key` / `--admin-key`：对推理端点强制常量时间 `x-api-key` / `Authorization: Bearer` / `x-goog-api-key` 校验，与控制面管理密钥分离。
 
+## 架构权衡：为什么刻意只将 Linux KVM 作为一等虚拟化方案？
+
+`vat` **刻意不为 macOS 或 Windows 维护一等虚拟化后端**，而是将 **Linux KVM（`--isolation linux-kvm`）** 定为唯一的生产级强隔离运行时（`linux-userns` 与 `process` 仅作无 KVM 环境下的降级、本地开发与测试用途）。这是一项基于底层边界能力与产品形态的主动工程取舍：
+
+### 1. 底层边界能力对比
+
+「缸中之脑」要求在不修改官方 CLI 的前提下，同时把**网络、硬件指纹、时钟、文件系统**四道边界锁死在 Hypervisor 层，横向对比如下：
+
+| 底层边界能力 | **Linux KVM + QEMU（一等支持）** | macOS (`Virtualization.framework` / HVF) | Windows (Hyper-V / WHPX) | Linux 容器 (`userns` / Docker) |
+| :--- | :--- | :--- | :--- | :--- |
+| **真零网卡 (`-nic none`) + `AF_VSOCK` 多通道** | 原生完整（内核 `vhost-vsock`，按 `peer_cid` 硬件鉴权） | 高层框架封装受限，难以做无盘微虚拟机精细通道编排 | 体系偏重，缺乏轻量无盘 MicroVM 编排生态 | 仅软件 `netns` 隔离，共享宿主机协议栈实现 |
+| **硬件级 SMBIOS / UUID 去特征化** | 原生支持（`-uuid` + `-smbios type=1/2/3` + PID 1 `/etc/machine-id`） | **不支持**（封闭框架不暴露自定义 DMI/SMBIOS） | 定制链路重且不统一 | **不支持**（共享宿主机内核与 DMI/硬件信息） |
+| **硬件级时间冻结 (`kvmclock` + QMP `stop`/`cont`)** | 原生精准冻结，挂起期间客机单调时钟不漂移 | 无 QMP 级轻量秒级冻结与时钟同步控制 | 不适配微虚拟机高频挂起/唤醒 | 仅 `SIGSTOP` 冻结进程，单调时钟仍持续前进 |
+| **细粒度共享工作区与透明 VFS** | 原生 `virtiofsd --cache never` + 客机 `/dev/fuse` 透明 VFS | VirtioFS 可用但受框架权限与挂载策略约束 | 缺乏轻量原生 `virtiofsd` 生态 | 共享宿主机内核与 VFS 边界 |
+| **宿主机通用性与长期成本** | **最低**（任意 x86/ARM Linux 物理机、低功耗 N100 小主机或 Nested KVM 云主机） | 绑定苹果硬件，难以云端低成本横向部署 | 内存占用与系统授权成本高 | 最低，但无硬件级隔离边界 |
+
+### 2. 产品形态决定 Linux 部署门槛完全可接受
+
+- **服务端 API 定位，而非桌面客户端**：`vat` 对外交付的是**标准无状态 HTTP API**（`/v1/messages`、`/v1/responses`、`/v1beta/models/*`）与 Web 控制面板，下游 IDE、Agent 框架或业务服务通过网络远程调用即可，不需要、也不鼓励装在开发者的日常 macOS/Windows 笔记本上。
+- **对宿主机算力与机房位置无强绑定**：真正决定出口 IP、国家、时区与 Locale 的是每个 Profile 配置的上游网络代理；`vat` 本身是轻量 Rust 服务，跑在任意低成本 Linux 物理小主机（如 x86 N100）或支持 Nested KVM 的 Linux 云主机上即可获得完整的硬件级隔离与低运维成本。
+
+因此，集中精力把 **Linux KVM** 一条路线打穿（而非在多套能力残缺的桌面虚拟化框架上做最低公分母妥协），是 `vat` 最清晰且长期可维护的架构选择。
+
 ## Linux（KVM）快速开始
 
 ### 1. 安装宿主机依赖（Debian / Ubuntu）
