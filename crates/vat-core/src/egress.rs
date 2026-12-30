@@ -226,10 +226,37 @@ impl EgressPolicy {
         }
     }
 
+    /// Default fail-closed egress allowlist for Google Antigravity CLI (`agy`).
+    /// Includes consumer/business orchestration, Gemini API key, and Google OAuth
+    /// endpoints while excluding telemetry (`play.googleapis.com`) and avatars.
+    pub fn for_antigravity() -> Self {
+        let mut allow_hosts = HashSet::new();
+        for host in [
+            "daily-cloudcode-pa.googleapis.com:443",
+            "cloudcode-pa.googleapis.com:443",
+            "aicode.googleapis.com:443",
+            "businessaicode.googleapis.com:443",
+            "generativelanguage.googleapis.com:443",
+            "aiplatform.googleapis.com:443",
+            "oauth2.googleapis.com:443",
+            "www.googleapis.com:443",
+            "cloudresourcemanager.googleapis.com:443",
+            "accounts.google.com:443",
+        ] {
+            allow_hosts.insert(host.to_string());
+        }
+        Self {
+            allow_hosts,
+            allow_private_ips: false,
+            upstream_proxy: None,
+        }
+    }
+
     /// Selects the default allowlist matching the resolved guest CLI family.
     pub fn for_guest(guest_kind: GuestKind) -> Self {
         match guest_kind {
             GuestKind::Codex => Self::for_codex(),
+            GuestKind::Antigravity => Self::for_antigravity(),
             GuestKind::Auto | GuestKind::Claude => Self::for_claude(),
         }
     }
@@ -790,6 +817,18 @@ mod tests {
         assert!(codex.is_target_allowed("auth.openai.com", 443));
         assert!(!codex.is_target_allowed("api.anthropic.com", 443));
         assert!(!codex.is_target_allowed("example.com", 443));
+
+        let agy = EgressPolicy::for_guest(GuestKind::Antigravity);
+        assert!(agy.is_target_allowed("daily-cloudcode-pa.googleapis.com", 443));
+        assert!(agy.is_target_allowed("cloudcode-pa.googleapis.com", 443));
+        assert!(agy.is_target_allowed("aicode.googleapis.com", 443));
+        assert!(agy.is_target_allowed("businessaicode.googleapis.com", 443));
+        assert!(agy.is_target_allowed("generativelanguage.googleapis.com", 443));
+        assert!(agy.is_target_allowed("oauth2.googleapis.com", 443));
+        assert!(agy.is_target_allowed("www.googleapis.com", 443));
+        assert!(!agy.is_target_allowed("play.googleapis.com", 443));
+        assert!(!agy.is_target_allowed("api.anthropic.com", 443));
+        assert!(!agy.is_target_allowed("api.openai.com", 443));
     }
 
     use rustls::ServerConfig;

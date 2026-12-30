@@ -8,13 +8,15 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "kebab-case")]
 pub enum GuestKind {
     /// Auto-detects the guest family from the basename of `guest_program`
-    /// (`codex` -> `Codex`, otherwise `Claude`).
+    /// (`codex` -> `Codex`, `agy` / `antigravity` -> `Antigravity`, otherwise `Claude`).
     #[default]
     Auto,
     /// Anthropic Claude Code CLI (`claude`, `CLAUDE.md`, `.claude/projects/.../*.jsonl`).
     Claude,
     /// OpenAI Codex CLI (`codex`, `AGENTS.md`, `.codex/sessions/.../rollout-*.jsonl`).
     Codex,
+    /// Google Antigravity CLI (`agy` / `antigravity`, `AGENTS.md`, `.gemini/antigravity-cli/...`).
+    Antigravity,
 }
 
 impl GuestKind {
@@ -24,6 +26,8 @@ impl GuestKind {
             Self::Auto => {
                 if is_codex_program(program) {
                     Self::Codex
+                } else if is_antigravity_program(program) {
+                    Self::Antigravity
                 } else {
                     Self::Claude
                 }
@@ -37,6 +41,7 @@ impl GuestKind {
             Self::Auto => "auto",
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
     }
 
@@ -48,10 +53,14 @@ impl GuestKind {
         self == Self::Codex
     }
 
+    pub fn is_antigravity(self) -> bool {
+        self == Self::Antigravity
+    }
+
     /// Workspace instruction file natively discovered by this guest CLI.
     pub fn instruction_filename(self) -> &'static str {
         match self {
-            Self::Codex => "AGENTS.md",
+            Self::Codex | Self::Antigravity => "AGENTS.md",
             Self::Auto | Self::Claude => "CLAUDE.md",
         }
     }
@@ -62,6 +71,13 @@ fn is_codex_program(program: &str) -> bool {
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|name| name == "codex")
+}
+
+fn is_antigravity_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| matches!(name, "agy" | "antigravity"))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -265,6 +281,20 @@ fn collect_rollout_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Root directory where Antigravity CLI stores settings, tokens, and session
+/// artifacts inside an isolated vat home directory (`~/.gemini/antigravity-cli`).
+pub fn antigravity_dir(home_dir: &Path) -> PathBuf {
+    home_dir.join(".gemini").join("antigravity-cli")
+}
+
+/// Deterministic local stream-json transcript path captured for an Antigravity
+/// CLI session inside its isolated vat home directory.
+pub fn antigravity_transcript_path(home_dir: &Path, session_id: &str) -> PathBuf {
+    antigravity_dir(home_dir)
+        .join("transcripts")
+        .join(format!("{session_id}.jsonl"))
+}
+
 /// Resolves the canonical session transcript path for the given guest kind.
 pub fn session_file_path_for_guest(
     guest_kind: GuestKind,
@@ -275,6 +305,7 @@ pub fn session_file_path_for_guest(
     match guest_kind {
         GuestKind::Codex => find_codex_rollout_file(home_dir, session_id)
             .unwrap_or_else(|| codex_rollout_path(home_dir, session_id)),
+        GuestKind::Antigravity => antigravity_transcript_path(home_dir, session_id),
         GuestKind::Auto | GuestKind::Claude => {
             session_jsonl_path(home_dir, workspace_dir, session_id)
         }
@@ -361,6 +392,34 @@ mod tests {
         );
         assert_eq!(find_codex_rollout_file(&home, "other-id"), Some(file));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn resolves_antigravity_and_materializes_agents_md() {
+        assert_eq!(GuestKind::Auto.resolve("agy"), GuestKind::Antigravity);
+        assert_eq!(
+            GuestKind::Auto.resolve("/usr/local/bin/antigravity"),
+            GuestKind::Antigravity
+        );
+        assert!(GuestKind::Antigravity.is_antigravity());
+        assert_eq!(GuestKind::Antigravity.as_str(), "antigravity");
+        assert_eq!(GuestKind::Antigravity.instruction_filename(), "AGENTS.md");
+
+        let files = materialize_workspace_for_guest(
+            GuestKind::Antigravity,
+            "Answer concisely.",
+            &[],
+            "vat-oracle",
+        );
+        assert!(files.contains_key("AGENTS.md"));
+        assert!(!files.contains_key("CLAUDE.md"));
+
+        let home = Path::new("/tmp/vat/home");
+        let ws = Path::new("/tmp/vat/workspace");
+        assert_eq!(
+            session_file_path_for_guest(GuestKind::Antigravity, home, ws, "conv-123"),
+            PathBuf::from("/tmp/vat/home/.gemini/antigravity-cli/transcripts/conv-123.jsonl")
+        );
     }
 
     #[test]

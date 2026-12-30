@@ -65,11 +65,14 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
                 oracle_bin = PathBuf::from(it.next().ok_or("--oracle-bin requires a path")?);
             }
             "--guest-kind" => {
-                let raw = it.next().ok_or("--guest-kind requires auto|claude|codex")?;
+                let raw = it
+                    .next()
+                    .ok_or("--guest-kind requires auto|claude|codex|antigravity")?;
                 guest_kind = match raw.as_str() {
                     "auto" => GuestKind::Auto,
                     "claude" => GuestKind::Claude,
                     "codex" => GuestKind::Codex,
+                    "antigravity" => GuestKind::Antigravity,
                     other => return Err(format!("invalid --guest-kind value: {other}")),
                 };
             }
@@ -215,12 +218,13 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
 
     let guest_program = guest_program.unwrap_or_else(|| match guest_kind {
         GuestKind::Codex => "codex".to_string(),
+        GuestKind::Antigravity => "agy".to_string(),
         GuestKind::Auto | GuestKind::Claude => "claude".to_string(),
     });
     let resolved_guest_kind = guest_kind.resolve(&guest_program);
     let driver_mode = driver_mode.unwrap_or(match resolved_guest_kind {
         GuestKind::Codex => DriverMode::PerTurn,
-        GuestKind::Auto | GuestKind::Claude => DriverMode::Persistent,
+        GuestKind::Auto | GuestKind::Claude | GuestKind::Antigravity => DriverMode::Persistent,
     });
 
     let egress_policy = if egress_allow.is_empty() {
@@ -486,6 +490,40 @@ mod tests {
             !cli.config
                 .egress_policy
                 .is_target_allowed("api.anthropic.com", 443)
+        );
+    }
+
+    #[test]
+    fn guest_kind_antigravity_sets_agy_defaults_and_google_egress() {
+        let cli = parse_cli(
+            ["--guest-kind", "antigravity"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("parse antigravity flags");
+        assert_eq!(cli.config.guest_kind, GuestKind::Antigravity);
+        assert_eq!(cli.config.guest_program, "agy");
+        assert_eq!(cli.config.driver_mode, DriverMode::Persistent);
+        assert_eq!(cli.config.model_suffix, "-vat");
+        assert!(
+            cli.config
+                .egress_policy
+                .is_target_allowed("daily-cloudcode-pa.googleapis.com", 443)
+        );
+        assert!(
+            cli.config
+                .egress_policy
+                .is_target_allowed("generativelanguage.googleapis.com", 443)
+        );
+        assert!(
+            !cli.config
+                .egress_policy
+                .is_target_allowed("play.googleapis.com", 443)
+        );
+        assert!(
+            !cli.config
+                .egress_policy
+                .is_target_allowed("api.openai.com", 443)
         );
     }
 }

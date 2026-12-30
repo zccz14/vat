@@ -2501,3 +2501,505 @@ async fn e2e_openai_responses_api_codex_streaming_tools_resume_and_auth() {
     let _ = child.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const ANTIGRAVITY_MOCK_GUEST_PY: &str = r#"#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+def handle_prompt(prompt, conv_id, resumed, model_arg, turn_idx, cum_usage):
+    home = os.environ["HOME"]
+    agy_dir = os.path.join(home, ".gemini", "antigravity-cli")
+    agents_ok = os.path.exists("AGENTS.md")
+    settings_path = os.path.join(agy_dir, "settings.json")
+    settings = json.load(open(settings_path, encoding="utf-8")) if os.path.exists(settings_path) else {}
+    token_path = os.path.join(agy_dir, "antigravity-oauth-token")
+    has_refresh = False
+    if os.path.exists(token_path):
+        tok = json.load(open(token_path, encoding="utf-8"))
+        has_refresh = bool((tok.get("token") or tok).get("refresh_token"))
+    ssh_ok = bool(os.environ.get("SSH_CONNECTION"))
+    api_key = os.environ.get("GEMINI_API_KEY", "")
+
+    if "TRIGGER_ERROR" in prompt:
+        emit({
+            "event": "result",
+            "result": {
+                "conversation_id": conv_id,
+                "status": "ERROR",
+                "error": "antigravity upstream token expired",
+            },
+        })
+        return
+
+    if "USE_ORACLE" in prompt:
+        emit({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": conv_id,
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"command": "vat-oracle --tool lookup --args '{\"k\":\"agy_key\"}'"},
+            },
+        })
+        out = subprocess.check_output(
+            [
+                "vat-oracle",
+                "--tool",
+                "lookup",
+                "--args",
+                json.dumps({"k": "agy_key"}),
+            ],
+            text=True,
+        ).strip()
+        reply = f"AGY_ORACLE={out}|MODEL={model_arg}"
+    elif "CHECK_AGY_ENV" in prompt:
+        provider = settings.get("modelProvider", "")
+        reply = (
+            f"AGENTS={agents_ok}|SSH={ssh_ok}|REFRESH={has_refresh}"
+            f"|PROVIDER={provider}|APIKEY={bool(api_key)}|MODEL={model_arg}"
+            f"|RESUMED={resumed}|TURN={turn_idx}"
+        )
+    else:
+        reply = f"AGY_ECHO={prompt}|RESUMED={resumed}|TURN={turn_idx}"
+
+    cum_usage["input_tokens"] += 120 + turn_idx * 10
+    cum_usage["output_tokens"] += 30 + turn_idx * 5
+    cum_usage["cache_read_input_tokens"] += 40
+
+    emit({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": conv_id,
+            "step_type": "agent_response",
+            "state": "ACTIVE",
+            "text_delta": reply,
+        },
+    })
+    emit({
+        "event": "result",
+        "result": {
+            "conversation_id": conv_id,
+            "status": "SUCCESS",
+            "response": reply,
+            "usage": dict(cum_usage),
+        },
+    })
+
+def main():
+    args = sys.argv[1:]
+    assert "--dangerously-skip-permissions" in args, f"missing permission flag: {args}"
+    assert "--no-server" in args, f"missing --no-server: {args}"
+    assert "--disable-slash-commands" in args, f"missing --disable-slash-commands: {args}"
+    assert "--output-format" in args and "stream-json" in args, f"missing stream-json: {args}"
+
+    model_arg = ""
+    conv_arg = None
+    prompt_arg = None
+    persistent = "--input-format" in args
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--model" and i + 1 < len(args):
+            model_arg = args[i + 1]
+            i += 2
+        elif args[i] == "--conversation" and i + 1 < len(args):
+            conv_arg = args[i + 1]
+            i += 2
+        elif args[i] == "-p" and i + 1 < len(args):
+            prompt_arg = args[i + 1]
+            i += 2
+        else:
+            i += 1
+
+    resumed = conv_arg is not None
+    conv_id = conv_arg or "agy-session-live-0001"
+    cum_usage = {
+        "input_tokens": 130 if resumed else 0,
+        "output_tokens": 35 if resumed else 0,
+        "cache_read_input_tokens": 40 if resumed else 0,
+    }
+    emit({
+        "event": "init",
+        "conversation_id": conv_id,
+        "model": model_arg,
+    })
+
+    if persistent:
+        turn_idx = 0
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            assert msg.get("event") == "user", f"unexpected stdin envelope: {msg}"
+            prompt = msg["message"]["content"]
+            turn_idx += 1
+            handle_prompt(prompt, conv_id, resumed, model_arg, turn_idx, cum_usage)
+    else:
+        assert prompt_arg is not None, f"missing -p prompt in per-turn mode: {args}"
+        handle_prompt(prompt_arg, conv_id, resumed, model_arg, 1, cum_usage)
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[tokio::test]
+async fn e2e_antigravity_persistent_stdout_stream_json_oracle_fork_and_error() {
+    let dir = std::env::temp_dir().join(format!(
+        "va-p-{}-{}",
+        std::process::id(),
+        vat_core::clock::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Name the executable `agy` so `GuestKind::Auto` and `is_antigravity_cli` both engage
+    // real Antigravity CLI flags + stdout NDJSON capture.
+    let mock_path = dir.join("agy");
+    std::fs::write(&mock_path, ANTIGRAVITY_MOCK_GUEST_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let oracle_bin = PathBuf::from(vat_bin);
+
+    let mut child = Command::new(vat_bin)
+        .args([
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            &dir.join("data").to_string_lossy(),
+            "--oracle-bin",
+            &oracle_bin.to_string_lossy(),
+            "--guest-cmd",
+            &mock_path.to_string_lossy(),
+            "--isolation",
+            "process",
+            "--no-egress",
+            "--parallel-settle-ms",
+            "40",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            drop(stream);
+            let h = http_request(addr, "GET", "/healthz", None).await;
+            if h.status == 200 {
+                let hj: Value = serde_json::from_str(&h.body).unwrap();
+                assert_eq!(hj["guest_kind"], "antigravity");
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "antigravity vat server failed to start");
+
+    // Verify GET /v1/models lists Antigravity Gemini models with -vat suffix.
+    let models_r = http_request(addr, "GET", "/v1/models", None).await;
+    assert_eq!(models_r.status, 200, "models failed: {}", models_r.body);
+    let models_b: Value = serde_json::from_str(&models_r.body).unwrap();
+    assert!(
+        models_b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "gemini-3.1-pro-preview-vat"
+                && m["upstream_model"] == "gemini-3.1-pro-preview")
+    );
+
+    // Seed Antigravity OAuth token JSON via PUT /v1/auth and confirm refresh_token is preserved.
+    let auth_put = json!({
+        "mode": "credentials_json",
+        "label": "agy-oauth-e2e",
+        "secret": json!({
+            "token": {
+                "access_token": "ya29.test_access_token",
+                "refresh_token": "1//0g_test_refresh_token",
+                "token_type": "Bearer",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        }).to_string()
+    })
+    .to_string();
+    let put_res = http_request(addr, "PUT", "/v1/auth", Some(&auth_put)).await;
+    assert_eq!(put_res.status, 200, "PUT /v1/auth failed: {}", put_res.body);
+    let put_json: Value = serde_json::from_str(&put_res.body).unwrap();
+    assert_eq!(
+        put_json["masked_preview"],
+        "antigravity-oauth-token (consumer)"
+    );
+
+    let tools = json!([{
+        "name": "lookup",
+        "description": "Lookup key",
+        "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}}
+    }]);
+
+    // 1. ColdReplay: verify AGENTS.md, SSH headless env, preserved refresh_token, stdout capture,
+    // dynamic conversation_id discovery, and usage extraction.
+    let req1 = json!({
+        "model": "gemini-3.1-pro-preview-vat",
+        "system": "You are an Antigravity guest.",
+        "tools": tools,
+        "messages": [{"role": "user", "content": "CHECK_AGY_ENV"}]
+    });
+    let r1 = http_request(addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    assert_eq!(
+        r1.headers.get("x-vat-route").map(String::as_str),
+        Some("cold_replay")
+    );
+    assert_eq!(
+        r1.headers.get("x-vat-session-id").map(String::as_str),
+        Some("agy-session-live-0001")
+    );
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    let t1 = b1["content"][0]["text"].as_str().unwrap().to_string();
+    assert!(t1.contains("AGENTS=True"), "t1={t1}");
+    assert!(t1.contains("SSH=True"), "t1={t1}");
+    assert!(t1.contains("REFRESH=True"), "t1={t1}");
+    assert!(t1.contains("MODEL=gemini-3.1-pro-preview"), "t1={t1}");
+    assert!(t1.contains("TURN=1"), "t1={t1}");
+    assert_eq!(b1["usage"]["input_tokens"], 130);
+    assert_eq!(b1["usage"]["output_tokens"], 35);
+    assert_eq!(b1["usage"]["cache_read_input_tokens"], 40);
+
+    // 2. ResumeIdle (same persistent process, turn 2) -> Oracle suspend -> WakeSuspended.
+    let req2 = json!({
+        "model": "gemini-3.1-pro-preview-vat",
+        "system": "You are an Antigravity guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_AGY_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "USE_ORACLE"}
+        ]
+    });
+    let r2 = http_request(addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
+    assert_eq!(
+        r2.headers.get("x-vat-route").map(String::as_str),
+        Some("resume_idle")
+    );
+    let b2: Value = serde_json::from_str(&r2.body).unwrap();
+    assert_eq!(b2["stop_reason"], "tool_use");
+    let call_id = b2["content"][0]["id"].as_str().unwrap().to_string();
+
+    let req3 = json!({
+        "model": "gemini-3.1-pro-preview-vat",
+        "system": "You are an Antigravity guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_AGY_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "USE_ORACLE"},
+            {"role": "assistant", "content": b2["content"]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "777"}]}
+        ]
+    });
+    let r3 = http_request(addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
+    assert_eq!(r3.status, 200, "r3 failed: {}", r3.body);
+    assert_eq!(
+        r3.headers.get("x-vat-route").map(String::as_str),
+        Some("wake_suspended")
+    );
+    let b3: Value = serde_json::from_str(&r3.body).unwrap();
+    let t3 = b3["content"][0]["text"].as_str().unwrap();
+    assert!(t3.contains("AGY_ORACLE=777"), "t3={t3}");
+    assert_eq!(b3["usage"]["input_tokens"], 140);
+    assert_eq!(b3["usage"]["output_tokens"], 40);
+
+    // 3. ForkSnapshot from Turn 1 resumes via `--conversation agy-session-live-0001`
+    // and preserves cumulative usage baseline from Turn 1.
+    let req_fork = json!({
+        "model": "gemini-3.1-pro-preview-vat",
+        "system": "You are an Antigravity guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_AGY_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "BRANCH_AGY"}
+        ]
+    });
+    let r_fork = http_request(addr, "POST", "/v1/messages", Some(&req_fork.to_string())).await;
+    assert_eq!(r_fork.status, 200, "r_fork failed: {}", r_fork.body);
+    assert_eq!(
+        r_fork.headers.get("x-vat-route").map(String::as_str),
+        Some("fork_snapshot")
+    );
+    let b_fork: Value = serde_json::from_str(&r_fork.body).unwrap();
+    let t_fork = b_fork["content"][0]["text"].as_str().unwrap();
+    assert!(
+        t_fork.contains("AGY_ECHO=BRANCH_AGY|RESUMED=True|TURN=1"),
+        "t_fork={t_fork}"
+    );
+    assert_eq!(b_fork["usage"]["input_tokens"], 130);
+    assert_eq!(b_fork["usage"]["output_tokens"], 35);
+
+    // 4. Guest result status == ERROR surfaces immediately as HTTP 500 api_error instead of hanging or returning empty text.
+    let req_err = json!({
+        "model": "gemini-3.1-pro-preview-vat",
+        "system": "You are an Antigravity guest.",
+        "tools": tools,
+        "messages": [
+            {"role": "user", "content": "CHECK_AGY_ENV"},
+            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
+            {"role": "user", "content": "BRANCH_AGY"},
+            {"role": "assistant", "content": [{"type": "text", "text": t_fork}]},
+            {"role": "user", "content": "TRIGGER_ERROR"}
+        ]
+    });
+    let r_err = http_request(addr, "POST", "/v1/messages", Some(&req_err.to_string())).await;
+    assert_eq!(
+        r_err.status, 500,
+        "expected 500 for guest ERROR, got {}: {}",
+        r_err.status, r_err.body
+    );
+    assert!(
+        r_err.body.contains("antigravity upstream token expired"),
+        "r_err.body={}",
+        r_err.body
+    );
+
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn e2e_antigravity_per_turn_responses_api_and_gemini_api_key() {
+    let dir = std::env::temp_dir().join(format!(
+        "va-r-{}-{}",
+        std::process::id(),
+        vat_core::clock::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // Name the executable `antigravity` to verify the alternate binary basename too.
+    let mock_path = dir.join("antigravity");
+    std::fs::write(&mock_path, ANTIGRAVITY_MOCK_GUEST_PY).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&mock_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let vat_bin = env!("CARGO_BIN_EXE_vat");
+    let oracle_bin = PathBuf::from(vat_bin);
+
+    let mut child = Command::new(vat_bin)
+        .args([
+            "--listen",
+            &addr.to_string(),
+            "--data-dir",
+            &dir.join("data").to_string_lossy(),
+            "--oracle-bin",
+            &oracle_bin.to_string_lossy(),
+            "--guest-kind",
+            "antigravity",
+            "--guest-cmd",
+            &mock_path.to_string_lossy(),
+            "--driver",
+            "per-turn",
+            "--isolation",
+            "process",
+            "--no-egress",
+            "--parallel-settle-ms",
+            "40",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+
+    let mut ready = false;
+    for _ in 0..80 {
+        if let Ok(stream) = TcpStream::connect(addr).await {
+            drop(stream);
+            let h = http_request(addr, "GET", "/healthz", None).await;
+            if h.status == 200 {
+                let hj: Value = serde_json::from_str(&h.body).unwrap();
+                assert_eq!(hj["guest_kind"], "antigravity");
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(ready, "antigravity per-turn vat server failed to start");
+
+    // Seed Gemini API key via PUT /v1/auth -> sets GEMINI_API_KEY + settings.json modelProvider=gemini.
+    let auth_put = json!({
+        "mode": "api_key",
+        "label": "gemini-dev-key",
+        "secret": "AIzaSyTestAntigravityKey123456"
+    })
+    .to_string();
+    let put_res = http_request(addr, "PUT", "/v1/auth", Some(&auth_put)).await;
+    assert_eq!(put_res.status, 200, "PUT /v1/auth failed: {}", put_res.body);
+
+    // 1. Non-streaming POST /v1/responses verifies GEMINI_API_KEY + modelProvider=gemini.
+    let req1 = json!({
+        "model": "gemini-3.8-flash-high-vat",
+        "instructions": "You are Antigravity.",
+        "input": "CHECK_AGY_ENV"
+    });
+    let r1 = http_request(addr, "POST", "/v1/responses", Some(&req1.to_string())).await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    let t1 = b1["output_text"].as_str().unwrap().to_string();
+    assert!(t1.contains("PROVIDER=gemini"), "t1={t1}");
+    assert!(t1.contains("APIKEY=True"), "t1={t1}");
+    assert!(t1.contains("MODEL=gemini-3.8-flash-high"), "t1={t1}");
+    assert!(t1.contains("RESUMED=False"), "t1={t1}");
+
+    // 2. Streaming POST /v1/responses resumes via `--conversation <session_id>`.
+    let req2 = json!({
+        "model": "gemini-3.8-flash-high-vat",
+        "instructions": "You are Antigravity.",
+        "stream": true,
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_AGY_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "SECOND_TURN"}
+        ]
+    });
+    let r2 = http_request(addr, "POST", "/v1/responses", Some(&req2.to_string())).await;
+    assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
+    assert_eq!(
+        r2.headers.get("x-vat-route").map(String::as_str),
+        Some("resume_idle")
+    );
+    assert!(r2.body.contains("event: response.output_text.delta\n"));
+    assert!(
+        r2.body.contains("AGY_ECHO=SECOND_TURN|RESUMED=True|TURN=1"),
+        "r2.body={}",
+        r2.body
+    );
+
+    let _ = child.kill().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

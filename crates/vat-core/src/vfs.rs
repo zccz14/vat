@@ -14,6 +14,7 @@ use crate::vfs_proto::*;
 const INO_STUB_CODEX: u64 = 2;
 const INO_STUB_CLAUDE: u64 = 3;
 const INO_STUB_CLAUDE_JSON: u64 = 4;
+const INO_STUB_GEMINI: u64 = 5;
 const FIRST_DYNAMIC_INO: u64 = 10;
 
 pub trait VfsOracleClient: Send + Sync {
@@ -134,6 +135,7 @@ impl VfsState {
         for (ino, name, is_dir) in [
             (INO_STUB_CODEX, ".codex", true),
             (INO_STUB_CLAUDE, ".claude", true),
+            (INO_STUB_GEMINI, ".gemini", true),
         ] {
             nodes.insert(
                 ino,
@@ -316,7 +318,10 @@ impl VirtualFs {
                     return true;
                 };
                 if hdr.nodeid == FUSE_ROOT_ID
-                    && matches!(name.as_str(), ".codex" | ".claude" | ".claude.json")
+                    && matches!(
+                        name.as_str(),
+                        ".codex" | ".claude" | ".claude.json" | ".gemini"
+                    )
                 {
                     return true;
                 }
@@ -413,6 +418,7 @@ impl VirtualFs {
             let stub_ino = match name.as_str() {
                 ".codex" => Some(INO_STUB_CODEX),
                 ".claude" => Some(INO_STUB_CLAUDE),
+                ".gemini" => Some(INO_STUB_GEMINI),
                 ".claude.json" if self.has_claude_json => Some(INO_STUB_CLAUDE_JSON),
                 _ => None,
             };
@@ -880,7 +886,10 @@ impl VirtualFs {
             }
             let rel = join_rel(&dir_rel, &ent.name);
             if dir_ino == FUSE_ROOT_ID
-                && matches!(ent.name.as_str(), ".codex" | ".claude" | ".claude.json")
+                && matches!(
+                    ent.name.as_str(),
+                    ".codex" | ".claude" | ".claude.json" | ".gemini"
+                )
             {
                 continue;
             }
@@ -1136,6 +1145,7 @@ pub fn mount_and_serve_vfs(
     let _ = std::fs::create_dir_all(hostfs_workspace);
     let _ = std::fs::create_dir_all(hostfs_home.join(".codex"));
     let _ = std::fs::create_dir_all(hostfs_home.join(".claude"));
+    let _ = std::fs::create_dir_all(hostfs_home.join(".gemini"));
     let has_claude_json = hostfs_home.join(".claude.json").is_file();
 
     let fuse_file = std::fs::OpenOptions::new()
@@ -1185,6 +1195,7 @@ pub fn mount_and_serve_vfs(
 
     bind_mount(&hostfs_home.join(".codex"), &mount_point.join(".codex"))?;
     bind_mount(&hostfs_home.join(".claude"), &mount_point.join(".claude"))?;
+    bind_mount(&hostfs_home.join(".gemini"), &mount_point.join(".gemini"))?;
     if has_claude_json {
         bind_mount(
             &hostfs_home.join(".claude.json"),
@@ -1420,7 +1431,7 @@ mod tests {
         let oracle = Arc::new(MockVfsOracle::new());
         let vfs = VirtualFs::new(oracle.clone(), dir.clone(), true);
 
-        for stub in [".codex\0", ".claude\0", ".claude.json\0"] {
+        for stub in [".codex\0", ".claude\0", ".claude.json\0", ".gemini\0"] {
             let rep = vfs
                 .handle_frame(&build_frame(OP_LOOKUP, 1, FUSE_ROOT_ID, stub.as_bytes()))
                 .unwrap();

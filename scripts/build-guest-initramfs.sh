@@ -178,17 +178,18 @@ fi
 # Standard Linux $HOME workspace layout (`cwd == $HOME == /home/user`) with
 # isolated `.codex` / `.claude` submounts so host zero-copy transcript tailing
 # works cleanly alongside optional `/home/user` virtual-fs interception.
-mkdir -p /.hostfs/workspace /.hostfs/home/.codex /.hostfs/home/.claude
+mkdir -p /.hostfs/workspace /.hostfs/home/.codex /.hostfs/home/.claude /.hostfs/home/.gemini
 case " $(cat /proc/cmdline) " in
   *" vat.vfs=1 "*)
     # Transparent /dev/fuse virtual filesystem mode: `vat vm-init` mounts FUSE
-    # on `/home/user` and immediately bind-mounts `.codex`/`.claude` on top.
+    # on `/home/user` and immediately bind-mounts `.codex`/`.claude`/`.gemini` on top.
     ;;
   *)
     mount --bind /.hostfs/workspace /home/user
-    mkdir -p /home/user/.codex /home/user/.claude
+    mkdir -p /home/user/.codex /home/user/.claude /home/user/.gemini
     mount --bind /.hostfs/home/.codex /home/user/.codex
     mount --bind /.hostfs/home/.claude /home/user/.claude
+    mount --bind /.hostfs/home/.gemini /home/user/.gemini
     if [ -f /.hostfs/home/.claude.json ]; then
       touch /home/user/.claude.json
       mount --bind /.hostfs/home/.claude.json /home/user/.claude.json

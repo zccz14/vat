@@ -107,7 +107,7 @@
       <div class="card">
         <div class="label" id="m-auth-label">客机账户凭据</div>
         <div class="val" id="m-auth">未配置</div>
-        <div class="sub" id="m-auth-sub">支持 Claude / Codex 宿主机凭据托管</div>
+        <div class="sub" id="m-auth-sub">支持 Claude / Codex / Antigravity 宿主机凭据托管</div>
       </div>
       <div class="card">
         <div class="label">出站放行 / 拦截</div>
@@ -159,9 +159,9 @@
       <div id="pane-manual" class="pane">
         <div class="grid-auth">
           <select id="auth-mode">
-            <option value="oauth_token">订阅长期 Token（Claude setup-token / Codex Token）</option>
-            <option value="api_key">API Key（ANTHROPIC_API_KEY / OPENAI_API_KEY）</option>
-            <option value="credentials_json">凭据 JSON（.credentials.json / ~/.codex/auth.json）</option>
+            <option value="oauth_token">订阅长期 Token（Claude setup-token / Codex / Antigravity Token）</option>
+            <option value="api_key">API Key（ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY）</option>
+            <option value="credentials_json">凭据 JSON（.credentials.json / auth.json / antigravity-oauth-token）</option>
           </select>
           <input id="auth-label" type="text" placeholder="备注标签（可选，如 pro-us-01 / codex-main）">
         </div>
@@ -246,18 +246,25 @@
       sessionStorage.setItem('vat_gw_key', keyInput.value);
     });
     let currentModelSuffix = '-vat';
-    function buildDefaultPayload(proto) {
+    let currentGuestKind = 'claude';
+    function defaultModelForGuest(proto) {
       const suf = currentModelSuffix || '';
+      if (currentGuestKind === 'antigravity') return `gemini-3.1-pro-preview${suf}`;
+      if (currentGuestKind === 'codex' || proto === 'responses') return `gpt-6.3-astra${suf}`;
+      return `claude-sonnet-4-6${suf}`;
+    }
+    function buildDefaultPayload(proto) {
+      const model = defaultModelForGuest(proto);
       if (proto === 'responses') {
         return JSON.stringify({
-          model: `gpt-6.3-astra${suf}`,
+          model,
           stream: true,
           instructions: '请简明回答。',
           input: '你好，请介绍一下你自己'
         }, null, 2);
       }
       return JSON.stringify({
-        model: `claude-sonnet-4-6${suf}`,
+        model,
         max_tokens: 1024,
         stream: true,
         system: '请简明回答。',
@@ -300,14 +307,21 @@
         }
         const data = await res.json();
         const guestKind = data.guest_kind || 'claude';
+        currentGuestKind = guestKind;
         document.getElementById('meta').textContent =
           `guest=${guestKind} | isolation=${data.isolation_mode} | driver=${data.driver_mode} | suffix=${data.model_suffix || '(none)'}`;
         document.getElementById('m-auth-label').textContent =
-          guestKind === 'codex' ? 'Codex 账户凭据' : 'Claude 账户凭据';
+          guestKind === 'codex'
+            ? 'Codex 账户凭据'
+            : guestKind === 'antigravity'
+              ? 'Antigravity 账户凭据'
+              : 'Claude 账户凭据';
         document.getElementById('auth-heading').textContent =
           guestKind === 'codex'
             ? 'Codex 账户凭据托管（宿主机 0600 落盘 + 自动预置 .codex/config.toml & 剥离 refresh_token）'
-            : 'Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）';
+            : guestKind === 'antigravity'
+              ? 'Antigravity 账户凭据托管（宿主机 0600 落盘 + 自动预置 .gemini/antigravity-cli/settings.json 与文件凭据）'
+              : 'Claude 账户凭据托管（宿主机 0600 落盘 + 自动预置防弹窗 .claude.json）';
         if (typeof data.model_suffix === 'string') {
           currentModelSuffix = data.model_suffix;
         }

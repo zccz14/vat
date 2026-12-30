@@ -161,6 +161,11 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Respo
     let guest_kind = state.manager.effective_guest_kind();
     let bases: &[&str] = match guest_kind {
         GuestKind::Codex => &["gpt-6.3-astra", "gpt-5.4", "gpt-5.3-codex"],
+        GuestKind::Antigravity => &[
+            "gemini-3.1-pro-preview",
+            "gemini-3.8-flash-high",
+            "gemini-4-neon-xhigh",
+        ],
         GuestKind::Auto | GuestKind::Claude => {
             &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
         }
