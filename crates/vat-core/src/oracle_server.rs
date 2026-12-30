@@ -6,8 +6,10 @@ use tokio::io::{
 };
 
 const MAX_ORACLE_LINE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ORACLE_CONCURRENT_CONNS: usize = 64;
+use std::sync::Arc;
 use tokio::net::UnixListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
@@ -37,6 +39,7 @@ impl OracleSocketServer {
         safe_fs::set_mode_0600(&socket_path);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+        let conn_limit = Arc::new(Semaphore::new(MAX_ORACLE_CONCURRENT_CONNS));
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -46,8 +49,13 @@ impl OracleSocketServer {
                     accepted = listener.accept() => {
                         match accepted {
                             Ok((stream, _)) => {
+                                let Ok(permit) = Arc::clone(&conn_limit).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let broker = broker.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_oracle_stream(stream, broker).await;
                                 });
                             }

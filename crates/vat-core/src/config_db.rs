@@ -15,7 +15,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::auth::{
-    AuthMode, AuthStatus, AuthUpdate, PersistedAuth, build_persisted_auth, status_from_stored,
+    AuthMode, AuthStatus, AuthUpdate, PersistedAuth, build_persisted_auth,
+    status_from_stored_with_fallback,
 };
 use crate::clock::now_unix_ms;
 use crate::egress::{EgressPolicy, UpstreamProxyConfig};
@@ -730,7 +731,11 @@ impl ConfigDb {
             .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))?;
         let next = build_persisted_auth(req).map_err(ConfigDbError::InvalidInput)?;
         self.set_profile_auth(profile_id, &next)?;
-        Ok(status_from_stored(profile.guest_kind, &next))
+        Ok(status_from_stored_with_fallback(
+            profile.guest_kind,
+            &next,
+            profile.is_default,
+        ))
     }
 
     pub fn clear_profile_auth(&self, profile_id: &str) -> Result<AuthStatus, ConfigDbError> {
@@ -746,7 +751,11 @@ impl ConfigDb {
 
     pub fn profile_auth_status(&self, profile: &GuestProfile) -> Result<AuthStatus, ConfigDbError> {
         let stored = self.get_profile_auth(&profile.id)?;
-        Ok(status_from_stored(profile.guest_kind, &stored))
+        Ok(status_from_stored_with_fallback(
+            profile.guest_kind,
+            &stored,
+            profile.is_default,
+        ))
     }
 
     pub fn list_profile_views(&self) -> Result<Vec<ProfileView>, ConfigDbError> {
@@ -883,6 +892,49 @@ pub fn validate_guest_program(program: &str, allow_custom: bool) -> Result<(), C
         "guest_program `{trimmed}` is not in the allowlist ({}) — restart vat with --allow-custom-guest-programs to permit custom binaries",
         ALLOWED_GUEST_PROGRAMS.join(", ")
     )))
+}
+
+const FORBIDDEN_GUEST_ARG_FLAGS: &[&str] = &[
+    "--settings",
+    "--setting-sources",
+    "--mcp-config",
+    "--strict-mcp-config",
+    "--plugin-dir",
+    "--add-dir",
+    "--config",
+    "-c",
+    "--sandbox",
+    "-s",
+    "--ask-for-approval",
+    "-a",
+    "--dangerously-skip-permissions",
+    "--dangerously-bypass-approvals-and-sandbox",
+    "--cd",
+    "-C",
+];
+
+/// Validates per-profile `guest_args` to reject control characters and (unless
+/// `allow_custom` is enabled) CLI flags that override sandbox, workspace, or
+/// MCP/settings boundaries.
+pub fn validate_guest_args(args: &[String], allow_custom: bool) -> Result<(), ConfigDbError> {
+    for raw in args {
+        if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(ConfigDbError::InvalidInput(
+                "guest_args contains illegal control characters".to_string(),
+            ));
+        }
+        if allow_custom {
+            continue;
+        }
+        let trimmed = raw.trim();
+        let flag = trimmed.split('=').next().unwrap_or(trimmed);
+        if FORBIDDEN_GUEST_ARG_FLAGS.contains(&flag) {
+            return Err(ConfigDbError::InvalidInput(format!(
+                "guest_args flag `{flag}` is forbidden unless vat runs with --allow-custom-guest-programs"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Validates an optional `kvm_rootfs_path` to prevent mounting arbitrary host
@@ -1141,6 +1193,12 @@ mod tests {
         assert!(validate_guest_program("/bin/sh", false).is_err());
         assert!(validate_guest_program("python3", false).is_err());
         assert!(validate_guest_program("/bin/sh", true).is_ok());
+
+        // Guest args boundary validation
+        assert!(validate_guest_args(&["--verbose".to_string()], false).is_ok());
+        assert!(validate_guest_args(&["--mcp-config=/tmp/x".to_string()], false).is_err());
+        assert!(validate_guest_args(&["-c".to_string(), "foo=bar".to_string()], false).is_err());
+        assert!(validate_guest_args(&["bad\x00arg".to_string()], true).is_err());
 
         // KVM rootfs path validator
         let good_rootfs = dir.join("guest.ext4");
