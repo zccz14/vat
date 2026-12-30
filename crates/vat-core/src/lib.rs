@@ -4,6 +4,7 @@ pub mod config_db;
 pub mod egress;
 pub mod fs_layout;
 pub mod kvm;
+pub mod monitor;
 pub mod oauth;
 pub mod oracle;
 pub mod oracle_client;

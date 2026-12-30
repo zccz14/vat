@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -44,6 +44,8 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .route("/v1/vats", get(list_vats))
         .route("/v1/models", get(list_models))
         .route("/v1/telemetry", get(get_telemetry))
+        .route("/v1/monitor", get(get_monitor))
+        .route("/v1/monitor/events", delete(clear_monitor_events))
         .route("/v1/profiles", get(list_profiles).post(create_profile))
         .route(
             "/v1/profiles/{id}",
@@ -223,6 +225,21 @@ async fn get_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Res
         return resp;
     }
     Json(state.manager.otel_summary()).into_response()
+}
+
+async fn get_monitor(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    Json(state.manager.monitor_snapshot().await).into_response()
+}
+
+async fn clear_monitor_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let cleared = state.manager.clear_monitor_events();
+    Json(json!({ "cleared": cleared })).into_response()
 }
 
 // ---------------------------------------------------------------------------

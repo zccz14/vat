@@ -240,6 +240,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 - **四级模型路由**：① `<profile_id>/<model>` 显式定向路由 → ② 精确匹配 `exposed_models` → ③ 最长通配前缀匹配 `model_patterns`（如 `claude-*` / `gpt-*` / `gemini-*`）→ ④ 默认已启用档案回落；响应头携带 `x-vat-profile-id` 与 `x-vat-guest-kind`。
 - **按档案硬隔离**：每组档案各自绑定独立的 `guest_auth` 凭据行、独立的 Fail-Closed L3/L4 出站代理（绝不合并三家白名单）、按 `profile_id` 隔离的前缀树命名空间，以及可选的独立 KVM ext4 `kvm_rootfs_path`。
 - **控制面 API**：提供 `GET/POST /v1/profiles`、`GET/PUT/DELETE /v1/profiles/{id}`、`GET/PUT/DELETE /v1/profiles/{id}/auth`、`GET /v1/meta`、`PUT/DELETE /v1/meta/{key}` 与聚合多档案模型的 `GET /v1/models`。
+- **对外访问与阻塞监控**：提供 `GET /v1/monitor` 与 `DELETE /v1/monitor/events`，统一实时追踪网络出站隧道（放行/流量与 Fail-Closed 拦截）、文件边界与外部工具调用，并在控制面板「访问监控」页及顶栏高亮呈现「正在阻塞中」与「时间暂停中」（含实时冻结计时、时钟漂移与阻塞调用明细）。
 - **内嵌控制面板**：打开网关根路径 `http://<listen>/` 即可使用内置的 React 控制面板（支持中英双语切换、客机档案增删改与凭据/OAuth 配置、活跃 Vat / 模型路由观测、多模型在线调试台与 SQLite `app_meta` 管理）。前端源码位于 `web/`，由 `pnpm --dir web build` 编译为单文件并经 `crates/vat/build.rs` 自动内嵌至二进制。
 
 ## 开源协议

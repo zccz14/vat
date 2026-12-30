@@ -16,6 +16,7 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 use crate::fs_layout::GuestKind;
+use crate::monitor::{AccessStatus, BoundaryMonitor};
 
 /// Transport scheme used to talk to the dedicated upstream corporate/egress proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -302,12 +303,19 @@ struct EgressCounters {
     upstream_forwarded: AtomicU64,
 }
 
+#[derive(Clone)]
+struct EgressObserver {
+    profile_id: Option<String>,
+    monitor: Arc<BoundaryMonitor>,
+}
+
 /// Shared handle allowing both the TCP listener and per-VM vsock listeners to
 /// enforce the exact same fail-closed egress policy and counters.
 #[derive(Clone)]
 pub struct EgressHandler {
     policy: Arc<EgressPolicy>,
     counters: Arc<EgressCounters>,
+    observer: Option<Arc<EgressObserver>>,
 }
 
 impl EgressHandler {
@@ -315,7 +323,13 @@ impl EgressHandler {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        handle_client(stream, Arc::clone(&self.policy), Arc::clone(&self.counters)).await;
+        handle_client(
+            stream,
+            Arc::clone(&self.policy),
+            Arc::clone(&self.counters),
+            self.observer.clone(),
+        )
+        .await;
     }
 }
 
@@ -330,20 +344,37 @@ pub struct EgressProxy {
     local_addr: SocketAddr,
     policy: Arc<EgressPolicy>,
     counters: Arc<EgressCounters>,
+    observer: Option<Arc<EgressObserver>>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
 
 impl EgressProxy {
     pub async fn bind(addr: SocketAddr, policy: EgressPolicy) -> std::io::Result<Self> {
+        Self::bind_with_monitor(addr, policy, None, None).await
+    }
+
+    pub async fn bind_with_monitor(
+        addr: SocketAddr,
+        policy: EgressPolicy,
+        profile_id: Option<String>,
+        monitor: Option<Arc<BoundaryMonitor>>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let policy = Arc::new(policy);
         let counters = Arc::new(EgressCounters::default());
+        let observer = monitor.map(|m| {
+            Arc::new(EgressObserver {
+                profile_id,
+                monitor: m,
+            })
+        });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let task_policy = Arc::clone(&policy);
         let task_counters = Arc::clone(&counters);
+        let task_observer = observer.clone();
 
         let task = tokio::spawn(async move {
             loop {
@@ -356,8 +387,9 @@ impl EgressProxy {
                             Ok((stream, _)) => {
                                 let policy = Arc::clone(&task_policy);
                                 let counters = Arc::clone(&task_counters);
+                                let observer = task_observer.clone();
                                 tokio::spawn(async move {
-                                    handle_client(stream, policy, counters).await;
+                                    handle_client(stream, policy, counters, observer).await;
                                 });
                             }
                             Err(_) => break,
@@ -371,6 +403,7 @@ impl EgressProxy {
             local_addr,
             policy,
             counters,
+            observer,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
@@ -388,6 +421,7 @@ impl EgressProxy {
         EgressHandler {
             policy: Arc::clone(&self.policy),
             counters: Arc::clone(&self.counters),
+            observer: self.observer.clone(),
         }
     }
 
@@ -433,8 +467,25 @@ impl Drop for EgressProxy {
     }
 }
 
-async fn handle_client<S>(stream: S, policy: Arc<EgressPolicy>, counters: Arc<EgressCounters>)
-where
+fn record_denied(
+    observer: &Option<Arc<EgressObserver>>,
+    action: &str,
+    target: &str,
+    status: AccessStatus,
+    reason: &str,
+) {
+    if let Some(obs) = observer {
+        obs.monitor
+            .record_network_denied(obs.profile_id.clone(), action, target, status, reason);
+    }
+}
+
+async fn handle_client<S>(
+    stream: S,
+    policy: Arc<EgressPolicy>,
+    counters: Arc<EgressCounters>,
+    observer: Option<Arc<EgressObserver>>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut reader = BufReader::new(stream);
@@ -461,6 +512,15 @@ where
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 || !parts[0].eq_ignore_ascii_case("CONNECT") {
         counters.denied.fetch_add(1, Ordering::Relaxed);
+        let method = parts.first().copied().unwrap_or("UNKNOWN");
+        let target = parts.get(1).copied().unwrap_or("");
+        record_denied(
+            &observer,
+            method,
+            target,
+            AccessStatus::Denied,
+            "non_connect_method",
+        );
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -469,6 +529,13 @@ where
 
     let Some((host, port)) = parse_authority(parts[1]) else {
         counters.denied.fetch_add(1, Ordering::Relaxed);
+        record_denied(
+            &observer,
+            "CONNECT",
+            parts[1],
+            AccessStatus::Denied,
+            "invalid_authority",
+        );
         let _ = client
             .write_all(
                 b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -477,8 +544,16 @@ where
         return;
     };
 
+    let target_display = format!("{host}:{port}");
     if !policy.is_target_allowed(&host, port) {
         counters.denied.fetch_add(1, Ordering::Relaxed);
+        record_denied(
+            &observer,
+            "CONNECT",
+            &target_display,
+            AccessStatus::Denied,
+            "not_allowlisted",
+        );
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -494,6 +569,13 @@ where
                     TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)).await
                 else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
+                    record_denied(
+                        &observer,
+                        "CONNECT_UPSTREAM",
+                        &target_display,
+                        AccessStatus::Error,
+                        "upstream_connect_failed",
+                    );
                     let _ = client
                         .write_all(
                             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -501,13 +583,29 @@ where
                         .await;
                     return;
                 };
-                tunnel_via_upstream_stream(client, tcp, upstream_cfg, &host, port, &counters).await;
+                tunnel_via_upstream_stream(
+                    client,
+                    tcp,
+                    upstream_cfg,
+                    &host,
+                    port,
+                    &counters,
+                    &observer,
+                )
+                .await;
             }
             UpstreamProxyScheme::Https => {
                 let Ok(tcp) =
                     TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)).await
                 else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
+                    record_denied(
+                        &observer,
+                        "CONNECT_UPSTREAM",
+                        &target_display,
+                        AccessStatus::Error,
+                        "upstream_connect_failed",
+                    );
                     let _ = client
                         .write_all(
                             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -517,6 +615,13 @@ where
                 };
                 let Ok(tls_stream) = wrap_upstream_tls(tcp, upstream_cfg).await else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
+                    record_denied(
+                        &observer,
+                        "CONNECT_UPSTREAM",
+                        &target_display,
+                        AccessStatus::Error,
+                        "upstream_tls_failed",
+                    );
                     let _ = client
                         .write_all(
                             b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -531,6 +636,7 @@ where
                     &host,
                     port,
                     &counters,
+                    &observer,
                 )
                 .await;
             }
@@ -542,6 +648,13 @@ where
         Ok(addrs) => addrs.collect(),
         Err(_) => {
             counters.denied.fetch_add(1, Ordering::Relaxed);
+            record_denied(
+                &observer,
+                "CONNECT",
+                &target_display,
+                AccessStatus::Error,
+                "dns_lookup_failed",
+            );
             let _ = client
                 .write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -557,6 +670,13 @@ where
 
     let Some(target_addr) = target_addr else {
         counters.denied.fetch_add(1, Ordering::Relaxed);
+        record_denied(
+            &observer,
+            "CONNECT",
+            &target_display,
+            AccessStatus::Denied,
+            "private_ip_blocked",
+        );
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
@@ -567,6 +687,13 @@ where
         Ok(s) => s,
         Err(_) => {
             counters.denied.fetch_add(1, Ordering::Relaxed);
+            record_denied(
+                &observer,
+                "CONNECT",
+                &target_display,
+                AccessStatus::Error,
+                "target_connect_failed",
+            );
             let _ = client
                 .write_all(
                     b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -577,15 +704,40 @@ where
     };
 
     counters.allowed.fetch_add(1, Ordering::Relaxed);
+    let event_id = observer.as_ref().map(|obs| {
+        obs.monitor.start_network(
+            obs.profile_id.clone(),
+            "CONNECT",
+            &target_display,
+            Some(format!("direct -> {target_addr}")),
+        )
+    });
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .is_err()
     {
+        if let (Some(obs), Some(id)) = (observer.as_ref(), event_id) {
+            obs.monitor.finish_network(
+                id,
+                AccessStatus::Error,
+                None,
+                None,
+                Some("client_write_failed".into()),
+            );
+        }
         return;
     }
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    let res = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+    if let (Some(obs), Some(id)) = (observer.as_ref(), event_id) {
+        let (tx, rx) = match res {
+            Ok((a, b)) => (Some(a), Some(b)),
+            Err(_) => (None, None),
+        };
+        obs.monitor
+            .finish_network(id, AccessStatus::Allowed, tx, rx, None);
+    }
 }
 
 async fn tunnel_via_upstream_stream<C, U>(
@@ -595,6 +747,7 @@ async fn tunnel_via_upstream_stream<C, U>(
     target_host: &str,
     target_port: u16,
     counters: &EgressCounters,
+    observer: &Option<Arc<EgressObserver>>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
@@ -671,6 +824,13 @@ async fn tunnel_via_upstream_stream<C, U>(
 
     if !upstream_ok {
         counters.denied.fetch_add(1, Ordering::Relaxed);
+        record_denied(
+            observer,
+            "CONNECT_UPSTREAM",
+            &authority,
+            AccessStatus::Error,
+            "upstream_rejected_connect",
+        );
         let _ = client
             .write_all(
                 b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -681,18 +841,43 @@ async fn tunnel_via_upstream_stream<C, U>(
 
     counters.allowed.fetch_add(1, Ordering::Relaxed);
     counters.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
+    let event_id = observer.as_ref().map(|obs| {
+        obs.monitor.start_network(
+            obs.profile_id.clone(),
+            "CONNECT_UPSTREAM",
+            &authority,
+            Some(format!("via {}", cfg.redacted_url())),
+        )
+    });
 
     if client
         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         .await
         .is_err()
     {
+        if let (Some(obs), Some(id)) = (observer.as_ref(), event_id) {
+            obs.monitor.finish_network(
+                id,
+                AccessStatus::Error,
+                None,
+                None,
+                Some("client_write_failed".into()),
+            );
+        }
         return;
     }
 
     // Bridge directly using `BufReader` so any bytes already buffered past the
     // upstream response headers are forwarded cleanly in-order.
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream_buf).await;
+    let res = tokio::io::copy_bidirectional(&mut client, &mut upstream_buf).await;
+    if let (Some(obs), Some(id)) = (observer.as_ref(), event_id) {
+        let (tx, rx) = match res {
+            Ok((a, b)) => (Some(a), Some(b)),
+            Err(_) => (None, None),
+        };
+        obs.monitor
+            .finish_network(id, AccessStatus::Allowed, tx, rx, None);
+    }
 }
 
 #[allow(deprecated)]
