@@ -1,5 +1,9 @@
 # vat — 面向未魔改 Agent CLI 的「缸中之脑」隔离运行时
 
+<p align="center">
+  <img src="./docs/vat-hero.webp" alt="vat — Claude Code, Codex, and Antigravity isolated in individual glass vats atop a unified vat runtime" width="100%" />
+</p>
+
 **`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code**、**OpenAI Codex CLI** 与 **Google Antigravity CLI (`agy`)**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为**各自厂商原生无状态 API** 服务（Claude Code → **Anthropic Messages `POST /v1/messages`**、OpenAI Codex → **OpenAI Responses `POST /v1/responses`**、Google Antigravity → **Google Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`**）。`vat` 严格不做跨协议转换，任何跨客机协议混用或不支持的特性均直接拒绝，协议转换交由上层网关（如 `Norm`）承担。
 
 架构不变量与设计原则见 [`SOUL.md`](./SOUL.md)。
