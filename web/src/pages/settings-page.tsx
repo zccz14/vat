@@ -11,6 +11,7 @@ import {
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -206,6 +207,32 @@ export function SettingsPage() {
           )}
         </CardHeader>
         <CardContent className="space-y-4">
+          <div className="rounded-md border bg-muted/40 p-3 text-xs space-y-2">
+            <div className="font-medium">{t("settingsSqliteBannerTitle")}</div>
+            <p className="text-muted-foreground">{t("settingsSqliteBannerDesc")}</p>
+            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+              <span className="text-muted-foreground">{t("settingsKnownKeysLabel")}</span>
+              {[
+                "gateway.api_key",
+                "gateway.admin_key",
+                "egress.upstream_proxy",
+                "egress.upstream_proxy_insecure",
+                "kvm.rootfs_dir",
+              ].map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setMetaKey(k)}
+                  className="cursor-pointer"
+                >
+                  <Badge variant="outline" className="font-mono text-[11px] hover:bg-accent">
+                    {k}
+                  </Badge>
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div className="grid gap-2 sm:grid-cols-[1fr_1.5fr_auto]">
             <Input
               className="font-mono text-xs"

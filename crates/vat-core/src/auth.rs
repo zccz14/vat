@@ -299,19 +299,9 @@ pub fn build_persisted_auth(req: AuthUpdate) -> Result<PersistedAuth, String> {
     }
 }
 
-/// Computes redacted `AuthStatus` from a stored credential record with host-env fallback.
-pub fn status_from_stored(guest_kind: GuestKind, stored: &PersistedAuth) -> AuthStatus {
-    status_from_stored_with_fallback(guest_kind, stored, true)
-}
-
-/// Computes redacted `AuthStatus` from a stored credential record.
-/// When `allow_env_fallback` is `false` (used for non-default multi-account profiles),
-/// host environment variables are never inspected or exposed.
-pub fn status_from_stored_with_fallback(
-    guest_kind: GuestKind,
-    stored: &PersistedAuth,
-    allow_env_fallback: bool,
-) -> AuthStatus {
+/// Computes redacted `AuthStatus` strictly from the SQLite/host stored credential record.
+/// Host process environment variables are never inspected.
+pub fn status_from_stored(_guest_kind: GuestKind, stored: &PersistedAuth) -> AuthStatus {
     let now = now_unix_ms();
     if stored.mode != AuthMode::None
         && let Some(secret) = stored.secret.as_deref()
@@ -331,20 +321,6 @@ pub fn status_from_stored_with_fallback(
         };
     }
 
-    if allow_env_fallback && let Some((mode, val)) = read_env_credential_for(guest_kind) {
-        return AuthStatus {
-            mode,
-            source: AuthSource::Env,
-            configured: true,
-            masked_preview: Some(mask_secret(mode, &val)),
-            label: Some("host-env".to_string()),
-            expires_at_ms: None,
-            expired: false,
-            onboarding_seeded: true,
-            updated_at_ms: 0,
-        };
-    }
-
     AuthStatus {
         mode: AuthMode::None,
         source: AuthSource::None,
@@ -358,21 +334,20 @@ pub fn status_from_stored_with_fallback(
     }
 }
 
-/// Computes guest process environment variable overrides from a stored credential record.
+/// Compatibility alias for `status_from_stored`; host-env credential fallback has
+/// been removed so all guest credentials live strictly in SQLite.
+pub fn status_from_stored_with_fallback(
+    guest_kind: GuestKind,
+    stored: &PersistedAuth,
+    _allow_env_fallback: bool,
+) -> AuthStatus {
+    status_from_stored(guest_kind, stored)
+}
+
+/// Computes guest process environment variable overrides strictly from the stored credential record.
 pub fn env_overrides_from_stored(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
-) -> Vec<(String, String)> {
-    env_overrides_from_stored_with_fallback(guest_kind, stored, true)
-}
-
-/// Computes guest environment overrides from a stored credential record.
-/// When `allow_env_fallback` is `false` (used for non-default multi-account
-/// profiles), an unconfigured profile never silently inherits host env keys.
-pub fn env_overrides_from_stored_with_fallback(
-    guest_kind: GuestKind,
-    stored: &PersistedAuth,
-    allow_env_fallback: bool,
 ) -> Vec<(String, String)> {
     match guest_kind {
         GuestKind::Codex => match (stored.mode, stored.secret.as_deref()) {
@@ -383,28 +358,12 @@ pub fn env_overrides_from_stored_with_fallback(
             (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
                 vec![("CODEX_API_KEY".to_string(), tok.to_string())]
             }
-            (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Codex) {
-                Some((AuthMode::ApiKey, key)) => vec![
-                    ("OPENAI_API_KEY".to_string(), key.clone()),
-                    ("CODEX_API_KEY".to_string(), key),
-                ],
-                Some((AuthMode::OAuthToken, tok)) => {
-                    vec![("CODEX_API_KEY".to_string(), tok)]
-                }
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         },
         GuestKind::Antigravity => match (stored.mode, stored.secret.as_deref()) {
             (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
                 vec![("GEMINI_API_KEY".to_string(), key.to_string())]
             }
-            (AuthMode::OAuthToken | AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Antigravity) {
-                Some((AuthMode::ApiKey, key)) => vec![("GEMINI_API_KEY".to_string(), key)],
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         },
         GuestKind::Auto | GuestKind::Claude => match (stored.mode, stored.secret.as_deref()) {
@@ -414,41 +373,45 @@ pub fn env_overrides_from_stored_with_fallback(
             (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
                 vec![("ANTHROPIC_API_KEY".to_string(), key.to_string())]
             }
-            (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Claude) {
-                Some((AuthMode::OAuthToken, tok)) => {
-                    vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
-                }
-                Some((AuthMode::ApiKey, key)) => vec![("ANTHROPIC_API_KEY".to_string(), key)],
-                _ => Vec::new(),
-            },
             _ => Vec::new(),
         },
     }
 }
 
-/// Seeds a Vat's isolated `HOME` directory using a specific stored credential record.
+/// Compatibility alias for `env_overrides_from_stored`; host-env credential fallback has
+/// been removed so all guest credentials live strictly in SQLite.
+pub fn env_overrides_from_stored_with_fallback(
+    guest_kind: GuestKind,
+    stored: &PersistedAuth,
+    _allow_env_fallback: bool,
+) -> Vec<(String, String)> {
+    env_overrides_from_stored(guest_kind, stored)
+}
+
+/// Seeds a Vat's isolated `HOME` directory strictly from a stored credential record.
 pub fn seed_vat_home_from_stored(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
     home_dir: &Path,
     guest_workspace: &Path,
 ) -> std::io::Result<()> {
-    seed_vat_home_from_stored_with_fallback(guest_kind, stored, home_dir, guest_workspace, true)
+    match guest_kind {
+        GuestKind::Codex => seed_codex_home(stored, home_dir),
+        GuestKind::Antigravity => seed_antigravity_home(stored, home_dir),
+        GuestKind::Auto | GuestKind::Claude => seed_claude_home(stored, home_dir, guest_workspace),
+    }
 }
 
+/// Compatibility alias for `seed_vat_home_from_stored`; host-env credential fallback has
+/// been removed so all guest credentials live strictly in SQLite.
 pub fn seed_vat_home_from_stored_with_fallback(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
     home_dir: &Path,
     guest_workspace: &Path,
-    allow_env_fallback: bool,
+    _allow_env_fallback: bool,
 ) -> std::io::Result<()> {
-    match guest_kind {
-        GuestKind::Codex => seed_codex_home(stored, home_dir),
-        GuestKind::Antigravity => seed_antigravity_home(stored, home_dir, allow_env_fallback),
-        GuestKind::Auto | GuestKind::Claude => seed_claude_home(stored, home_dir, guest_workspace),
-    }
+    seed_vat_home_from_stored(guest_kind, stored, home_dir, guest_workspace)
 }
 
 fn seed_claude_home(
@@ -545,11 +508,7 @@ check_for_update_on_startup = false\n";
     Ok(())
 }
 
-fn seed_antigravity_home(
-    stored: &PersistedAuth,
-    home_dir: &Path,
-    allow_env_fallback: bool,
-) -> std::io::Result<()> {
+fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Result<()> {
     let agy_dir = home_dir.join(".gemini").join("antigravity-cli");
     let cache_dir = agy_dir.join("cache");
     safe_fs::create_dir_all_confined(home_dir, &cache_dir)?;
@@ -573,13 +532,7 @@ fn seed_antigravity_home(
         )?;
     }
 
-    let env_cred = if stored.mode == AuthMode::None && allow_env_fallback {
-        read_env_credential_for(GuestKind::Antigravity)
-    } else {
-        None
-    };
-    let uses_api_key =
-        stored.mode == AuthMode::ApiKey || matches!(env_cred, Some((AuthMode::ApiKey, _)));
+    let uses_api_key = stored.mode == AuthMode::ApiKey;
 
     let settings_path = agy_dir.join("settings.json");
     if settings_path.symlink_metadata().is_err() {
@@ -613,13 +566,9 @@ fn seed_antigravity_home(
         && !raw_json.is_empty()
     {
         seed_antigravity_credentials_json(home_dir, &agy_dir, raw_json)?;
-    } else if let Some(tok) = match (stored.mode, stored.secret.as_deref()) {
-        (AuthMode::OAuthToken, Some(t)) if !t.is_empty() => Some(t.to_string()),
-        _ => match env_cred {
-            Some((AuthMode::OAuthToken, t)) => Some(t),
-            _ => None,
-        },
-    } {
+    } else if let (AuthMode::OAuthToken, Some(tok)) = (stored.mode, stored.secret.as_deref())
+        && !tok.is_empty()
+    {
         let token_payload = json!({
             "token": {
                 "access_token": tok,
@@ -700,54 +649,6 @@ fn json_value_to_file_text(val: &Value) -> std::io::Result<String> {
     match val {
         Value::String(s) => Ok(s.clone()),
         other => serde_json::to_string_pretty(other).map_err(std::io::Error::other),
-    }
-}
-
-fn read_env_credential_for(guest_kind: GuestKind) -> Option<(AuthMode, String)> {
-    match guest_kind {
-        GuestKind::Codex => {
-            for var in ["CODEX_API_KEY", "OPENAI_API_KEY"] {
-                if let Ok(key) = std::env::var(var) {
-                    let trimmed = key.trim();
-                    if !trimmed.is_empty() {
-                        return Some((AuthMode::ApiKey, trimmed.to_string()));
-                    }
-                }
-            }
-            None
-        }
-        GuestKind::Antigravity => {
-            if let Ok(key) = std::env::var("GEMINI_API_KEY") {
-                let trimmed = key.trim();
-                if !trimmed.is_empty() {
-                    return Some((AuthMode::ApiKey, trimmed.to_string()));
-                }
-            }
-            for var in ["ANTIGRAVITY_OAUTH_TOKEN", "AGY_OAUTH_TOKEN"] {
-                if let Ok(tok) = std::env::var(var) {
-                    let trimmed = tok.trim();
-                    if !trimmed.is_empty() {
-                        return Some((AuthMode::OAuthToken, trimmed.to_string()));
-                    }
-                }
-            }
-            None
-        }
-        GuestKind::Auto | GuestKind::Claude => {
-            if let Ok(tok) = std::env::var("CLAUDE_CODE_OAUTH_TOKEN") {
-                let trimmed = tok.trim();
-                if !trimmed.is_empty() {
-                    return Some((AuthMode::OAuthToken, trimmed.to_string()));
-                }
-            }
-            if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-                let trimmed = key.trim();
-                if !trimmed.is_empty() {
-                    return Some((AuthMode::ApiKey, trimmed.to_string()));
-                }
-            }
-            None
-        }
     }
 }
 

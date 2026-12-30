@@ -34,6 +34,7 @@ use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::egress::EgressHandler;
+use crate::guest_identity::{GuestIdentity, validate_hostname, validate_machine_id};
 use crate::oracle::OracleBroker;
 use crate::oracle_server::handle_oracle_stream;
 use crate::otel::OtelHandler;
@@ -234,6 +235,7 @@ pub struct KvmConfig {
     pub vcpus: u32,
     pub boot_timeout: Duration,
     pub virtual_fs: bool,
+    pub identity: Option<GuestIdentity>,
     pub extra_qemu_args: Vec<String>,
 }
 
@@ -249,6 +251,7 @@ impl Default for KvmConfig {
             vcpus: 1,
             boot_timeout: Duration::from_secs(30),
             virtual_fs: false,
+            identity: None,
             extra_qemu_args: Vec::new(),
         }
     }
@@ -602,8 +605,19 @@ impl KvmInstance {
 
         // 4. Spawn QEMU KVM with `-nic none` (zero NICs), `vhost-user-fs-pci`, `vhost-vsock-pci`, and QMP.
         let vfs_flag = if cfg.virtual_fs { " vat.vfs=1" } else { "" };
+        let identity_qemu_args = match &cfg.identity {
+            Some(id) => id.qemu_args().map_err(std::io::Error::other)?,
+            None => Vec::new(),
+        };
+        let identity_cmdline = match &cfg.identity {
+            Some(id) => format!(
+                " vat.hostname={} vat.machine_id={}",
+                id.hostname, id.machine_id
+            ),
+            None => String::new(),
+        };
         let append = format!(
-            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.otel_port={otel_port} vat.id={vat_id}{vfs_flag}"
+            "console=ttyS0 quiet panic=-1 vat.egress_port={egress_port} vat.oracle_port={oracle_port} vat.control_port={control_port} vat.otel_port={otel_port} vat.id={vat_id}{vfs_flag}{identity_cmdline}"
         );
         let mem_arg = format!("{}M", cfg.memory_mb);
         let memfd_obj = format!(
@@ -654,6 +668,9 @@ impl KvmInstance {
                 "-sandbox",
                 "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
             ]);
+        }
+        if !identity_qemu_args.is_empty() {
+            qemu_cmd.args(&identity_qemu_args);
         }
         qemu_cmd
             .args(&cfg.extra_qemu_args)
@@ -983,6 +1000,8 @@ struct GuestCmdlineParams {
     control_port: u32,
     otel_port: Option<u32>,
     virtual_fs: bool,
+    hostname: Option<String>,
+    machine_id: Option<String>,
 }
 
 fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
@@ -991,6 +1010,8 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
     let mut control_port = None;
     let mut otel_port = None;
     let mut virtual_fs = false;
+    let mut hostname = None;
+    let mut machine_id = None;
 
     for token in raw.split_whitespace() {
         if let Some(v) = token.strip_prefix("vat.egress_port=") {
@@ -1015,6 +1036,14 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
             );
         } else if token == "vat.vfs=1" {
             virtual_fs = true;
+        } else if let Some(v) = token.strip_prefix("vat.hostname=") {
+            if validate_hostname(v).is_ok() {
+                hostname = Some(v.to_string());
+            }
+        } else if let Some(v) = token.strip_prefix("vat.machine_id=")
+            && validate_machine_id(v).is_ok()
+        {
+            machine_id = Some(v.to_string());
         }
     }
 
@@ -1024,7 +1053,30 @@ fn parse_guest_cmdline(raw: &str) -> Result<GuestCmdlineParams, String> {
         control_port: control_port.ok_or("missing vat.control_port in /proc/cmdline")?,
         otel_port,
         virtual_fs,
+        hostname,
+        machine_id,
     })
+}
+
+fn apply_guest_identity(params: &GuestCmdlineParams) {
+    if let Some(host) = params.hostname.as_deref() {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let _ = libc::sethostname(host.as_ptr().cast(), host.len());
+        }
+        let _ = std::fs::write("/etc/hostname", format!("{host}\n"));
+        let _ = std::fs::write(
+            "/etc/hosts",
+            format!("127.0.0.1 localhost {host}\n::1 localhost\n"),
+        );
+    }
+    if let Some(mid) = params.machine_id.as_deref() {
+        let payload = format!("{mid}\n");
+        let _ = std::fs::write("/etc/machine-id", &payload);
+        if Path::new("/var/lib/dbus").exists() {
+            let _ = std::fs::write("/var/lib/dbus/machine-id", &payload);
+        }
+    }
 }
 
 fn read_guest_interfaces() -> Vec<String> {
@@ -1136,6 +1188,7 @@ pub async fn run_vm_init() -> Result<(), String> {
     let cmdline =
         std::fs::read_to_string("/proc/cmdline").map_err(|e| format!("read /proc/cmdline: {e}"))?;
     let params = parse_guest_cmdline(&cmdline)?;
+    apply_guest_identity(&params);
 
     // 1. Local TCP proxy forwarder: 127.0.0.1:18080 -> host vsock egress_port.
     let tcp_listener = tokio::net::TcpListener::bind(GUEST_EGRESS_PROXY_ADDR)

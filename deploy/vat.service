@@ -8,20 +8,14 @@ Type=simple
 User=vat
 Group=vat
 SupplementaryGroups=kvm
-EnvironmentFile=/etc/vat/vat.env
+Environment=RUST_LOG=info
 StateDirectory=vat
 WorkingDirectory=/var/lib/vat
 ExecStart=/usr/local/bin/vat \
-  --listen ${VAT_LISTEN} \
+  --listen 127.0.0.1:8787 \
   --data-dir /var/lib/vat/runtime \
   --isolation linux-kvm \
-  --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
-  --kvm-rootfs /var/lib/vat/claude-rootfs.ext4 \
-  --kvm-mem-mb ${VAT_KVM_MEM_MB} \
-  --kvm-vcpus ${VAT_KVM_VCPUS} \
-  --idle-ttl-secs ${VAT_IDLE_TTL_SECS} \
-  --max-vats ${VAT_MAX_VATS} \
-  --guest-cmd claude
+  --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz
 Restart=always
 RestartSec=3
 LimitNOFILE=65536

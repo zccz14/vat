@@ -165,7 +165,17 @@ mount -t devpts devpts /dev/pts 2>/dev/null || true
 mkdir -p /tmp/.codex-state
 chown 1000:1000 /tmp/.codex-state /home/user 2>/dev/null || true
 chmod 0600 /dev/fuse 2>/dev/null || true
-hostname devbox 2>/dev/null || true
+VAT_GUEST_HOST=""
+for tok in $(cat /proc/cmdline 2>/dev/null); do
+  case "$tok" in
+    vat.hostname=*) VAT_GUEST_HOST="${tok#vat.hostname=}" ;;
+  esac
+done
+if [ -n "$VAT_GUEST_HOST" ]; then
+  hostname "$VAT_GUEST_HOST" 2>/dev/null || true
+else
+  hostname localhost 2>/dev/null || true
+fi
 
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk fuse; do
   if [ -f "/lib/modules/${mod}.ko" ]; then
