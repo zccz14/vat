@@ -18,6 +18,13 @@
 3. **硬件级封闭边界与可观测的零越权运行**  
    `vat` 将每个客机关进 `-enable-kvm -nic none` 的 Linux KVM MicroVM（客机仅有 `lo`，物理杜绝直连公网、宿主机回环或内网逃逸）：所有出站必须经过按 Profile 隔离的 Fail-Closed L3/L4 `AF_VSOCK` 白名单代理（支持链式专用上游 HTTPS Proxy，绝不回退直连），宿主机集中托管凭据并剥离客机副本 `refresh_token`，全程通过本地 `.jsonl` 零拷贝观测与独立 OTLP 通道核算 Token 与成本，并在 Observatory 控制台实时呈现放行/拦截、工具阻塞与时间暂停。
 
+### 核心 Trade-off：智能同构，而非「干净的裸 API 代理」
+
+`vat` 做了一个有意识的架构取舍：**追求模型在智能水平上的同构（coding、推理与把事情做对的能力），主动放弃充当「干净的裸模型 API 代理」**：
+
+- **不为了“干净”而破坏原版 CLI 行为**：裸模型 API 假定拥有空白 `system prompt` 以及对所有底层采样/传输参数的完全控制。真要在官方 Agent CLI 上强行伪装成“干净裸 API”，就势必去篡改或剥离原版 `system prompt` 与内置行为——这不仅违背未魔改原则，而且保留原版 CLI 的原生行为本身并不会削弱模型的核心智能。
+- **借生态原生协议的壳，只承诺智能同构的核心子集，并保留拒绝权**：另起一套私有 `vat` 协议虽然语义最纯粹，但会丧失整个生态（各家 SDK、Agent Harness、上层网关）的开箱接入能力。因此 `vat` 将三家客机分别 1:1 挂在各自原生协议端点上（Claude → `/v1/messages`、Codex → `/v1/responses`、Antigravity → `/v1beta/models/{model}:generateContent`），仅忠实兑现对话、工作区指导、函数工具调用、流式与 Token 统计等核心智能原语；对跨协议混用及客机无法原生兑现的裸 API 特性直接返回 `400` 拒绝，绝不做隐式兼容或跨协议转译（跨协议统一出口交由上层网关如 `Norm` 承担）。
+
 ### 与协议模拟代理（CLIProxyAPI / Sub2API 等）的本质区别
 
 | 维度 | `vat`（缸中之脑运行时） | 协议模拟代理（CLIProxyAPI / Sub2API 等） |
