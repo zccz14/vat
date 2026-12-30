@@ -301,6 +301,17 @@ pub fn build_persisted_auth(req: AuthUpdate) -> Result<PersistedAuth, String> {
 
 /// Computes redacted `AuthStatus` from a stored credential record with host-env fallback.
 pub fn status_from_stored(guest_kind: GuestKind, stored: &PersistedAuth) -> AuthStatus {
+    status_from_stored_with_fallback(guest_kind, stored, true)
+}
+
+/// Computes redacted `AuthStatus` from a stored credential record.
+/// When `allow_env_fallback` is `false` (used for non-default multi-account profiles),
+/// host environment variables are never inspected or exposed.
+pub fn status_from_stored_with_fallback(
+    guest_kind: GuestKind,
+    stored: &PersistedAuth,
+    allow_env_fallback: bool,
+) -> AuthStatus {
     let now = now_unix_ms();
     if stored.mode != AuthMode::None
         && let Some(secret) = stored.secret.as_deref()
@@ -320,7 +331,7 @@ pub fn status_from_stored(guest_kind: GuestKind, stored: &PersistedAuth) -> Auth
         };
     }
 
-    if let Some((mode, val)) = read_env_credential_for(guest_kind) {
+    if allow_env_fallback && let Some((mode, val)) = read_env_credential_for(guest_kind) {
         return AuthStatus {
             mode,
             source: AuthSource::Env,
@@ -1101,6 +1112,9 @@ mod tests {
         // With allow_env_fallback = false (used for non-default multi-account profiles),
         // neither Claude, Codex, nor Antigravity may pull host environment credentials.
         for kind in [GuestKind::Claude, GuestKind::Codex, GuestKind::Antigravity] {
+            let status = status_from_stored_with_fallback(kind, &empty, false);
+            assert_eq!(status.source, AuthSource::None);
+            assert!(!status.configured);
             let overrides = env_overrides_from_stored_with_fallback(kind, &empty, false);
             assert!(
                 overrides.is_empty(),

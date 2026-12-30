@@ -21,7 +21,7 @@ use tokio::io::{
     AsyncWriteExt as _, BufReader,
 };
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
 use tokio::task::JoinHandle;
 
 use crate::transcript::TokenUsage;
@@ -29,6 +29,8 @@ use crate::transcript::TokenUsage;
 const MAX_OTEL_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_OTEL_HEADERS: usize = 64;
 const MAX_OTEL_VAT_BUCKETS: usize = 256;
+const MAX_OTEL_CONCURRENT: usize = 64;
+const MAX_OTEL_CHUNKS: usize = 4096;
 const OTEL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OTEL_BODY_BYTES: usize = 4 * 1024 * 1024;
 
@@ -114,12 +116,14 @@ struct CollectorState {
 #[derive(Clone)]
 pub struct OtelHandler {
     state: Arc<RwLock<CollectorState>>,
+    conn_limit: Arc<Semaphore>,
 }
 
 impl OtelHandler {
     pub fn new() -> Self {
         Self {
             state: Arc::new(RwLock::new(CollectorState::default())),
+            conn_limit: Arc::new(Semaphore::new(MAX_OTEL_CONCURRENT)),
         }
     }
 
@@ -149,10 +153,15 @@ impl OtelHandler {
 
     /// Serves one HTTP/1.1 OTLP/JSON request over any bidirectional stream
     /// (loopback TCP or KVM `AF_VSOCK`).
-    pub async fn handle_stream<S>(&self, stream: S, bound_vat_id: Option<String>)
+    pub async fn handle_stream<S>(&self, mut stream: S, bound_vat_id: Option<String>)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let Ok(_permit) = Arc::clone(&self.conn_limit).try_acquire_owned() else {
+            let _ =
+                write_http_response(&mut stream, 503, r#"{"error":"too many connections"}"#).await;
+            return;
+        };
         let mut reader = BufReader::new(stream);
         let req_line = match tokio::time::timeout(
             OTEL_READ_TIMEOUT,
@@ -767,18 +776,24 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     max_bytes: usize,
 ) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut chunks = 0usize;
     loop {
-        let mut size_line = String::new();
-        let n = reader.read_line(&mut size_line).await?;
-        if n == 0 {
-            break;
+        chunks += 1;
+        if chunks > MAX_OTEL_CHUNKS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "too many chunks",
+            ));
         }
+        let Some(size_line) = read_otel_line_bounded(reader, MAX_OTEL_HEADER_LINE_BYTES).await?
+        else {
+            break;
+        };
         let hex_part = size_line.split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(hex_part, 16)
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "bad chunk size"))?;
         if chunk_len == 0 {
-            let mut trailer = String::new();
-            let _ = reader.read_line(&mut trailer).await;
+            let _ = read_otel_line_bounded(reader, MAX_OTEL_HEADER_LINE_BYTES).await;
             break;
         }
         if out.len().saturating_add(chunk_len) > max_bytes {

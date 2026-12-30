@@ -89,6 +89,7 @@ pub struct TranscriptCursor {
     path: PathBuf,
     guest_kind: GuestKind,
     codex_home_dir: Option<PathBuf>,
+    confined_root: Option<PathBuf>,
     expected_session_id: Option<String>,
     discovered_session_id: Option<String>,
     offset: u64,
@@ -111,10 +112,12 @@ impl TranscriptCursor {
         codex_home_dir: Option<PathBuf>,
         expected_session_id: Option<String>,
     ) -> Self {
+        let confined_root = codex_home_dir.clone();
         Self {
             path,
             guest_kind,
             codex_home_dir,
+            confined_root,
             expected_session_id,
             discovered_session_id: None,
             offset: 0,
@@ -142,10 +145,8 @@ impl TranscriptCursor {
             }
         }
         if matches!(self.guest_kind, GuestKind::Codex | GuestKind::Antigravity)
-            && let Ok(content) = safe_fs::read_to_string_bounded(
-                &self.path,
-                safe_fs::MAX_SESSION_FILE_BYTES as usize,
-            )
+            && let Ok(content) =
+                self.read_transcript_bounded(safe_fs::MAX_SESSION_FILE_BYTES as usize)
         {
             for line in content.lines() {
                 if let Ok(val) = serde_json::from_str::<Value>(line) {
@@ -157,7 +158,7 @@ impl TranscriptCursor {
                 }
             }
         }
-        if let Ok(file) = safe_fs::open_regular_nofollow(&self.path)
+        if let Ok(file) = self.open_transcript_file()
             && let Ok(meta) = file.metadata()
         {
             self.offset = meta.len();
@@ -168,8 +169,33 @@ impl TranscriptCursor {
         self.turn_usage = TokenUsage::default();
     }
 
+    pub fn with_confined_root(mut self, root: PathBuf) -> Self {
+        self.confined_root = Some(root);
+        self
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    fn open_transcript_file(&self) -> std::io::Result<std::fs::File> {
+        if let Some(root) = &self.confined_root
+            && self.path.starts_with(root)
+        {
+            safe_fs::open_regular_nofollow_under(root, &self.path)
+        } else {
+            safe_fs::open_regular_nofollow(&self.path)
+        }
+    }
+
+    fn read_transcript_bounded(&self, max_bytes: usize) -> std::io::Result<String> {
+        if let Some(root) = &self.confined_root
+            && self.path.starts_with(root)
+        {
+            safe_fs::read_to_string_bounded_under(root, &self.path, max_bytes)
+        } else {
+            safe_fs::read_to_string_bounded(&self.path, max_bytes)
+        }
     }
 
     /// Returns the real Codex thread ID discovered from `session_meta` or
@@ -193,7 +219,7 @@ impl TranscriptCursor {
             }
         }
 
-        let mut file = match safe_fs::open_regular_nofollow(&self.path) {
+        let mut file = match self.open_transcript_file() {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err),
@@ -1428,5 +1454,24 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_cursor_rejects_ancestor_symlink_escape() {
+        let root = std::env::temp_dir().join(format!("vat-tr-confined-{}", uuid::Uuid::new_v4()));
+        let outside = std::env::temp_dir().join(format!("vat-tr-outside-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("home/.claude")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("sess.jsonl"), r#"{"type":"assistant"}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("home/.claude/projects")).unwrap();
+
+        let target = root.join("home/.claude/projects/sess.jsonl");
+        let mut cursor = TranscriptCursor::new(target).with_confined_root(root.clone());
+        let err = cursor.poll_events().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

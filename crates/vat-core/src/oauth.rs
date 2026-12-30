@@ -134,6 +134,7 @@ struct DeviceSessionRecord {
     expires_at_ms: i64,
     error: Option<String>,
     auth: Option<AuthStatus>,
+    pending_update: Option<AuthUpdate>,
 }
 
 pub struct OAuthManager {
@@ -335,10 +336,28 @@ impl OAuthManager {
         build_codex_auth_update(&token_payload, label)
     }
 
+    /// Starts a Codex Device Code login session without mutating any shared global
+    /// `ClaudeAuthStore`. The resulting `AuthUpdate` is stored exclusively on this
+    /// session record and consumed once via `take_device_auth_update`.
+    pub async fn start_device_auth_isolated(
+        &self,
+        label: Option<String>,
+    ) -> Result<DeviceAuthStartResponse, String> {
+        self.start_device_auth_inner(label, None).await
+    }
+
     pub async fn start_device_auth(
         &self,
         label: Option<String>,
         auth_store: Arc<ClaudeAuthStore>,
+    ) -> Result<DeviceAuthStartResponse, String> {
+        self.start_device_auth_inner(label, Some(auth_store)).await
+    }
+
+    async fn start_device_auth_inner(
+        &self,
+        label: Option<String>,
+        auth_store: Option<Arc<ClaudeAuthStore>>,
     ) -> Result<DeviceAuthStartResponse, String> {
         let usercode_url = format!(
             "{}/api/accounts/deviceauth/usercode",
@@ -399,6 +418,7 @@ impl OAuthManager {
                     expires_at_ms,
                     error: None,
                     auth: None,
+                    pending_update: None,
                 },
             );
         }
@@ -454,13 +474,21 @@ impl OAuthManager {
             auth: rec.auth.clone(),
         })
     }
+
+    /// Atomically takes the completed `AuthUpdate` produced by a specific Device Code
+    /// session so the caller can persist it directly to the target profile's SQLite row
+    /// without cross-profile contamination through a shared store.
+    pub fn take_device_auth_update(&self, session_id: &str) -> Option<AuthUpdate> {
+        let mut map = self.device_sessions.write().unwrap();
+        map.get_mut(session_id)?.pending_update.take()
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn poll_device_auth_loop(
     cfg: OAuthConfig,
     sessions: Arc<RwLock<HashMap<String, DeviceSessionRecord>>>,
-    auth_store: Arc<ClaudeAuthStore>,
+    auth_store: Option<Arc<ClaudeAuthStore>>,
     session_id: String,
     device_auth_id: String,
     user_code: String,
@@ -543,14 +571,39 @@ async fn poll_device_auth_loop(
             return;
         };
         match exchange_authorization_code(&cfg, auth_code, code_verifier, &device_redirect).await {
-            Ok(tokens) => match persist_codex_tokens(&auth_store, &tokens, label).await {
-                Ok(auth_status) => {
-                    if let Some(rec) = sessions.write().unwrap().get_mut(&session_id) {
-                        rec.status = DeviceAuthState::Completed;
-                        rec.auth = Some(auth_status);
-                        rec.error = None;
+            Ok(tokens) => match build_codex_auth_update(&tokens, label) {
+                Ok(update) => {
+                    let status_res = if let Some(store) = &auth_store {
+                        let _guard = store.lock_refresh().await;
+                        store.update_for(crate::fs_layout::GuestKind::Codex, update.clone())
+                    } else {
+                        crate::auth::build_persisted_auth(update.clone()).map(|persisted| {
+                            crate::auth::status_from_stored_with_fallback(
+                                crate::fs_layout::GuestKind::Codex,
+                                &persisted,
+                                false,
+                            )
+                        })
+                    };
+                    match status_res {
+                        Ok(auth_status) => {
+                            if let Some(rec) = sessions.write().unwrap().get_mut(&session_id) {
+                                rec.status = DeviceAuthState::Completed;
+                                rec.auth = Some(auth_status);
+                                rec.pending_update = if auth_store.is_none() {
+                                    Some(update)
+                                } else {
+                                    None
+                                };
+                                rec.error = None;
+                            }
+                            return;
+                        }
+                        Err(err) => {
+                            set_device_error(&sessions, &session_id, err);
+                            return;
+                        }
                     }
-                    return;
                 }
                 Err(err) => {
                     set_device_error(&sessions, &session_id, err);

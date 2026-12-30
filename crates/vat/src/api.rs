@@ -132,27 +132,60 @@ fn extract_presented_key(headers: &HeaderMap) -> Option<&str> {
         })
 }
 
-fn is_loopback_host_header(host: &str) -> bool {
+fn parse_host_and_port(host: &str) -> Option<(String, Option<u16>)> {
     let trimmed = host.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        if let Some((ip, _)) = rest.split_once(']') {
-            return ip == "::1";
-        }
-        return false;
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
     }
-    let name = trimmed.split(':').next().unwrap_or("");
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "localhost" | "127.0.0.1"
-    )
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (ip, after) = rest.split_once(']')?;
+        if ip.is_empty() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            None
+        } else {
+            let p = after.strip_prefix(':')?.parse::<u16>().ok()?;
+            if p == 0 {
+                return None;
+            }
+            Some(p)
+        };
+        return Some((format!("[{}]", ip.to_ascii_lowercase()), port));
+    }
+    if let Some((name, port_str)) = trimmed.rsplit_once(':') {
+        if name.is_empty() || name.contains(':') {
+            return None;
+        }
+        let p = port_str.parse::<u16>().ok()?;
+        if p == 0 {
+            return None;
+        }
+        return Some((name.to_ascii_lowercase(), Some(p)));
+    }
+    Some((trimmed.to_ascii_lowercase(), None))
 }
 
-fn extract_origin_host(origin: &str) -> Option<&str> {
-    let rest = origin
-        .trim()
-        .strip_prefix("http://")
-        .or_else(|| origin.trim().strip_prefix("https://"))?;
-    Some(rest.split('/').next().unwrap_or(rest))
+fn is_loopback_name(name: &str) -> bool {
+    matches!(name, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn is_loopback_host_header(host: &str) -> bool {
+    parse_host_and_port(host).is_some_and(|(name, _)| is_loopback_name(&name))
+}
+
+fn extract_origin_host_and_port(origin: &str) -> Option<(String, u16)> {
+    let trimmed = origin.trim();
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else {
+        return None;
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (name, port) = parse_host_and_port(authority)?;
+    Some((name, port.unwrap_or(default_port)))
 }
 
 pub(crate) fn check_browser_origin_and_host(
@@ -165,7 +198,7 @@ pub(crate) fn check_browser_origin_and_host(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    // Defend loopback listeners against DNS rebinding (`Host: evil.rebind.io:8787`).
+    // Defend loopback listeners against DNS rebinding (`Host: evil.rebind.io:8787` or `[::1]evil`).
     if state.enforce_loopback_host
         && let Some(host) = host_hdr
         && !is_loopback_host_header(host)
@@ -173,20 +206,25 @@ pub(crate) fn check_browser_origin_and_host(
         return Err("rejected non-loopback Host header (DNS rebinding protection)");
     }
 
-    // Defend browser-accessible endpoints against cross-origin CSRF requests.
+    // Defend browser-accessible endpoints against cross-origin & cross-port loopback CSRF.
     if let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let Some(origin_host) = extract_origin_host(origin) else {
+        let Some((origin_name, origin_port)) = extract_origin_host_and_port(origin) else {
             return Err("rejected malformed Origin header");
         };
-        let same_host = host_hdr.is_some_and(|h| origin_host.eq_ignore_ascii_case(h));
-        let both_loopback =
-            is_loopback_host_header(origin_host) && host_hdr.is_none_or(is_loopback_host_header);
-        if !same_host && !both_loopback {
+        let Some((host_name, host_port_opt)) = host_hdr.and_then(parse_host_and_port) else {
+            return Err("rejected Origin header without valid Host header");
+        };
+        let host_port = host_port_opt.unwrap_or(80);
+        let same_host_and_port = origin_name == host_name && origin_port == host_port;
+        let same_loopback_port = is_loopback_name(&origin_name)
+            && is_loopback_name(&host_name)
+            && origin_port == host_port;
+        if !same_host_and_port && !same_loopback_port {
             return Err("rejected cross-origin request");
         }
     }
@@ -344,6 +382,13 @@ struct HealthResponse {
 }
 
 async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(msg) = check_browser_origin_and_host(&state, &headers) {
+        return anthropic_error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            msg.to_string(),
+        );
+    }
     let auth_configured = state.api_key.is_some() || state.admin_key.is_some();
     if auth_configured && check_admin_key_only(&state, &headers).is_err() {
         return Json(json!({ "status": "ok" })).into_response();
@@ -725,17 +770,34 @@ async fn complete_oauth_callback(
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    match state
-        .manager
-        .oauth()
-        .complete_oauth_callback(req, state.manager.auth())
-        .await
-    {
-        Ok(status) => {
-            let _ = state
-                .manager
-                .sync_legacy_auth_to_profile(query.profile_id.as_deref());
-            Json(status).into_response()
+    let target_profile = query
+        .profile_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| state.manager.default_profile().map(|p| p.id));
+    match state.manager.oauth().exchange_oauth_callback(req).await {
+        Ok(update) => {
+            if let Some(pid) = target_profile {
+                match state.manager.update_profile_auth(&pid, update) {
+                    Ok(status) => Json(status).into_response(),
+                    Err(err) => config_db_error_response(err),
+                }
+            } else {
+                match state
+                    .manager
+                    .auth()
+                    .update_for(state.manager.effective_guest_kind(), update)
+                {
+                    Ok(status) => Json(status).into_response(),
+                    Err(msg) => anthropic_error_response(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error",
+                        msg,
+                    ),
+                }
+            }
         }
         Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     }
@@ -753,7 +815,7 @@ async fn start_device_login(
     match state
         .manager
         .oauth()
-        .start_device_auth(label, Arc::clone(state.manager.auth()))
+        .start_device_auth_isolated(label)
         .await
     {
         Ok(started) => Json(started).into_response(),
@@ -771,11 +833,22 @@ async fn get_device_login_status(
         return resp;
     }
     match state.manager.oauth().device_auth_status(&session_id) {
-        Some(status) => {
-            if status.status == DeviceAuthState::Completed {
-                let _ = state
-                    .manager
-                    .sync_legacy_auth_to_profile(query.profile_id.as_deref());
+        Some(mut status) => {
+            if status.status == DeviceAuthState::Completed
+                && let Some(update) = state.manager.oauth().take_device_auth_update(&session_id)
+            {
+                let target_profile = query
+                    .profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| state.manager.default_profile().map(|p| p.id));
+                if let Some(pid) = target_profile
+                    && let Ok(persisted_status) = state.manager.update_profile_auth(&pid, update)
+                {
+                    status.auth = Some(persisted_status);
+                }
             }
             Json(status).into_response()
         }
@@ -828,7 +901,7 @@ async fn anthropic_messages(
     headers: HeaderMap,
     Json(req): Json<AnthropicRequest>,
 ) -> Response {
-    if let Err(resp) = check_admin_auth(&state, &headers) {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
     }
 
@@ -1673,6 +1746,83 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_rootfs.status(), StatusCode::BAD_REQUEST);
+
+        // 8. Round-2 audit regressions:
+        // (a) Inference key MUST be accepted on POST /v1/messages (reaches 400 validation, NOT 403).
+        let infer_msg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/messages")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-api-key", "infer-secret-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"messages": []}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            infer_msg.status(),
+            StatusCode::BAD_REQUEST,
+            "inference key must pass auth on /v1/messages (not 403)"
+        );
+
+        // (b) Cross-port loopback CSRF (`Origin: http://localhost:3000` -> `Host: 127.0.0.1:8787`) -> 403.
+        let cross_port_csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://localhost:3000")
+                    .header("x-admin-key", "admin-secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cross_port_csrf.status(), StatusCode::FORBIDDEN);
+
+        // (c) Malformed IPv6 Host (`[::1]evil.com`) and /healthz DNS rebinding -> 403.
+        let bad_v6_host = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("host", "[::1]evil.com")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_v6_host.status(), StatusCode::FORBIDDEN);
+
+        // (d) Dangerous guest_args override flags rejected when custom programs are disabled -> 400.
+        let bad_args = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "admin-secret-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "bad-args",
+                            "guest_kind": "claude",
+                            "guest_program": "claude",
+                            "guest_args": ["--mcp-config", "/tmp/evil.json"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_args.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -16,13 +16,13 @@ use uuid::Uuid;
 use crate::auth::{
     AuthMode, AuthStatus, AuthUpdate, ClaudeAuthStore, PersistedAuth, configure_codex_otel,
     env_overrides_from_stored_with_fallback, seed_vat_home_from_stored_with_fallback,
-    status_from_stored,
+    status_from_stored_with_fallback,
 };
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::config_db::{
     ConfigDb, ConfigDbError, GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute,
-    default_model_for_guest, resolve_profile_for_model, validate_guest_program,
-    validate_kvm_rootfs_path,
+    default_model_for_guest, resolve_profile_for_model, validate_guest_args,
+    validate_guest_program, validate_kvm_rootfs_path,
 };
 use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
@@ -735,7 +735,11 @@ impl VatManager {
         if legacy.mode != AuthMode::None {
             for view in &mut views {
                 if view.profile.id == self.seeded_profile_id && !view.auth.configured {
-                    view.auth = status_from_stored(view.profile.guest_kind, &legacy);
+                    view.auth = status_from_stored_with_fallback(
+                        view.profile.guest_kind,
+                        &legacy,
+                        view.profile.id == self.seeded_profile_id,
+                    );
                 }
             }
         }
@@ -747,7 +751,11 @@ impl VatManager {
             return Ok(None);
         };
         let stored = self.effective_stored_auth(&profile);
-        let auth = status_from_stored(profile.guest_kind, &stored);
+        let auth = status_from_stored_with_fallback(
+            profile.guest_kind,
+            &stored,
+            profile.id == self.seeded_profile_id,
+        );
         let effective_model_patterns = profile.effective_model_patterns();
         let effective_exposed_models = profile.effective_exposed_models();
         Ok(Some(ProfileView {
@@ -770,6 +778,7 @@ impl VatManager {
         {
             validate_guest_program(prog, self.config.allow_custom_guest_programs)?;
         }
+        validate_guest_args(&input.guest_args, self.config.allow_custom_guest_programs)?;
         if let Some(rootfs) = input
             .kvm_rootfs_path
             .as_deref()
@@ -783,7 +792,11 @@ impl VatManager {
         // proxy rules take effect immediately on the next Vat spawn.
         self.profile_egress.write().await.remove(&profile.id);
         let stored = self.effective_stored_auth(&profile);
-        let auth = status_from_stored(profile.guest_kind, &stored);
+        let auth = status_from_stored_with_fallback(
+            profile.guest_kind,
+            &stored,
+            profile.id == self.seeded_profile_id,
+        );
         let effective_model_patterns = profile.effective_model_patterns();
         let effective_exposed_models = profile.effective_exposed_models();
         Ok(ProfileView {
@@ -838,7 +851,11 @@ impl VatManager {
             .get_profile(profile_id)?
             .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))?;
         let stored = self.effective_stored_auth(&profile);
-        Ok(status_from_stored(profile.guest_kind, &stored))
+        Ok(status_from_stored_with_fallback(
+            profile.guest_kind,
+            &stored,
+            profile.id == self.seeded_profile_id,
+        ))
     }
 
     pub fn update_profile_auth(

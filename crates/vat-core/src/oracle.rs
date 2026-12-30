@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +51,7 @@ pub enum OracleError {
 struct BrokerState {
     pending: HashMap<String, oneshot::Sender<ToolCallResult>>,
     used_call_ids: HashSet<String>,
+    used_call_id_order: VecDeque<String>,
     allowed_tools: Option<HashSet<String>>,
     incoming: Vec<ToolCallRequest>,
     expected_turn_calls: usize,
@@ -80,6 +81,7 @@ impl Default for BrokerState {
         Self {
             pending: HashMap::new(),
             used_call_ids: HashSet::new(),
+            used_call_id_order: VecDeque::new(),
             allowed_tools: None,
             incoming: Vec::new(),
             expected_turn_calls: 1,
@@ -222,7 +224,14 @@ impl OracleBroker {
                 req.call_id = format!("call_{}", Uuid::new_v4().simple());
             }
             let cid = req.call_id.clone();
-            state.used_call_ids.insert(cid.clone());
+            if state.used_call_ids.insert(cid.clone()) {
+                state.used_call_id_order.push_back(cid.clone());
+                while state.used_call_id_order.len() > 8192 {
+                    if let Some(oldest) = state.used_call_id_order.pop_front() {
+                        state.used_call_ids.remove(&oldest);
+                    }
+                }
+            }
             state.pending.insert(cid.clone(), tx);
             state.incoming.push(req);
             if state.incoming.len() >= state.expected_turn_calls

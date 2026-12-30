@@ -1279,17 +1279,33 @@ pub async fn run_vm_init() -> Result<(), String> {
                 let mut env = env;
                 augment_guest_rootfs_env(&mut env);
 
+                let (guest_uid, guest_gid) = detect_guest_uid_gid();
+                #[cfg(not(target_os = "linux"))]
+                let _ = (guest_uid, guest_gid);
+
                 let stdout_stdio = if let Some(path) = stdout_path.as_deref() {
                     let p = Path::new(path);
                     if let Some(parent) = p.parent() {
                         let _ = std::fs::create_dir_all(parent);
                     }
-                    match std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(p)
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.create(true).append(true);
+                    #[cfg(unix)]
                     {
-                        Ok(file) => Stdio::from(file),
+                        use std::os::unix::fs::OpenOptionsExt as _;
+                        opts.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+                    }
+                    match opts.open(p) {
+                        Ok(file) => {
+                            #[cfg(target_os = "linux")]
+                            {
+                                use std::os::unix::io::AsRawFd as _;
+                                unsafe {
+                                    let _ = libc::fchown(file.as_raw_fd(), guest_uid, guest_gid);
+                                }
+                            }
+                            Stdio::from(file)
+                        }
                         Err(err) => {
                             let _ = ev_tx.send(GuestControlEvent::Error {
                                 message: format!("open guest stdout `{path}` failed: {err}"),
@@ -1300,14 +1316,6 @@ pub async fn run_vm_init() -> Result<(), String> {
                 } else {
                     Stdio::null()
                 };
-
-                let (guest_uid, guest_gid) = detect_guest_uid_gid();
-                #[cfg(not(target_os = "linux"))]
-                let _ = (guest_uid, guest_gid);
-                #[cfg(target_os = "linux")]
-                if let Some(path) = stdout_path.as_deref() {
-                    chown_path_best_effort(Path::new(path), guest_uid, guest_gid);
-                }
 
                 let mut c = Command::new(&prog);
                 c.args(&args)
@@ -1449,16 +1457,6 @@ fn detect_guest_uid_gid() -> (u32, u32) {
         }
     }
     (1000, 1000)
-}
-
-#[cfg(target_os = "linux")]
-fn chown_path_best_effort(path: &Path, uid: u32, gid: u32) {
-    use std::os::unix::ffi::OsStrExt as _;
-    if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
-        unsafe {
-            let _ = libc::chown(c_path.as_ptr(), uid, gid);
-        }
-    }
 }
 
 #[cfg(test)]
