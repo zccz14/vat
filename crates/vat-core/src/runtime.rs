@@ -652,7 +652,7 @@ impl VatManager {
                 }
             }
         }
-        blocked_vats.sort_by(|a, b| b.paused_elapsed_ms.cmp(&a.paused_elapsed_ms));
+        blocked_vats.sort_by_key(|a| std::cmp::Reverse(a.paused_elapsed_ms));
         self.monitor.snapshot(blocked_vats)
     }
 
