@@ -26,6 +26,15 @@ Restart=always
 RestartSec=3
 LimitNOFILE=65536
 NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vat
+PrivateTmp=true
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

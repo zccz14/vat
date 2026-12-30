@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::fs_layout::{GuestKind, find_codex_rollout_file};
 use crate::prefix::{Message, Role};
+use crate::safe_fs;
 
 fn is_zero(v: &u64) -> bool {
     *v == 0
@@ -91,7 +92,7 @@ pub struct TranscriptCursor {
     expected_session_id: Option<String>,
     discovered_session_id: Option<String>,
     offset: u64,
-    pending_line: String,
+    pending_bytes: Vec<u8>,
     last_assistant_text: Option<String>,
     antigravity_text_buf: String,
     turn_usage: TokenUsage,
@@ -117,7 +118,7 @@ impl TranscriptCursor {
             expected_session_id,
             discovered_session_id: None,
             offset: 0,
-            pending_line: String::new(),
+            pending_bytes: Vec::new(),
             last_assistant_text: None,
             antigravity_text_buf: String::new(),
             turn_usage: TokenUsage::default(),
@@ -141,7 +142,10 @@ impl TranscriptCursor {
             }
         }
         if matches!(self.guest_kind, GuestKind::Codex | GuestKind::Antigravity)
-            && let Ok(content) = std::fs::read_to_string(&self.path)
+            && let Ok(content) = safe_fs::read_to_string_bounded(
+                &self.path,
+                safe_fs::MAX_SESSION_FILE_BYTES as usize,
+            )
         {
             for line in content.lines() {
                 if let Ok(val) = serde_json::from_str::<Value>(line) {
@@ -153,10 +157,12 @@ impl TranscriptCursor {
                 }
             }
         }
-        if let Ok(meta) = std::fs::metadata(&self.path) {
+        if let Ok(file) = safe_fs::open_regular_nofollow(&self.path)
+            && let Ok(meta) = file.metadata()
+        {
             self.offset = meta.len();
         }
-        self.pending_line.clear();
+        self.pending_bytes.clear();
         self.last_assistant_text = None;
         self.antigravity_text_buf.clear();
         self.turn_usage = TokenUsage::default();
@@ -183,11 +189,11 @@ impl TranscriptCursor {
             if let Some(found) = find_codex_rollout_file(home, sid) {
                 self.path = found;
                 self.offset = 0;
-                self.pending_line.clear();
+                self.pending_bytes.clear();
             }
         }
 
-        let mut file = match std::fs::File::open(&self.path) {
+        let mut file = match safe_fs::open_regular_nofollow(&self.path) {
             Ok(f) => f,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err),
@@ -196,22 +202,32 @@ impl TranscriptCursor {
         let len = file.metadata()?.len();
         if len < self.offset {
             self.offset = 0;
-            self.pending_line.clear();
+            self.pending_bytes.clear();
         }
         if len == self.offset {
             return Ok(Vec::new());
         }
 
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut chunk = String::new();
-        let read_bytes = file.read_to_string(&mut chunk)?;
-        self.offset += read_bytes as u64;
-        self.pending_line.push_str(&chunk);
+        let to_read = (len - self.offset).min(safe_fs::MAX_TRANSCRIPT_POLL_BYTES as u64) as usize;
+        let mut buf = vec![0u8; to_read];
+        let mut total_read = 0usize;
+        while total_read < to_read {
+            let n = file.read(&mut buf[total_read..])?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        self.offset += total_read as u64;
+        self.pending_bytes.extend_from_slice(&buf[..total_read]);
 
         let mut events = Vec::new();
-        while let Some(pos) = self.pending_line.find('\n') {
-            let line = self.pending_line[..pos].trim().to_string();
-            self.pending_line.drain(..=pos);
+        while let Some(pos) = self.pending_bytes.iter().position(|&b| b == b'\n') {
+            let raw_line: Vec<u8> = self.pending_bytes.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw_line[..raw_line.len() - 1])
+                .trim()
+                .to_string();
             if line.is_empty() {
                 continue;
             }
@@ -222,6 +238,13 @@ impl TranscriptCursor {
             } {
                 events.push(ev);
             }
+        }
+        if self.pending_bytes.len() > safe_fs::MAX_TRANSCRIPT_LINE_BYTES {
+            self.pending_bytes.clear();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "transcript line exceeds maximum allowed size",
+            ));
         }
         Ok(events)
     }
@@ -739,7 +762,7 @@ pub fn materialize_session_for_guest(
                 std::fs::create_dir_all(parent)?;
             }
             if !path.exists() {
-                std::fs::write(path, "")?;
+                safe_fs::atomic_write_file(None, path, b"", 0o644)?;
             }
             Ok(())
         }
@@ -840,7 +863,7 @@ pub fn materialize_session_jsonl(
         }
     }
 
-    std::fs::write(path, out)
+    safe_fs::atomic_write_file(None, path, out.as_bytes(), 0o644)
 }
 
 /// Materializes a conversation history into a native Codex CLI `rollout-*.jsonl`
@@ -935,7 +958,7 @@ pub fn materialize_codex_rollout_jsonl(
         }
     }
 
-    std::fs::write(path, out)
+    safe_fs::atomic_write_file(None, path, out.as_bytes(), 0o644)
 }
 
 #[cfg(test)]

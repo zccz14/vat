@@ -21,6 +21,7 @@ use crate::clock::now_unix_ms;
 use crate::egress::{EgressPolicy, UpstreamProxyConfig};
 use crate::fs_layout::GuestKind;
 use crate::runtime::{DriverMode, resolve_proxy_model};
+use crate::safe_fs;
 
 #[derive(Debug, Error)]
 pub enum ConfigDbError {
@@ -330,12 +331,17 @@ pub struct ConfigDb {
 impl ConfigDb {
     /// Opens or initializes the SQLite configuration database at `path` in WAL mode.
     pub fn open(path: &Path) -> Result<Self, ConfigDbError> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let existed = parent.exists();
             std::fs::create_dir_all(parent)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            let is_vat_dir = parent
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| matches!(n, ".vat" | "vat" | "runtime"));
+            if !existed || is_vat_dir {
+                safe_fs::set_mode_0700(parent);
             }
         }
         let conn = Connection::open(path)?;
@@ -378,12 +384,6 @@ impl ConfigDb {
             );",
         )?;
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-        }
-
         let db = Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
@@ -391,6 +391,7 @@ impl ConfigDb {
         if db.get_meta("schema_version")?.is_none() {
             db.set_meta("schema_version", "1")?;
         }
+        harden_sqlite_file_modes(path);
         Ok(db)
     }
 
@@ -838,6 +839,106 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
     })
 }
 
+fn harden_sqlite_file_modes(path: &Path) {
+    safe_fs::set_mode_0600(path);
+    let base = path.as_os_str().to_string_lossy();
+    safe_fs::set_mode_0600(Path::new(&format!("{base}-wal")));
+    safe_fs::set_mode_0600(Path::new(&format!("{base}-shm")));
+}
+
+const ALLOWED_GUEST_PROGRAMS: &[&str] = &["claude", "codex", "agy", "antigravity"];
+const ALLOWED_ROOTFS_EXTENSIONS: &[&str] = &["ext4", "img", "raw", "squashfs"];
+
+/// Validates `guest_program` against the built-in CLI allowlist unless custom
+/// guest programs are explicitly enabled. Prevents HTTP control-plane RCE.
+pub fn validate_guest_program(program: &str, allow_custom: bool) -> Result<(), ConfigDbError> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigDbError::InvalidInput(
+            "guest_program cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(ConfigDbError::InvalidInput(
+            "guest_program contains illegal control characters".to_string(),
+        ));
+    }
+    if allow_custom {
+        return Ok(());
+    }
+    if ALLOWED_GUEST_PROGRAMS.contains(&trimmed) {
+        return Ok(());
+    }
+    // Also allow canonical system bin paths whose exact basename is allowlisted.
+    let p = Path::new(trimmed);
+    if p.is_absolute()
+        && let Some(parent) = p.parent().and_then(|d| d.to_str())
+        && matches!(parent, "/usr/local/bin" | "/usr/bin" | "/opt/homebrew/bin")
+        && let Some(base) = p.file_name().and_then(|n| n.to_str())
+        && ALLOWED_GUEST_PROGRAMS.contains(&base)
+    {
+        return Ok(());
+    }
+    Err(ConfigDbError::InvalidInput(format!(
+        "guest_program `{trimmed}` is not in the allowlist ({}) — restart vat with --allow-custom-guest-programs to permit custom binaries",
+        ALLOWED_GUEST_PROGRAMS.join(", ")
+    )))
+}
+
+/// Validates an optional `kvm_rootfs_path` to prevent mounting arbitrary host
+/// secrets (such as `/etc/shadow` or `default.sqlite3`) as `/dev/vda`.
+pub fn validate_kvm_rootfs_path(
+    raw: &str,
+    allowed_dir: Option<&Path>,
+) -> Result<(), ConfigDbError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err(ConfigDbError::InvalidInput(
+            "kvm_rootfs_path must be an absolute path".to_string(),
+        ));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    if !ext
+        .as_deref()
+        .is_some_and(|e| ALLOWED_ROOTFS_EXTENSIONS.contains(&e))
+    {
+        return Err(ConfigDbError::InvalidInput(format!(
+            "kvm_rootfs_path must end with one of: {}",
+            ALLOWED_ROOTFS_EXTENSIONS.join(", ")
+        )));
+    }
+    if let Some(dir) = allowed_dir {
+        let canon_dir = std::fs::canonicalize(dir).map_err(|e| {
+            ConfigDbError::InvalidInput(format!("invalid kvm_rootfs_dir {}: {e}", dir.display()))
+        })?;
+        let canon_file = std::fs::canonicalize(path).map_err(|e| {
+            ConfigDbError::InvalidInput(format!("kvm_rootfs_path `{trimmed}` not accessible: {e}"))
+        })?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err(ConfigDbError::InvalidInput(format!(
+                "kvm_rootfs_path `{trimmed}` escapes allowed rootfs directory {}",
+                canon_dir.display()
+            )));
+        }
+    }
+    // If the file exists on disk, verify it is a real regular file (not a symlink or device).
+    if path.symlink_metadata().is_ok() {
+        safe_fs::open_regular_nofollow(path).map_err(|e| {
+            ConfigDbError::InvalidInput(format!(
+                "kvm_rootfs_path `{trimmed}` must be a regular non-symlink file: {e}"
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use uuid::Uuid;
@@ -1010,5 +1111,62 @@ mod tests {
         assert_eq!(r5.profile.id, "claude");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn db_and_wal_files_are_0600_and_profile_validators_reject_rce_and_bad_rootfs() {
+        let dir = std::env::temp_dir().join(format!("vat-configdb-sec-{}", uuid::Uuid::new_v4()));
+        let db_path = dir.join("default.sqlite3");
+        let db = ConfigDb::open(&db_path).unwrap();
+        db.set_meta("k", "v").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "sqlite db must be 0600");
+            for suffix in ["-wal", "-shm"] {
+                let sidecar = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+                if sidecar.exists() {
+                    let smode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                    assert_eq!(smode, 0o600, "sqlite sidecar {suffix} must be 0600");
+                }
+            }
+        }
+
+        // Guest program allowlist
+        assert!(validate_guest_program("claude", false).is_ok());
+        assert!(validate_guest_program("codex", false).is_ok());
+        assert!(validate_guest_program("agy", false).is_ok());
+        assert!(validate_guest_program("/bin/sh", false).is_err());
+        assert!(validate_guest_program("python3", false).is_err());
+        assert!(validate_guest_program("/bin/sh", true).is_ok());
+
+        // KVM rootfs path validator
+        let good_rootfs = dir.join("guest.ext4");
+        std::fs::write(&good_rootfs, b"ext4").unwrap();
+        assert!(validate_kvm_rootfs_path(good_rootfs.to_str().unwrap(), Some(&dir)).is_ok());
+
+        // Reject relative paths, disallowed extensions, and outside-dir escapes.
+        assert!(validate_kvm_rootfs_path("relative.ext4", None).is_err());
+        let bad_ext = dir.join("passwd.txt");
+        std::fs::write(&bad_ext, b"x").unwrap();
+        assert!(validate_kvm_rootfs_path(bad_ext.to_str().unwrap(), Some(&dir)).is_err());
+
+        let other_dir = std::env::temp_dir().join(format!("vat-other-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let outside = other_dir.join("escape.ext4");
+        std::fs::write(&outside, b"ext4").unwrap();
+        assert!(validate_kvm_rootfs_path(outside.to_str().unwrap(), Some(&dir)).is_err());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("sym.ext4");
+            std::os::unix::fs::symlink(&good_rootfs, &link).unwrap();
+            assert!(validate_kvm_rootfs_path(link.to_str().unwrap(), Some(&dir)).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other_dir);
     }
 }

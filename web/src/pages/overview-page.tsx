@@ -149,8 +149,24 @@ export function OverviewPage() {
         <Card>
           <CardHeader className="pb-2">
             <CardDescription>{t("metricIsolation")}</CardDescription>
-            <CardTitle className="text-xl font-mono truncate">
-              {data?.isolation_mode ?? "—"}
+            <CardTitle className="flex items-center gap-2 text-xl font-mono truncate">
+              <span className="truncate">{data?.isolation_mode ?? "—"}</span>
+              {data?.isolation_strength && (
+                <Badge
+                  variant={
+                    data.isolation_strength === "weak-process"
+                      ? "default"
+                      : "secondary"
+                  }
+                  className="shrink-0 font-mono text-[10px]"
+                >
+                  {data.isolation_strength === "hardware"
+                    ? t("isolationStrengthHardware")
+                    : data.isolation_strength === "namespace"
+                      ? t("isolationStrengthNamespace")
+                      : t("isolationStrengthWeak")}
+                </Badge>
+              )}
             </CardTitle>
           </CardHeader>
           <CardContent className="text-xs text-muted-foreground">

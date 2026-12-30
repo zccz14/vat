@@ -16,16 +16,18 @@
 //! - Hardware-level time freeze: QMP `stop` freezes all vCPUs & kvmclock during
 //!   `Suspended` tool waits; QMP `cont` resumes instantaneously on `WakeSuspended`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader,
+};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, mpsc};
@@ -35,10 +37,14 @@ use crate::egress::EgressHandler;
 use crate::oracle::OracleBroker;
 use crate::oracle_server::handle_oracle_stream;
 use crate::otel::OtelHandler;
+use crate::safe_fs;
 use crate::vsock::{VMADDR_CID_ANY, VMADDR_CID_HOST, VsockListener, VsockStream};
 
 /// Internal guest mount point for host virtiofs before bind-mounting into standard Linux paths.
-pub const GUEST_VAT_ROOT: &str = "/.hostfs";
+pub const GUEST_VAT_ROOT: &str = "/.hostfs/mnt";
+const MAX_CONTROL_LINE_BYTES: usize = 1024 * 1024;
+const MAX_CONSOLE_LOG_BYTES: u64 = 1024 * 1024;
+const MAX_GUEST_STDERR_BYTES: u64 = 256 * 1024;
 /// Standard guest workspace and home directory (`cwd == $HOME == /home/user`, zero `/vat` fingerprint).
 pub const GUEST_WORKSPACE_DIR: &str = "/home/user";
 pub const GUEST_HOME_DIR: &str = "/home/user";
@@ -52,12 +58,169 @@ pub const GUEST_CODEX_SQLITE_HOME: &str = "/tmp/.codex-state";
 /// `VMADDR_PORT_ANY` lets the Linux kernel pick an unused host vsock port.
 const VMADDR_PORT_ANY: u32 = u32::MAX;
 
+const MAX_CIDS_PER_PROCESS: u32 = 256;
 static NEXT_CID_SEQ: AtomicU32 = AtomicU32::new(0);
+static ACTIVE_CIDS: OnceLock<StdMutex<HashSet<u32>>> = OnceLock::new();
 
-fn allocate_guest_cid() -> u32 {
-    let pid_band = (std::process::id() % 4096) * 32;
-    let seq = NEXT_CID_SEQ.fetch_add(1, Ordering::Relaxed) % 32;
-    100 + pid_band + seq
+fn active_cids() -> &'static StdMutex<HashSet<u32>> {
+    ACTIVE_CIDS.get_or_init(|| StdMutex::new(HashSet::new()))
+}
+
+struct CidReservation(u32);
+
+impl CidReservation {
+    fn acquire() -> std::io::Result<Self> {
+        let pid_band = (std::process::id() % 65536) * MAX_CIDS_PER_PROCESS;
+        let mut guard = active_cids().lock().unwrap_or_else(|e| e.into_inner());
+        for _ in 0..MAX_CIDS_PER_PROCESS {
+            let seq = NEXT_CID_SEQ.fetch_add(1, Ordering::Relaxed) % MAX_CIDS_PER_PROCESS;
+            let cid = 100 + pid_band + seq;
+            if guard.insert(cid) {
+                return Ok(Self(cid));
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "all KVM guest CID slots are currently in use",
+        ))
+    }
+
+    fn cid(&self) -> u32 {
+        self.0
+    }
+
+    fn into_raw(self) -> u32 {
+        let cid = self.0;
+        std::mem::forget(self);
+        cid
+    }
+}
+
+impl Drop for CidReservation {
+    fn drop(&mut self) {
+        release_guest_cid(self.0);
+    }
+}
+
+fn release_guest_cid(cid: u32) {
+    let mut guard = active_cids().lock().unwrap_or_else(|e| e.into_inner());
+    guard.remove(&cid);
+}
+
+async fn read_line_capped<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "control line exceeds maximum length",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail = buf.len();
+        if out.len() + avail > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "control line exceeds maximum length",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+fn build_virtiofsd_args(bin: &Path, sock: &Path, share_dir: &Path) -> Vec<String> {
+    let mut args = vec![
+        "--socket-path".to_string(),
+        sock.to_string_lossy().into_owned(),
+        "--shared-dir".to_string(),
+        share_dir.to_string_lossy().into_owned(),
+        "--cache".to_string(),
+        "never".to_string(),
+    ];
+
+    let help = std::process::Command::new(bin)
+        .arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .ok()
+        .map(|o| {
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        })
+        .unwrap_or_default();
+    let has_translate = help.contains("--translate-uid");
+    #[cfg(unix)]
+    let (euid, egid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    #[cfg(not(unix))]
+    let (euid, egid) = (1000u32, 1000u32);
+
+    let userns_ok = crate::runtime::linux_userns_supported();
+    if has_translate && userns_ok {
+        args.extend([
+            "--sandbox".to_string(),
+            "namespace".to_string(),
+            "--translate-uid=squash-guest:0:0:4294967295".to_string(),
+            "--translate-gid=squash-guest:0:0:4294967295".to_string(),
+            "--translate-uid=host:0:1000:1".to_string(),
+            "--translate-gid=host:0:1000:1".to_string(),
+        ]);
+    } else if euid == 0 {
+        args.extend(["--sandbox".to_string(), "chroot".to_string()]);
+        if has_translate {
+            args.extend([
+                "--translate-uid=squash-guest:0:0:4294967295".to_string(),
+                "--translate-gid=squash-guest:0:0:4294967295".to_string(),
+                "--translate-uid=host:0:1000:1".to_string(),
+                "--translate-gid=host:0:1000:1".to_string(),
+            ]);
+        }
+    } else {
+        args.extend(["--sandbox".to_string(), "none".to_string()]);
+        if has_translate {
+            args.extend([
+                format!("--translate-uid=squash-guest:0:{euid}:4294967295"),
+                format!("--translate-gid=squash-guest:0:{egid}:4294967295"),
+                format!("--translate-uid=host:{euid}:1000:1"),
+                format!("--translate-gid=host:{egid}:1000:1"),
+            ]);
+        }
+    }
+    args
+}
+
+fn qemu_supports_sandbox(qemu_bin: &Path) -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::process::Command::new(qemu_bin)
+            .args(["-sandbox", "help"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -333,8 +496,11 @@ impl KvmInstance {
 
         std::fs::create_dir_all(run_dir)?;
         std::fs::create_dir_all(share_dir)?;
+        safe_fs::set_mode_0700(run_dir);
+        safe_fs::set_mode_0700(share_dir);
 
-        let guest_cid = allocate_guest_cid();
+        let cid_guard = CidReservation::acquire()?;
+        let guest_cid = cid_guard.cid();
         let virtiofs_sock = run_dir.join("virtiofs.sock");
         let qmp_sock = run_dir.join("qmp.sock");
         let console_log = run_dir.join("console.log");
@@ -351,18 +517,10 @@ impl KvmInstance {
         let oracle_port = oracle_listener.local_port();
         let otel_port = otel_listener.local_port();
 
-        // 2. Spawn per-vat virtiofsd exposing `share_dir` with `--cache never` for instant host observation.
+        // 2. Spawn per-vat virtiofsd exposing `share_dir` with `--cache never` and sandboxing/UID translation.
+        let vfsd_args = build_virtiofsd_args(&cfg.virtiofsd_bin, &virtiofs_sock, share_dir);
         let mut virtiofsd_child = Command::new(&cfg.virtiofsd_bin)
-            .args([
-                "--socket-path",
-                &virtiofs_sock.to_string_lossy(),
-                "--shared-dir",
-                &share_dir.to_string_lossy(),
-                "--sandbox",
-                "none",
-                "--cache",
-                "never",
-            ])
+            .args(&vfsd_args)
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -381,6 +539,7 @@ impl KvmInstance {
             "virtiofsd",
         )
         .await?;
+        safe_fs::set_mode_0600(&virtiofs_sock);
 
         // 3. Spawn background vsock accept loops for Egress & Oracle, strictly gated by `peer_cid == guest_cid`.
         let mut bg_tasks = Vec::new();
@@ -454,46 +613,52 @@ impl KvmInstance {
         let chardev_arg = format!("socket,id=char0,path={}", virtiofs_sock.display());
         let vsock_arg = format!("vhost-vsock-pci,id=vsock0,guest-cid={guest_cid}");
         let qmp_arg = format!("unix:{},server=on,wait=off", qmp_sock.display());
-        let serial_arg = format!("file:{}", console_log.display());
 
         let mut qemu_cmd = Command::new(&cfg.qemu_bin);
+        qemu_cmd.args([
+            "-enable-kvm",
+            "-cpu",
+            "host",
+            "-m",
+            &mem_arg,
+            "-smp",
+            &cfg.vcpus.to_string(),
+            "-nic",
+            "none",
+            "-nodefaults",
+            "-nographic",
+            "-no-reboot",
+            "-serial",
+            "stdio",
+            "-qmp",
+            &qmp_arg,
+            "-object",
+            &memfd_obj,
+            "-numa",
+            "node,memdev=mem",
+            "-chardev",
+            &chardev_arg,
+            "-device",
+            "vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=vatfs",
+            "-device",
+            &vsock_arg,
+            "-kernel",
+            &kernel_path.to_string_lossy(),
+            "-initrd",
+            &initrd_path.to_string_lossy(),
+            "-append",
+            &append,
+        ]);
+        if qemu_supports_sandbox(&cfg.qemu_bin) {
+            qemu_cmd.args([
+                "-sandbox",
+                "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
+            ]);
+        }
         qemu_cmd
-            .args([
-                "-enable-kvm",
-                "-cpu",
-                "host",
-                "-m",
-                &mem_arg,
-                "-smp",
-                &cfg.vcpus.to_string(),
-                "-nic",
-                "none",
-                "-nodefaults",
-                "-nographic",
-                "-no-reboot",
-                "-serial",
-                &serial_arg,
-                "-qmp",
-                &qmp_arg,
-                "-object",
-                &memfd_obj,
-                "-numa",
-                "node,memdev=mem",
-                "-chardev",
-                &chardev_arg,
-                "-device",
-                "vhost-user-fs-pci,queue-size=1024,chardev=char0,tag=vatfs",
-                "-device",
-                &vsock_arg,
-                "-kernel",
-                &kernel_path.to_string_lossy(),
-                "-initrd",
-                &initrd_path.to_string_lossy(),
-                "-append",
-                &append,
-            ])
             .args(&cfg.extra_qemu_args)
-            .stdout(Stdio::null())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
@@ -511,6 +676,36 @@ impl KvmInstance {
             )
         })?;
 
+        if let Some(mut serial_out) = qemu_child.stdout.take() {
+            let log_path = console_log.clone();
+            let serial_task = tokio::spawn(async move {
+                let mut written = 0u64;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path)
+                    .await
+                    .ok();
+                safe_fs::set_mode_0600(&log_path);
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = serial_out.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if written < MAX_CONSOLE_LOG_BYTES
+                        && let Some(f) = file.as_mut()
+                    {
+                        let allow = (MAX_CONSOLE_LOG_BYTES - written).min(n as u64) as usize;
+                        if f.write_all(&buf[..allow]).await.is_ok() {
+                            written += allow as u64;
+                        }
+                    }
+                }
+            });
+            bg_tasks.push(serial_task);
+        }
+
         wait_for_socket(
             &qmp_sock,
             &mut qemu_child,
@@ -518,6 +713,7 @@ impl KvmInstance {
             "qemu-qmp",
         )
         .await?;
+        safe_fs::set_mode_0600(&qmp_sock);
         let qmp = QmpClient::connect(&qmp_sock).await?;
 
         // 5. Wait for guest `vat vm-init` to connect on the control vsock port and report ready.
@@ -549,15 +745,23 @@ impl KvmInstance {
 
         let (ctrl_read, ctrl_write) = tokio::io::split(control_stream);
         let mut ctrl_lines = BufReader::new(ctrl_read);
-        let mut ready_line = String::new();
-        tokio::time::timeout(cfg.boot_timeout, ctrl_lines.read_line(&mut ready_line))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out waiting for guest ready event",
-                )
-            })??;
+        let ready_line = tokio::time::timeout(
+            cfg.boot_timeout,
+            read_line_capped(&mut ctrl_lines, MAX_CONTROL_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for guest ready event",
+            )
+        })??
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "guest control stream closed before Ready",
+            )
+        })?;
 
         let ready_ev: GuestControlEvent = serde_json::from_str(&ready_line).map_err(|e| {
             std::io::Error::other(format!(
@@ -580,10 +784,9 @@ impl KvmInstance {
         let exit_slot = Arc::clone(&guest_exit);
         let ctrl_reader_task = tokio::spawn(async move {
             loop {
-                let mut line = String::new();
-                match ctrl_lines.read_line(&mut line).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
+                match read_line_capped(&mut ctrl_lines, MAX_CONTROL_LINE_BYTES).await {
+                    Ok(None) | Err(_) => break,
+                    Ok(Some(line)) => {
                         if let Ok(ev) = serde_json::from_str::<GuestControlEvent>(&line) {
                             match ev {
                                 GuestControlEvent::Exited { code, stderr } => {
@@ -601,6 +804,7 @@ impl KvmInstance {
         });
         bg_tasks.push(ctrl_reader_task);
 
+        let guest_cid = cid_guard.into_raw();
         Ok(Self {
             guest_cid,
             kernel_release,
@@ -718,6 +922,7 @@ impl Drop for KvmInstance {
         }
         let _ = self.qemu_child.start_kill();
         let _ = self.virtiofsd_child.start_kill();
+        release_guest_cid(self.guest_cid);
     }
 }
 
@@ -955,6 +1160,12 @@ pub async fn run_vm_init() -> Result<(), String> {
     let _ = std::fs::remove_file(GUEST_ORACLE_SOCKET);
     let unix_listener = tokio::net::UnixListener::bind(GUEST_ORACLE_SOCKET)
         .map_err(|e| format!("bind {GUEST_ORACLE_SOCKET}: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ =
+            std::fs::set_permissions(GUEST_ORACLE_SOCKET, std::fs::Permissions::from_mode(0o666));
+    }
     let oracle_port = params.oracle_port;
     tokio::spawn(async move {
         while let Ok((mut client, _)) = unix_listener.accept().await {
@@ -1037,11 +1248,10 @@ pub async fn run_vm_init() -> Result<(), String> {
 
     let mut lines = BufReader::new(read_half);
     loop {
-        let mut raw = String::new();
-        match lines.read_line(&mut raw).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let raw = match read_line_capped(&mut lines, MAX_CONTROL_LINE_BYTES).await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
         let cmd: HostControlCmd = match serde_json::from_str(&raw) {
             Ok(c) => c,
             Err(err) => {
@@ -1091,12 +1301,22 @@ pub async fn run_vm_init() -> Result<(), String> {
                     Stdio::null()
                 };
 
+                let (guest_uid, guest_gid) = detect_guest_uid_gid();
+                #[cfg(not(target_os = "linux"))]
+                let _ = (guest_uid, guest_gid);
+                #[cfg(target_os = "linux")]
+                if let Some(path) = stdout_path.as_deref() {
+                    chown_path_best_effort(Path::new(path), guest_uid, guest_gid);
+                }
+
                 let mut c = Command::new(&prog);
                 c.args(&args)
                     .current_dir(&cwd)
                     .env_clear()
                     .envs(env)
                     .env("SHELL", "/bin/sh")
+                    .env("USER", "user")
+                    .env("LOGNAME", "user")
                     .env("HTTP_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("HTTPS_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("ALL_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
@@ -1105,6 +1325,25 @@ pub async fn run_vm_init() -> Result<(), String> {
                     .stdout(stdout_stdio)
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
+
+                #[cfg(target_os = "linux")]
+                unsafe {
+                    c.pre_exec(move || {
+                        if libc::setgroups(0, std::ptr::null()) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::setgid(guest_gid) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::setuid(guest_uid) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
 
                 if persistent {
                     c.stdin(Stdio::piped());
@@ -1117,7 +1356,7 @@ pub async fn run_vm_init() -> Result<(), String> {
                         if persistent {
                             active_stdin = child.stdin.take();
                         }
-                        let mut stderr = child.stderr.take();
+                        let stderr = child.stderr.take();
                         let (kill_tx, mut kill_rx) = tokio::sync::oneshot::channel::<()>();
                         active_kill = Some(kill_tx);
                         let ev_tx_clone = ev_tx.clone();
@@ -1125,8 +1364,9 @@ pub async fn run_vm_init() -> Result<(), String> {
                         tokio::spawn(async move {
                             let stderr_task = tokio::spawn(async move {
                                 let mut buf = Vec::new();
-                                if let Some(ref mut e) = stderr {
-                                    let _ = e.read_to_end(&mut buf).await;
+                                if let Some(e) = stderr {
+                                    let mut limited = e.take(MAX_GUEST_STDERR_BYTES);
+                                    let _ = limited.read_to_end(&mut buf).await;
                                 }
                                 String::from_utf8_lossy(&buf).into_owned()
                             });
@@ -1196,6 +1436,29 @@ pub async fn run_vm_init() -> Result<(), String> {
     drop(ev_tx);
     let _ = writer_task.await;
     Ok(())
+}
+
+fn detect_guest_uid_gid() -> (u32, u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(meta) = std::fs::metadata(GUEST_WORKSPACE_DIR)
+            && meta.uid() != 0
+        {
+            return (meta.uid(), meta.gid());
+        }
+    }
+    (1000, 1000)
+}
+
+#[cfg(target_os = "linux")]
+fn chown_path_best_effort(path: &Path, uid: u32, gid: u32) {
+    use std::os::unix::ffi::OsStrExt as _;
+    if let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) {
+        unsafe {
+            let _ = libc::chown(c_path.as_ptr(), uid, gid);
+        }
+    }
 }
 
 #[cfg(test)]

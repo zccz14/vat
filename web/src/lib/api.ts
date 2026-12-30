@@ -165,9 +165,13 @@ export interface SnapshotSummary {
   created_at_ms: number;
 }
 
+export type IsolationStrength = "hardware" | "namespace" | "weak-process";
+
 export interface RuntimeOverview {
   guest_kind: string;
   isolation_mode: string;
+  isolation_strength?: IsolationStrength;
+  isolation_warning?: string | null;
   virtual_fs: boolean;
   model_suffix: string;
   driver_mode: DriverMode;
@@ -191,21 +195,24 @@ export interface RuntimeOverview {
 
 export interface HealthResponse {
   status: string;
-  version: string;
-  db_path: string;
-  profiles_count: number;
-  enabled_profiles_count: number;
-  guest_kind: string;
-  isolation_mode: string;
-  virtual_fs: boolean;
-  model_suffix: string;
-  active_vats: number;
-  max_vats: number;
-  reaped_vats: number;
-  pending_oracle_calls: number;
-  gateway_auth_enabled: boolean;
-  guest_auth_configured: boolean;
-  otel_enabled: boolean;
+  version?: string;
+  db_path?: string;
+  profiles_count?: number;
+  enabled_profiles_count?: number;
+  guest_kind?: string;
+  isolation_mode?: string;
+  isolation_strength?: IsolationStrength;
+  isolation_warning?: string | null;
+  virtual_fs?: boolean;
+  model_suffix?: string;
+  active_vats?: number;
+  max_vats?: number;
+  reaped_vats?: number;
+  pending_oracle_calls?: number;
+  gateway_auth_enabled?: boolean;
+  admin_auth_enabled?: boolean;
+  guest_auth_configured?: boolean;
+  otel_enabled?: boolean;
 }
 
 export interface ModelItem {
@@ -265,6 +272,7 @@ export interface DeviceAuthStatusResponse {
 }
 
 const API_KEY_STORAGE = "vat_gateway_api_key";
+const ADMIN_KEY_STORAGE = "vat_admin_api_key";
 
 export function getStoredApiKey(): string {
   try {
@@ -287,9 +295,44 @@ export function setStoredApiKey(key: string) {
   }
 }
 
-function authHeaders(extra?: Record<string, string>): Record<string, string> {
+export function getStoredAdminKey(): string {
+  try {
+    return sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredAdminKey(key: string) {
+  try {
+    const trimmed = key.trim();
+    if (trimmed) {
+      sessionStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
+    } else {
+      sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function adminHeaders(extra?: Record<string, string>): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
-  const key = getStoredApiKey();
+  const adminKey = getStoredAdminKey();
+  if (adminKey) {
+    headers["x-admin-key"] = adminKey;
+  } else {
+    const key = getStoredApiKey();
+    if (key) {
+      headers["x-api-key"] = key;
+    }
+  }
+  return headers;
+}
+
+function inferenceHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  const key = getStoredApiKey() || getStoredAdminKey();
   if (key) {
     headers["x-api-key"] = key;
   }
@@ -299,7 +342,7 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     ...init,
-    headers: authHeaders({
+    headers: adminHeaders({
       "Content-Type": "application/json",
       ...(init?.headers as Record<string, string> | undefined),
     }),
@@ -419,7 +462,7 @@ export const vatApi = {
           };
     const res = await fetch(endpoint, {
       method: "POST",
-      headers: authHeaders({ "Content-Type": "application/json" }),
+      headers: inferenceHeaders({ "Content-Type": "application/json" }),
       body: JSON.stringify(payload),
     });
     const hdrs: Record<string, string> = {};

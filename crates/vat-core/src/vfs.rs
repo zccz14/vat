@@ -11,6 +11,10 @@ use serde_json::{Value, json};
 use crate::oracle::{ToolCallRequest, ToolCallResult};
 use crate::vfs_proto::*;
 
+const MAX_VFS_FILE_BYTES: u64 = 32 * 1024 * 1024;
+#[cfg(target_os = "linux")]
+const MAX_VFS_CONCURRENT_WORKERS: usize = 32;
+
 const INO_STUB_CODEX: u64 = 2;
 const INO_STUB_CLAUDE: u64 = 3;
 const INO_STUB_CLAUDE_JSON: u64 = 4;
@@ -497,6 +501,9 @@ impl VirtualFs {
                 dirty,
             } = &mut node.kind
             {
+                if req.size > MAX_VFS_FILE_BYTES {
+                    return encode_error(hdr.unique, ERR_EFBIG);
+                }
                 let buf = content.get_or_insert_with(Vec::new);
                 buf.resize(req.size as usize, 0);
                 *size = req.size;
@@ -682,9 +689,13 @@ impl VirtualFs {
             return encode_error(hdr.unique, ERR_EISDIR);
         };
 
+        let end_u64 = req.offset.saturating_add(req.data.len() as u64);
+        if end_u64 > MAX_VFS_FILE_BYTES {
+            return encode_error(hdr.unique, ERR_EFBIG);
+        }
         let buf = content.get_or_insert_with(Vec::new);
         let start = req.offset as usize;
-        let end = start.saturating_add(req.data.len());
+        let end = end_u64 as usize;
         if buf.len() < end {
             buf.resize(end, 0);
         }
@@ -1020,6 +1031,7 @@ fn map_errno_str(code: &str) -> i32 {
         "EISDIR" => ERR_EISDIR,
         "ENOTEMPTY" => ERR_ENOTEMPTY,
         "EINVAL" => ERR_EINVAL,
+        "EFBIG" => ERR_EFBIG,
         _ => ERR_EIO,
     }
 }
@@ -1234,6 +1246,7 @@ fn bind_mount(src: &Path, dst: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn serve_fuse_fd(fd: i32, vfs: Arc<VirtualFs>) {
+    let inflight_workers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut buf = vec![0u8; 135_168];
     loop {
         let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len()) };
@@ -1254,12 +1267,22 @@ fn serve_fuse_fd(fd: i32, vfs: Arc<VirtualFs>) {
                 write_fuse_reply(fd, &reply);
             }
         } else {
-            let vfs_worker = Arc::clone(&vfs);
-            std::thread::spawn(move || {
-                if let Some(reply) = vfs_worker.handle_frame(&frame) {
+            let inflight = Arc::clone(&inflight_workers);
+            let prev = inflight.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if prev >= MAX_VFS_CONCURRENT_WORKERS {
+                inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                if let Some(reply) = vfs.handle_frame(&frame) {
                     write_fuse_reply(fd, &reply);
                 }
-            });
+            } else {
+                let vfs_worker = Arc::clone(&vfs);
+                std::thread::spawn(move || {
+                    if let Some(reply) = vfs_worker.handle_frame(&frame) {
+                        write_fuse_reply(fd, &reply);
+                    }
+                    inflight.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                });
+            }
         }
     }
 }

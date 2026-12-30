@@ -10,11 +10,13 @@ import {
   PauseCircle,
   Radar,
   RefreshCw,
+  ShieldAlert,
   Terminal,
 } from "lucide-react";
 import { vatApi } from "@/lib/api";
 import { useI18n, type I18nKey } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
+import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -135,8 +137,22 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Badge>
           </div>
           {healthQuery.data?.isolation_mode && (
-            <div className="mt-1.5 truncate font-mono text-[11px]">
-              {healthQuery.data.isolation_mode}
+            <div className="mt-1.5 flex items-center justify-between gap-1.5">
+              <span className="truncate font-mono text-[11px]">
+                {healthQuery.data.isolation_mode}
+              </span>
+              {healthQuery.data.isolation_strength && (
+                <Badge
+                  variant={
+                    healthQuery.data.isolation_strength === "weak-process"
+                      ? "default"
+                      : "outline"
+                  }
+                  className="shrink-0 font-mono text-[10px]"
+                >
+                  {healthQuery.data.isolation_strength}
+                </Badge>
+              )}
             </div>
           )}
         </div>
@@ -205,7 +221,20 @@ export function AppShell({ children }: { children: ReactNode }) {
         </header>
 
         <main className="flex-1 p-6">
-          <div className="mx-auto max-w-6xl space-y-6">{children}</div>
+          <div className="mx-auto max-w-6xl space-y-6">
+            {healthQuery.data?.isolation_warning && (
+              <Alert variant="error" className="flex items-start gap-2.5">
+                <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+                <div className="text-xs leading-relaxed">
+                  <span className="font-semibold">
+                    {t("isolationWeakBannerTitle")}{" "}
+                  </span>
+                  <span>{healthQuery.data.isolation_warning}</span>
+                </div>
+              </Alert>
+            )}
+            {children}
+          </div>
         </main>
       </div>
     </div>
