@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ColumnDef } from "@tanstack/react-table";
-import { KeyRound, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import { Fingerprint, Globe, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Star, Trash2 } from "lucide-react";
 import {
   vatApi,
   type AuthMode,
@@ -53,6 +53,10 @@ interface ProfileFormState {
   kvm_rootfs_path: string;
   egress_allow: string;
   upstream_proxy_url: string;
+  egress_preflight_required: boolean;
+  auto_align_timezone: boolean;
+  guest_timezone: string;
+  guest_locale: string;
 }
 
 function defaultFormForKind(kind: GuestKind): ProfileFormState {
@@ -73,6 +77,10 @@ function defaultFormForKind(kind: GuestKind): ProfileFormState {
     kvm_rootfs_path: "",
     egress_allow: "",
     upstream_proxy_url: "",
+    egress_preflight_required: false,
+    auto_align_timezone: true,
+    guest_timezone: "",
+    guest_locale: "",
   };
 }
 
@@ -91,6 +99,10 @@ function profileToForm(p: ProfileView): ProfileFormState {
     kvm_rootfs_path: p.kvm_rootfs_path ?? "",
     egress_allow: formatLines(p.egress_allow),
     upstream_proxy_url: p.upstream_proxy_url ?? "",
+    egress_preflight_required: Boolean(p.egress_preflight_required),
+    auto_align_timezone: p.auto_align_timezone ?? true,
+    guest_timezone: p.guest_timezone ?? "",
+    guest_locale: p.guest_locale ?? "",
   };
 }
 
@@ -109,6 +121,10 @@ function formToPayload(form: ProfileFormState): GuestProfileInput {
     kvm_rootfs_path: form.kvm_rootfs_path.trim() || null,
     egress_allow: parseListInput(form.egress_allow),
     upstream_proxy_url: form.upstream_proxy_url.trim() || null,
+    egress_preflight_required: form.egress_preflight_required,
+    auto_align_timezone: form.auto_align_timezone,
+    guest_timezone: form.guest_timezone.trim() || null,
+    guest_locale: form.guest_locale.trim() || null,
   };
 }
 
@@ -138,6 +154,12 @@ export function ProfilesPage() {
     useState<DeviceAuthStartResponse | null>(null);
   const [deviceStatus, setDeviceStatus] =
     useState<DeviceAuthStatusResponse | null>(null);
+
+  // Identity & Preflight dialog state
+  const [inspectProfile, setInspectProfile] = useState<ProfileView | null>(
+    null,
+  );
+  const [inspectError, setInspectError] = useState<string | null>(null);
 
   // Delete dialog state
   const [deletingProfile, setDeletingProfile] = useState<ProfileView | null>(
@@ -225,6 +247,34 @@ export function ProfilesPage() {
       invalidateAll();
     },
     onError: (err: Error) => setAuthError(err.message),
+  });
+
+  const rotateIdentityMutation = useMutation({
+    mutationFn: (id: string) => vatApi.rotateProfileIdentity(id),
+    onSuccess: (updated) => {
+      setInspectError(null);
+      setPageError(null);
+      setInspectProfile((prev) => (prev?.id === updated.id ? updated : prev));
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setInspectError(err.message);
+      setPageError(err.message);
+    },
+  });
+
+  const preflightMutation = useMutation({
+    mutationFn: (id: string) => vatApi.runProfilePreflight(id),
+    onSuccess: (updated) => {
+      setInspectError(null);
+      setPageError(null);
+      setInspectProfile((prev) => (prev?.id === updated.id ? updated : prev));
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setInspectError(err.message);
+      setPageError(err.message);
+    },
   });
 
   const filteredProfiles = useMemo(() => {
@@ -356,6 +406,56 @@ export function ProfilesPage() {
         },
       },
       {
+        id: "identity",
+        header: t("profilesColIdentity"),
+        cell: ({ row }) => {
+          const id = row.original.guest_identity;
+          return id ? (
+            <div className="space-y-0.5">
+              <div className="font-mono text-xs font-medium">{id.hostname}</div>
+              <div className="text-[11px] text-muted-foreground truncate max-w-[170px]">
+                {id.manufacturer} · {id.product_name}
+              </div>
+            </div>
+          ) : (
+            <span className="text-xs text-muted-foreground">—</span>
+          );
+        },
+      },
+      {
+        id: "egress",
+        header: t("profilesColEgress"),
+        cell: ({ row }) => {
+          const p = row.original;
+          const pf = p.egress_preflight_status;
+          return (
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1">
+                <Badge
+                  variant={p.egress_gate_open ? "secondary" : "default"}
+                  className="text-[10px]"
+                >
+                  {p.egress_gate_open
+                    ? t("egressGateOpen")
+                    : t("egressGateClosed")}
+                </Badge>
+                {pf?.country_code && (
+                  <Badge variant="outline" className="font-mono text-[10px]">
+                    {pf.country_code}
+                  </Badge>
+                )}
+              </div>
+              <div className="font-mono text-[11px] text-muted-foreground truncate max-w-[180px]">
+                {pf?.exit_ip ?? p.effective_timezone ?? "—"}
+                {pf?.exit_ip && p.effective_timezone
+                  ? ` · ${p.effective_timezone}`
+                  : ""}
+              </div>
+            </div>
+          );
+        },
+      },
+      {
         id: "status",
         header: t("profilesColStatus"),
         cell: ({ row }) => {
@@ -405,6 +505,17 @@ export function ProfilesPage() {
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 <span>{t("profilesAuth")}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  setInspectError(null);
+                  setInspectProfile(p);
+                }}
+              >
+                <Fingerprint className="h-3.5 w-3.5" />
+                <span>{t("identityInspect")}</span>
               </Button>
               <Button
                 variant="outline"
@@ -645,6 +756,56 @@ export function ProfilesPage() {
                   setForm({ ...form, upstream_proxy_url: e.target.value })
                 }
                 placeholder="http://127.0.0.1:7890"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldGuestTimezone")}
+              </label>
+              <Input
+                value={form.guest_timezone}
+                onChange={(e) =>
+                  setForm({ ...form, guest_timezone: e.target.value })
+                }
+                placeholder="America/Los_Angeles"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldGuestLocale")}
+              </label>
+              <Input
+                value={form.guest_locale}
+                onChange={(e) =>
+                  setForm({ ...form, guest_locale: e.target.value })
+                }
+                placeholder="en_US.UTF-8"
+              />
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border px-3 py-2 sm:col-span-2">
+              <span className="text-xs font-medium">
+                {t("fieldEgressPreflightRequired")}
+              </span>
+              <Switch
+                checked={form.egress_preflight_required}
+                onCheckedChange={(v) =>
+                  setForm({ ...form, egress_preflight_required: v })
+                }
+              />
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border px-3 py-2 sm:col-span-2">
+              <span className="text-xs font-medium">
+                {t("fieldAutoAlignTimezone")}
+              </span>
+              <Switch
+                checked={form.auto_align_timezone}
+                onCheckedChange={(v) =>
+                  setForm({ ...form, auto_align_timezone: v })
+                }
               />
             </div>
 
@@ -926,6 +1087,197 @@ export function ProfilesPage() {
               )}
             </TabsContent>
           </Tabs>
+        </DialogContent>
+      </Dialog>
+
+      {/* Hardware Identity & Egress Preflight Dialog */}
+      <Dialog
+        open={Boolean(inspectProfile)}
+        onOpenChange={(open) => !open && setInspectProfile(null)}
+      >
+        <DialogContent className="max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>
+              {t("identityDialogTitle")} ·{" "}
+              <span className="font-mono">{inspectProfile?.id}</span>
+            </DialogTitle>
+            <DialogDescription>
+              {inspectProfile?.label} ({inspectProfile?.guest_kind})
+            </DialogDescription>
+          </DialogHeader>
+
+          {inspectError && <Alert variant="error">{inspectError}</Alert>}
+
+          {inspectProfile && (
+            <div className="space-y-5 text-xs">
+              <div className="rounded-md border p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium text-sm">
+                    <Fingerprint className="h-4 w-4" />
+                    <span>{t("identitySectionTitle")}</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={rotateIdentityMutation.isPending}
+                    onClick={() =>
+                      rotateIdentityMutation.mutate(inspectProfile.id)
+                    }
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                    <span>
+                      {rotateIdentityMutation.isPending
+                        ? t("identityRotating")
+                        : t("identityRotate")}
+                    </span>
+                  </Button>
+                </div>
+
+                {inspectProfile.guest_identity ? (
+                  <div className="grid gap-2.5 sm:grid-cols-2 font-mono">
+                    <div>
+                      <div className="font-sans text-muted-foreground">
+                        {t("identityHostname")}
+                      </div>
+                      <div className="mt-0.5 font-medium">
+                        {inspectProfile.guest_identity.hostname}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-sans text-muted-foreground">
+                        {t("identityHardware")}
+                      </div>
+                      <div className="mt-0.5">
+                        {inspectProfile.guest_identity.manufacturer} ·{" "}
+                        {inspectProfile.guest_identity.product_name} (
+                        {inspectProfile.guest_identity.board_product})
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-sans text-muted-foreground">
+                        {t("identityUuid")}
+                      </div>
+                      <div className="mt-0.5 break-all">
+                        {inspectProfile.guest_identity.vm_uuid}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-sans text-muted-foreground">
+                        {t("identityMachineId")}
+                      </div>
+                      <div className="mt-0.5 break-all">
+                        {inspectProfile.guest_identity.machine_id}
+                      </div>
+                    </div>
+                    <div className="sm:col-span-2">
+                      <div className="font-sans text-muted-foreground">
+                        {t("identitySerials")}
+                      </div>
+                      <div className="mt-0.5 break-all">
+                        {inspectProfile.guest_identity.system_serial} /{" "}
+                        {inspectProfile.guest_identity.board_serial} /{" "}
+                        {inspectProfile.guest_identity.chassis_serial}
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="text-muted-foreground">—</div>
+                )}
+              </div>
+
+              <div className="rounded-md border p-4 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium text-sm">
+                    <Globe className="h-4 w-4" />
+                    <span>{t("egressPreflightSectionTitle")}</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    disabled={preflightMutation.isPending}
+                    onClick={() => preflightMutation.mutate(inspectProfile.id)}
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" />
+                    <span>
+                      {preflightMutation.isPending
+                        ? t("egressPreflightRunning")
+                        : t("egressPreflightRun")}
+                    </span>
+                  </Button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge
+                    variant={
+                      inspectProfile.egress_gate_open ? "secondary" : "default"
+                    }
+                  >
+                    {inspectProfile.egress_gate_open
+                      ? t("egressGateOpen")
+                      : t("egressGateClosed")}
+                  </Badge>
+                  <Badge variant="outline">
+                    {inspectProfile.egress_preflight_status?.state === "passed"
+                      ? t("egressPreflightPassed")
+                      : inspectProfile.egress_preflight_status?.state ===
+                          "failed"
+                        ? t("egressPreflightFailed")
+                        : t("egressPreflightUnverified")}
+                  </Badge>
+                </div>
+
+                <div className="grid gap-2.5 sm:grid-cols-2 font-mono">
+                  <div>
+                    <div className="font-sans text-muted-foreground">
+                      {t("egressExitIp")}
+                    </div>
+                    <div className="mt-0.5">
+                      {inspectProfile.egress_preflight_status?.exit_ip ?? "—"}
+                      {inspectProfile.egress_preflight_status?.country_code
+                        ? ` (${inspectProfile.egress_preflight_status.country_code})`
+                        : ""}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-muted-foreground">
+                      {t("egressEffectiveTz")}
+                    </div>
+                    <div className="mt-0.5">
+                      {inspectProfile.effective_timezone ?? "—"} /{" "}
+                      {inspectProfile.effective_locale ?? "—"}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-muted-foreground">
+                      {t("egressViaProxy")}
+                    </div>
+                    <div className="mt-0.5 break-all">
+                      {inspectProfile.egress_preflight_status?.proxy_redacted ??
+                        (inspectProfile.upstream_proxy_url
+                          ? inspectProfile.upstream_proxy_url
+                          : "direct")}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="font-sans text-muted-foreground">
+                      {t("egressLatency")}
+                    </div>
+                    <div className="mt-0.5">
+                      {inspectProfile.egress_preflight_status?.latency_ms !=
+                      null
+                        ? `${inspectProfile.egress_preflight_status.latency_ms} ms`
+                        : "—"}
+                    </div>
+                  </div>
+                </div>
+
+                {inspectProfile.egress_preflight_status?.error && (
+                  <Alert variant="error">
+                    {inspectProfile.egress_preflight_status.error}
+                  </Alert>
+                )}
+              </div>
+            </div>
+          )}
         </DialogContent>
       </Dialog>
 

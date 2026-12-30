@@ -20,7 +20,9 @@ use crate::auth::{
 };
 use crate::clock::now_unix_ms;
 use crate::egress::{EgressPolicy, UpstreamProxyConfig};
+use crate::egress_preflight::{EgressPreflightStatus, sanitize_locale, sanitize_timezone};
 use crate::fs_layout::GuestKind;
+use crate::guest_identity::GuestIdentity;
 use crate::runtime::{DriverMode, resolve_proxy_model};
 use crate::safe_fs;
 
@@ -59,6 +61,18 @@ pub struct GuestProfile {
     pub egress_allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_identity: Option<GuestIdentity>,
+    #[serde(default)]
+    pub egress_preflight_required: bool,
+    #[serde(default = "default_true")]
+    pub auto_align_timezone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_locale: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_preflight_status: Option<EgressPreflightStatus>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
 }
@@ -104,6 +118,47 @@ impl GuestProfile {
         policy.allow_private_ips = allow_private_ips;
         Ok(policy.with_upstream_proxy(upstream))
     }
+
+    /// Effective guest `TZ` (explicit manual override > auto-aligned preflight timezone).
+    pub fn effective_timezone(&self) -> Option<String> {
+        if let Some(tz) = self.guest_timezone.as_deref().and_then(sanitize_timezone) {
+            return Some(tz);
+        }
+        if self.auto_align_timezone {
+            return self
+                .egress_preflight_status
+                .as_ref()
+                .filter(|s| s.is_passed())
+                .and_then(|s| s.timezone.as_deref())
+                .and_then(sanitize_timezone);
+        }
+        None
+    }
+
+    /// Effective guest `LANG` (explicit manual override > auto-aligned preflight locale).
+    pub fn effective_locale(&self) -> Option<String> {
+        if let Some(loc) = self.guest_locale.as_deref().and_then(sanitize_locale) {
+            return Some(loc);
+        }
+        if self.auto_align_timezone {
+            return self
+                .egress_preflight_status
+                .as_ref()
+                .filter(|s| s.is_passed())
+                .and_then(|s| s.locale.as_deref())
+                .and_then(sanitize_locale);
+        }
+        None
+    }
+
+    /// Whether the profile's fail-closed egress gate is currently open.
+    pub fn egress_gate_open(&self) -> bool {
+        !self.egress_preflight_required
+            || self
+                .egress_preflight_status
+                .as_ref()
+                .is_some_and(EgressPreflightStatus::is_passed)
+    }
 }
 
 /// Control-plane payload accepted by `POST /v1/profiles` and `PUT /v1/profiles/{id}`.
@@ -133,6 +188,14 @@ pub struct GuestProfileInput {
     pub egress_allow: Vec<String>,
     #[serde(default)]
     pub upstream_proxy_url: Option<String>,
+    #[serde(default)]
+    pub egress_preflight_required: bool,
+    #[serde(default = "default_true")]
+    pub auto_align_timezone: bool,
+    #[serde(default)]
+    pub guest_timezone: Option<String>,
+    #[serde(default)]
+    pub guest_locale: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -146,6 +209,11 @@ pub struct ProfileView {
     pub profile: GuestProfile,
     pub effective_model_patterns: Vec<String>,
     pub effective_exposed_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_timezone: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_locale: Option<String>,
+    pub egress_gate_open: bool,
     pub auth: AuthStatus,
 }
 
@@ -493,6 +561,12 @@ impl ConfigDb {
                 kvm_rootfs_path TEXT,
                 egress_allow_json TEXT NOT NULL DEFAULT '[]',
                 upstream_proxy_url TEXT,
+                guest_identity_json TEXT,
+                egress_preflight_required INTEGER NOT NULL DEFAULT 0,
+                auto_align_timezone INTEGER NOT NULL DEFAULT 1,
+                guest_timezone TEXT,
+                guest_locale TEXT,
+                egress_preflight_json TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
@@ -506,13 +580,13 @@ impl ConfigDb {
             );",
         )?;
 
+        migrate_guest_profiles_schema(&conn)?;
         let db = Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
         };
-        if db.get_meta("schema_version")?.is_none() {
-            db.set_meta("schema_version", "1")?;
-        }
+        db.backfill_missing_identities()?;
+        db.set_meta("schema_version", "2")?;
         harden_sqlite_file_modes(path);
         Ok(db)
     }
@@ -576,7 +650,9 @@ impl ConfigDb {
         let mut stmt = conn.prepare(
             "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                     driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                    egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
+                    egress_allow_json, upstream_proxy_url, guest_identity_json,
+                    egress_preflight_required, auto_align_timezone, guest_timezone,
+                    guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
              FROM guest_profiles
              ORDER BY is_default DESC, created_at_ms ASC, id ASC",
         )?;
@@ -594,7 +670,9 @@ impl ConfigDb {
             .query_row(
                 "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                         driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                        egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
+                        egress_allow_json, upstream_proxy_url, guest_identity_json,
+                        egress_preflight_required, auto_align_timezone, guest_timezone,
+                        guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
                  FROM guest_profiles WHERE id = ?1",
                 [id],
                 row_to_profile,
@@ -656,6 +734,18 @@ impl ConfigDb {
             UpstreamProxyConfig::parse(url)
                 .map_err(|e| ConfigDbError::InvalidInput(format!("upstream_proxy_url: {e}")))?;
         }
+        let guest_timezone = match input.guest_timezone.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(sanitize_timezone(raw).ok_or_else(|| {
+                ConfigDbError::InvalidInput(format!("invalid guest_timezone `{raw}`"))
+            })?),
+            _ => None,
+        };
+        let guest_locale = match input.guest_locale.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(sanitize_locale(raw).ok_or_else(|| {
+                ConfigDbError::InvalidInput(format!("invalid guest_locale `{raw}`"))
+            })?),
+            _ => None,
+        };
 
         let clean_vec = |items: Vec<String>| -> Vec<String> {
             items
@@ -684,18 +774,22 @@ impl ConfigDb {
 
         let existing_count: i64 =
             tx.query_row("SELECT COUNT(*) FROM guest_profiles", [], |r| r.get(0))?;
-        let existing_created: Option<(i64, i64)> = tx
+        type ExistingRow = (i64, i64, Option<String>, Option<String>, Option<String>);
+        let existing_row: Option<ExistingRow> = tx
             .query_row(
-                "SELECT created_at_ms, is_default FROM guest_profiles WHERE id = ?1",
+                "SELECT created_at_ms, is_default, guest_identity_json, upstream_proxy_url, egress_preflight_json
+                 FROM guest_profiles WHERE id = ?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
 
         let is_default = if existing_count == 0 || input.is_default {
             true
         } else {
-            existing_created.is_some_and(|(_, was_def)| was_def != 0)
+            existing_row
+                .as_ref()
+                .is_some_and(|(_, was_def, _, _, _)| *was_def != 0)
         };
         if is_default {
             tx.execute(
@@ -704,13 +798,34 @@ impl ConfigDb {
             )?;
         }
 
-        let created_at_ms = existing_created.map(|(c, _)| c).unwrap_or(now);
+        let created_at_ms = existing_row
+            .as_ref()
+            .map(|(c, _, _, _, _)| *c)
+            .unwrap_or(now);
+        let guest_identity_json = existing_row
+            .as_ref()
+            .and_then(|(_, _, id_json, _, _)| id_json.clone())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                serde_json::to_string(&GuestIdentity::generate())
+                    .expect("GuestIdentity serializes cleanly")
+            });
+        // Reset persisted egress preflight status whenever upstream_proxy_url changes
+        // so the fail-closed gate must be re-verified against the new proxy.
+        let egress_preflight_json = match existing_row.as_ref() {
+            Some((_, _, _, old_proxy, old_preflight)) if *old_proxy == upstream_proxy_url => {
+                old_preflight.clone()
+            }
+            _ => None,
+        };
         tx.execute(
             "INSERT INTO guest_profiles (
                 id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                 driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                egress_allow_json, upstream_proxy_url, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                egress_allow_json, upstream_proxy_url, guest_identity_json,
+                egress_preflight_required, auto_align_timezone, guest_timezone,
+                guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 guest_kind = excluded.guest_kind,
@@ -724,6 +839,12 @@ impl ConfigDb {
                 kvm_rootfs_path = excluded.kvm_rootfs_path,
                 egress_allow_json = excluded.egress_allow_json,
                 upstream_proxy_url = excluded.upstream_proxy_url,
+                guest_identity_json = excluded.guest_identity_json,
+                egress_preflight_required = excluded.egress_preflight_required,
+                auto_align_timezone = excluded.auto_align_timezone,
+                guest_timezone = excluded.guest_timezone,
+                guest_locale = excluded.guest_locale,
+                egress_preflight_json = excluded.egress_preflight_json,
                 updated_at_ms = excluded.updated_at_ms",
             params![
                 id,
@@ -739,6 +860,12 @@ impl ConfigDb {
                 kvm_rootfs_path,
                 egress_allow_json,
                 upstream_proxy_url,
+                guest_identity_json,
+                if input.egress_preflight_required { 1_i64 } else { 0_i64 },
+                if input.auto_align_timezone { 1_i64 } else { 0_i64 },
+                guest_timezone,
+                guest_locale,
+                egress_preflight_json,
                 created_at_ms,
                 now,
             ],
@@ -879,22 +1006,131 @@ impl ConfigDb {
         ))
     }
 
+    /// Rotates and persists a fresh randomized hardware & OS identity for `profile_id`.
+    pub fn rotate_profile_identity(&self, profile_id: &str) -> Result<GuestProfile, ConfigDbError> {
+        if self.get_profile(profile_id)?.is_none() {
+            return Err(ConfigDbError::NotFound(profile_id.to_string()));
+        }
+        let identity = GuestIdentity::generate();
+        let identity_json = serde_json::to_string(&identity)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        conn.execute(
+            "UPDATE guest_profiles SET guest_identity_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![identity_json, now_unix_ms(), profile_id],
+        )?;
+        drop(conn);
+        self.get_profile(profile_id)?
+            .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))
+    }
+
+    /// Persists the latest egress preflight probe result for `profile_id`.
+    pub fn set_profile_egress_preflight(
+        &self,
+        profile_id: &str,
+        status: &EgressPreflightStatus,
+    ) -> Result<GuestProfile, ConfigDbError> {
+        if self.get_profile(profile_id)?.is_none() {
+            return Err(ConfigDbError::NotFound(profile_id.to_string()));
+        }
+        let status_json = serde_json::to_string(status)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        conn.execute(
+            "UPDATE guest_profiles SET egress_preflight_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![status_json, now_unix_ms(), profile_id],
+        )?;
+        drop(conn);
+        self.get_profile(profile_id)?
+            .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))
+    }
+
+    fn backfill_missing_identities(&self) -> Result<(), ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id FROM guest_profiles WHERE guest_identity_json IS NULL OR TRIM(guest_identity_json) = ''",
+        )?;
+        let ids: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for id in ids {
+            let identity_json = serde_json::to_string(&GuestIdentity::generate())
+                .expect("GuestIdentity serializes cleanly");
+            conn.execute(
+                "UPDATE guest_profiles SET guest_identity_json = ?1 WHERE id = ?2",
+                params![identity_json, id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn profile_view(&self, profile: GuestProfile) -> Result<ProfileView, ConfigDbError> {
+        let auth = self.profile_auth_status(&profile)?;
+        let effective_model_patterns = profile.effective_model_patterns();
+        let effective_exposed_models = profile.effective_exposed_models();
+        let effective_timezone = profile.effective_timezone();
+        let effective_locale = profile.effective_locale();
+        let egress_gate_open = profile.egress_gate_open();
+        Ok(ProfileView {
+            profile,
+            effective_model_patterns,
+            effective_exposed_models,
+            effective_timezone,
+            effective_locale,
+            egress_gate_open,
+            auth,
+        })
+    }
+
     pub fn list_profile_views(&self) -> Result<Vec<ProfileView>, ConfigDbError> {
         let profiles = self.list_profiles()?;
         let mut views = Vec::with_capacity(profiles.len());
         for profile in profiles {
-            let auth = self.profile_auth_status(&profile)?;
-            let effective_model_patterns = profile.effective_model_patterns();
-            let effective_exposed_models = profile.effective_exposed_models();
-            views.push(ProfileView {
-                profile,
-                effective_model_patterns,
-                effective_exposed_models,
-                auth,
-            });
+            views.push(self.profile_view(profile)?);
         }
         Ok(views)
     }
+}
+
+fn migrate_guest_profiles_schema(conn: &Connection) -> Result<(), ConfigDbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(guest_profiles)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    let migrations: &[(&str, &str)] = &[
+        (
+            "guest_identity_json",
+            "ALTER TABLE guest_profiles ADD COLUMN guest_identity_json TEXT",
+        ),
+        (
+            "egress_preflight_required",
+            "ALTER TABLE guest_profiles ADD COLUMN egress_preflight_required INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "auto_align_timezone",
+            "ALTER TABLE guest_profiles ADD COLUMN auto_align_timezone INTEGER NOT NULL DEFAULT 1",
+        ),
+        (
+            "guest_timezone",
+            "ALTER TABLE guest_profiles ADD COLUMN guest_timezone TEXT",
+        ),
+        (
+            "guest_locale",
+            "ALTER TABLE guest_profiles ADD COLUMN guest_locale TEXT",
+        ),
+        (
+            "egress_preflight_json",
+            "ALTER TABLE guest_profiles ADD COLUMN egress_preflight_json TEXT",
+        ),
+    ];
+    for (col, sql) in migrations {
+        if !cols.iter().any(|c| c == col) {
+            conn.execute_batch(sql)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_profile_id(raw: &str) -> Result<String, ConfigDbError> {
@@ -949,6 +1185,10 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
     let patterns_json: String = r.get(8)?;
     let models_json: String = r.get(9)?;
     let egress_json: String = r.get(11)?;
+    let identity_json: Option<String> = r.get(13)?;
+    let preflight_req_int: i64 = r.get(14)?;
+    let auto_tz_int: i64 = r.get(15)?;
+    let preflight_json: Option<String> = r.get(18)?;
 
     Ok(GuestProfile {
         id: r.get(0)?,
@@ -964,8 +1204,18 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
         kvm_rootfs_path: r.get(10)?,
         egress_allow: serde_json::from_str(&egress_json).unwrap_or_default(),
         upstream_proxy_url: r.get(12)?,
-        created_at_ms: r.get(13)?,
-        updated_at_ms: r.get(14)?,
+        guest_identity: identity_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        egress_preflight_required: preflight_req_int != 0,
+        auto_align_timezone: auto_tz_int != 0,
+        guest_timezone: r.get(16)?,
+        guest_locale: r.get(17)?,
+        egress_preflight_status: preflight_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        created_at_ms: r.get(19)?,
+        updated_at_ms: r.get(20)?,
     })
 }
 
@@ -1129,7 +1379,7 @@ mod tests {
         let (dir, path) = temp_db_path("crud");
         let db = ConfigDb::open(&path).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-        assert_eq!(db.get_meta("schema_version").unwrap().as_deref(), Some("1"));
+        assert_eq!(db.get_meta("schema_version").unwrap().as_deref(), Some("2"));
 
         db.set_meta("site_name", "vat-prod").unwrap();
         assert_eq!(
@@ -1154,6 +1404,10 @@ mod tests {
                 kvm_rootfs_path: Some("/srv/vat/claude-rootfs.ext4".to_string()),
                 egress_allow: vec![],
                 upstream_proxy_url: None,
+                egress_preflight_required: false,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
             })
             .unwrap();
         assert!(claude.is_default);
@@ -1174,6 +1428,10 @@ mod tests {
                 kvm_rootfs_path: Some("/srv/vat/codex-rootfs.ext4".to_string()),
                 egress_allow: vec![],
                 upstream_proxy_url: None,
+                egress_preflight_required: false,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
             })
             .unwrap();
         assert!(codex.is_default);
@@ -1222,6 +1480,10 @@ mod tests {
                 kvm_rootfs_path: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
+                egress_preflight_required: false,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
             })
             .unwrap();
         let codex = db
@@ -1239,6 +1501,10 @@ mod tests {
                 kvm_rootfs_path: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
+                egress_preflight_required: false,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
             })
             .unwrap();
         let agy = db
@@ -1256,6 +1522,10 @@ mod tests {
                 kvm_rootfs_path: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
+                egress_preflight_required: false,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
             })
             .unwrap();
 
@@ -1413,5 +1683,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other_dir);
+    }
+
+    #[test]
+    fn profile_identity_persistence_rotation_and_preflight_invalidation_work() {
+        use crate::egress_preflight::{EgressPreflightStatus, PreflightState};
+
+        let (dir, path) = temp_db_path("identity-preflight");
+        let db = ConfigDb::open(&path).unwrap();
+
+        let created = db
+            .upsert_profile(GuestProfileInput {
+                id: "jp-claude".to_string(),
+                label: Some("JP Claude".to_string()),
+                guest_kind: GuestKind::Claude,
+                enabled: true,
+                is_default: true,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: None,
+                egress_allow: vec![],
+                upstream_proxy_url: Some("http://127.0.0.1:7890".to_string()),
+                egress_preflight_required: true,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
+            })
+            .unwrap();
+
+        let id1 = created
+            .guest_identity
+            .clone()
+            .expect("profile should persist auto-generated hardware identity");
+        assert!(id1.validate().is_ok());
+        assert!(!created.egress_gate_open());
+        assert_eq!(created.effective_timezone(), None);
+
+        // Rotate identity and confirm persistence across reload.
+        let rotated = db.rotate_profile_identity("jp-claude").unwrap();
+        let id2 = rotated.guest_identity.expect("rotated identity");
+        assert_ne!(id1.vm_uuid, id2.vm_uuid);
+        assert_ne!(id1.machine_id, id2.machine_id);
+        let reloaded = db.get_profile("jp-claude").unwrap().unwrap();
+        assert_eq!(reloaded.guest_identity.as_ref(), Some(&id2));
+
+        // Record passed preflight status -> gate opens & TZ/Locale auto-align.
+        let passed = EgressPreflightStatus {
+            state: PreflightState::Passed,
+            checked_at_ms: 1_700_000_000_000,
+            via_upstream_proxy: true,
+            proxy_redacted: Some("http://127.0.0.1:7890".to_string()),
+            exit_ip: Some("203.0.113.88".to_string()),
+            country_code: Some("JP".to_string()),
+            timezone: Some("Asia/Tokyo".to_string()),
+            locale: Some("ja_JP.UTF-8".to_string()),
+            probe_endpoint: Some("https://ipwho.is/".to_string()),
+            latency_ms: Some(42),
+            error: None,
+        };
+        let after_pf = db
+            .set_profile_egress_preflight("jp-claude", &passed)
+            .unwrap();
+        assert!(after_pf.egress_gate_open());
+        assert_eq!(after_pf.effective_timezone().as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(after_pf.effective_locale().as_deref(), Some("ja_JP.UTF-8"));
+
+        // Changing upstream_proxy_url must invalidate prior preflight status and close gate.
+        let changed_proxy = db
+            .upsert_profile(GuestProfileInput {
+                id: "jp-claude".to_string(),
+                label: Some("JP Claude".to_string()),
+                guest_kind: GuestKind::Claude,
+                enabled: true,
+                is_default: true,
+                guest_program: None,
+                guest_args: vec![],
+                driver_mode: None,
+                model_patterns: vec![],
+                exposed_models: vec![],
+                kvm_rootfs_path: None,
+                egress_allow: vec![],
+                upstream_proxy_url: Some("http://127.0.0.1:7891".to_string()),
+                egress_preflight_required: true,
+                auto_align_timezone: true,
+                guest_timezone: None,
+                guest_locale: None,
+            })
+            .unwrap();
+        assert!(changed_proxy.egress_preflight_status.is_none());
+        assert!(!changed_proxy.egress_gate_open());
+        // Hardware identity must stay intact across routine profile edits.
+        assert_eq!(changed_proxy.guest_identity.as_ref(), Some(&id2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

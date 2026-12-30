@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 use vat::api::{GatewayAuthConfig, build_app_with_auth};
+use vat_core::config_db::ConfigDb;
 use vat_core::egress::{EgressPolicy, UpstreamProxyConfig};
 use vat_core::fs_layout::GuestKind;
 use vat_core::kvm::KvmConfig;
@@ -35,25 +36,13 @@ fn default_data_dir() -> PathBuf {
 
 fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, String> {
     let mut listen: SocketAddr = "127.0.0.1:8787".parse().expect("valid default addr");
-    let mut api_key: Option<String> = std::env::var("VAT_API_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-    let mut admin_key: Option<String> = std::env::var("VAT_ADMIN_KEY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let mut api_key: Option<String> = None;
+    let mut admin_key: Option<String> = None;
     let mut allow_unauthenticated_remote = false;
-    let mut allow_custom_guest_programs = std::env::var("VAT_ALLOW_CUSTOM_GUEST_PROGRAMS")
-        .ok()
-        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
-    let mut kvm_rootfs_dir: Option<PathBuf> = std::env::var("VAT_KVM_ROOTFS_DIR")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let mut allow_custom_guest_programs = false;
+    let mut kvm_rootfs_dir: Option<PathBuf> = None;
     let mut data_dir = default_data_dir();
-    let mut db_path: Option<PathBuf> = std::env::var("VAT_DB_PATH")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(PathBuf::from);
+    let mut db_path: Option<PathBuf> = None;
     let mut oracle_bin = default_oracle_bin();
     let mut guest_kind = GuestKind::Auto;
     let mut guest_program: Option<String> = None;
@@ -64,16 +53,13 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     let mut egress_allow_private = false;
     let mut enable_egress_proxy = true;
     let mut enable_otel = true;
-    let mut upstream_proxy_raw: Option<String> = std::env::var("VAT_UPSTREAM_PROXY")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let mut upstream_proxy_raw: Option<String> = None;
     let mut upstream_proxy_insecure = false;
     let mut parallel_settle_ms: u64 = 80;
     let mut turn_timeout_ms: u64 = 120_000;
     let mut idle_ttl_secs: u64 = 600;
     let mut max_vats: usize = 16;
-    let mut model_suffix: String =
-        std::env::var("VAT_MODEL_SUFFIX").unwrap_or_else(|_| DEFAULT_MODEL_SUFFIX.to_string());
+    let mut model_suffix_opt: Option<String> = None;
     let mut passthrough_env: Vec<String> = Vec::new();
     let mut kvm = KvmConfig::default();
 
@@ -245,9 +231,9 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
                     .map_err(|e| format!("invalid --max-vats `{raw}`: {e}"))?;
             }
             "--model-suffix" => {
-                model_suffix = it.next().ok_or(
+                model_suffix_opt = Some(it.next().ok_or(
                     "--model-suffix requires a suffix string (or empty string to disable)",
-                )?;
+                )?);
             }
             "--passthrough-env" => {
                 passthrough_env.push(it.next().ok_or("--passthrough-env requires a var name")?);
@@ -301,7 +287,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     config.turn_timeout = Duration::from_millis(turn_timeout_ms);
     config.idle_ttl = Duration::from_secs(idle_ttl_secs);
     config.max_vats = max_vats;
-    config.model_suffix = model_suffix;
+    config.model_suffix = model_suffix_opt.unwrap_or_else(|| DEFAULT_MODEL_SUFFIX.to_string());
     config.passthrough_env = passthrough_env;
     config.allow_custom_guest_programs = allow_custom_guest_programs;
     config.kvm_rootfs_dir = kvm_rootfs_dir;
@@ -362,13 +348,17 @@ async fn main() -> ExitCode {
         )
         .init();
 
-    let cli = match parse_cli(raw_args.into_iter().skip(1)) {
+    let mut cli = match parse_cli(raw_args.into_iter().skip(1)) {
         Ok(c) => c,
         Err(err) => {
             eprintln!("error: {err}");
             return ExitCode::from(2);
         }
     };
+
+    // Hydrate unified host-server configuration from SQLite `app_meta` whenever
+    // not explicitly overridden on the command line (zero env-var config mode).
+    hydrate_cli_from_sqlite(&mut cli);
 
     if !cli.listen.ip().is_loopback()
         && cli.api_key.is_none()
@@ -438,6 +428,64 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+fn hydrate_cli_from_sqlite(cli: &mut GatewayCli) {
+    let resolved_db_path = cli
+        .config
+        .db_path
+        .clone()
+        .unwrap_or_else(|| cli.config.data_dir.join("default.sqlite3"));
+    if let Ok(db) = ConfigDb::open(&resolved_db_path) {
+        if cli.api_key.is_none() {
+            cli.api_key = db
+                .get_meta("gateway.api_key")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if cli.admin_key.is_none() {
+            cli.admin_key = db
+                .get_meta("gateway.admin_key")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+        }
+        if cli.config.egress_policy.upstream_proxy.is_none()
+            && let Some(raw_proxy) = db
+                .get_meta("egress.upstream_proxy")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            match UpstreamProxyConfig::parse(&raw_proxy) {
+                Ok(mut cfg) => {
+                    cfg.insecure_skip_verify = db
+                        .get_meta("egress.upstream_proxy_insecure")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+                    cli.config.egress_policy.upstream_proxy = Some(cfg);
+                }
+                Err(err) => {
+                    tracing::warn!("ignoring invalid SQLite egress.upstream_proxy: {err}");
+                }
+            }
+        }
+        if cli.config.kvm_rootfs_dir.is_none()
+            && let Some(dir) = db
+                .get_meta("kvm.rootfs_dir")
+                .ok()
+                .flatten()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        {
+            cli.config.kvm_rootfs_dir = Some(PathBuf::from(dir));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -617,5 +665,55 @@ mod tests {
                 .egress_policy
                 .is_target_allowed("api.openai.com", 443)
         );
+    }
+
+    #[test]
+    fn hydrates_server_defaults_from_sqlite_and_never_reads_env_vars() {
+        let dir = std::env::temp_dir().join(format!(
+            "vat-main-sqlite-hydrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = dir.join("default.sqlite3");
+        let db = ConfigDb::open(&db_path).unwrap();
+        db.set_meta("gateway.api_key", "sql-api-key").unwrap();
+        db.set_meta("gateway.admin_key", "sql-admin-key").unwrap();
+        db.set_meta("egress.upstream_proxy", "http://127.0.0.1:7890")
+            .unwrap();
+        db.set_meta("egress.upstream_proxy_insecure", "true")
+            .unwrap();
+        db.set_meta("kvm.rootfs_dir", "/srv/vat/roots").unwrap();
+        drop(db);
+
+        let mut cli = parse_cli(
+            ["--data-dir", &dir.to_string_lossy()]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("parse data-dir");
+        assert!(cli.api_key.is_none());
+        assert!(cli.admin_key.is_none());
+
+        hydrate_cli_from_sqlite(&mut cli);
+        assert_eq!(cli.api_key.as_deref(), Some("sql-api-key"));
+        assert_eq!(cli.admin_key.as_deref(), Some("sql-admin-key"));
+        let proxy = cli
+            .config
+            .egress_policy
+            .upstream_proxy
+            .as_ref()
+            .expect("proxy hydrated from sqlite");
+        assert_eq!(proxy.host, "127.0.0.1");
+        assert_eq!(proxy.port, 7890);
+        assert!(proxy.insecure_skip_verify);
+        assert_eq!(
+            cli.config.kvm_rootfs_dir.as_deref(),
+            Some(std::path::Path::new("/srv/vat/roots"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

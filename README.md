@@ -94,13 +94,15 @@
   - **VirtIO-vsock（`AF_VSOCK`）**：仅在宿主机 CID `2` 与每台 VM 唯一 `guest_cid` 之间建立三条鉴权通道，分别承载控制面、出站代理隧道与阻塞式 `vat-oracle` RPC。
   - **只读 Rootfs（`--kvm-rootfs`）**：由 `scripts/build-claude-rootfs.sh` 或 `scripts/build-codex-rootfs.sh` 免 root 构建只读 ext4 镜像挂载至 `/mnt/rootfs`，`vm-init` 自动衔接 `PATH`、`LD_LIBRARY_PATH` 与系统根 CA 证书（`/etc/ssl/certs/ca-certificates.crt`）。
   - **硬件级时间冻结与自动回收**：`Suspended` 时通过 QMP `stop` 冻结全部 vCPU 与 `kvmclock`；支持空闲 TTL（`--idle-ttl-secs`）与最大并发 VM 上限（`--max-vats` LRU 回收），回收后仍保留空闲安全点快照，后续请求无感命中 `fork_snapshot`。
-- **宿主机账户凭据托管与无头防弹窗预置**：
-  - 支持在 Observatory 控制台或 `PUT /v1/auth` 中在线配置（宿主机 `0600` 落盘，GET 永不回显明文），也兼容环境变量：
-    - Claude：`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `~/.claude/.credentials.json`（自动预置 `.claude.json` & `.claude/settings.json`，剥离客机副本 `refreshToken`）。
-    - Codex：`OPENAI_API_KEY` / `CODEX_API_KEY` / `~/.codex/auth.json`（自动预置 `$CODEX_HOME/config.toml` 并固定 `cli_auth_credentials_store = "file"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，剥离客机副本 `tokens.refresh_token` 防并发刷新竞争）。
-    - Antigravity：`GEMINI_API_KEY`（自动在 `settings.json` 写入 `"modelProvider": "gemini"`）、`ANTIGRAVITY_OAUTH_TOKEN` 或 `~/.gemini/antigravity-cli/antigravity-oauth-token`（支持 `antigravity-oauth-token-unified` 打包 JSON，自动注入 `SSH_*` 避免无 D-Bus 环境的 Keyring 失败）。
-- **专用上游 HTTP/HTTPS Proxy 出口（`--upstream-proxy`）**：
-  - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（`VAT_UPSTREAM_PROXY`），纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
+  - **KVM 硬件与系统身份去特征化（按档案持久化与一键轮换）**：每个客机档案在宿主机 SQLite（`guest_profiles.guest_identity_json`）中自动生成并持久化一套真实主流 PC 风格的硬件与系统身份——包括非默认 `hostname`（取代 `devbox`）、QEMU `-uuid`、SMBIOS Type 1/2/3（真实 OEM 厂商/主板/序列号）以及 32 位十六进制 `/etc/machine-id`；启动 KVM 时通过 `-uuid`、`-smbios` 与内核启动参数安全下发至 PID 1 与 `vm-init`，并支持通过 `POST /v1/profiles/{id}/identity/rotate` 或控制面板一键轮换。
+- **统一宿主机 Server 与 SQLite 唯一配置入口（零宿主机环境变量凭据模式）**：
+  - `vat` 默认直接作为宿主机 Server 启动，**不再从宿主机环境变量读取网关密钥、上游代理或客机账户凭据**；所有系统级配置（`app_meta` 中的 `gateway.api_key`、`gateway.admin_key`、`egress.upstream_proxy`、`egress.upstream_proxy_insecure`、`kvm.rootfs_dir`）与按档案托管的客机凭据（`guest_auth`）均统一落盘于宿主机 SQLite WAL 数据库（`0600` 权限，GET 永不回显明文），可通过内置控制面板或 REST API 在线管理：
+    - Claude：`oauth_token`（`claude setup-token`）、`api_key` 或 `credentials_json`（`~/.claude/.credentials.json`，自动预置 `.claude.json` & `.claude/settings.json`，剥离客机副本 `refreshToken`）。
+    - Codex：`api_key`、`codex_auth_json`（`~/.codex/auth.json`）或控制面板内嵌 PKCE OAuth / 设备码登录（自动预置 `$CODEX_HOME/config.toml` 并固定 `cli_auth_credentials_store = "file"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，剥离客机副本 `tokens.refresh_token` 防并发刷新竞争）。
+    - Antigravity：`api_key`（自动在 `settings.json` 写入 `"modelProvider": "gemini"`）、`oauth_token` 或 `credentials_json`（`~/.gemini/antigravity-cli/antigravity-oauth-token`，支持 `antigravity-oauth-token-unified` 打包 JSON，自动注入 `SSH_*` 避免无 D-Bus 环境的 Keyring 失败）。
+- **专用上游 HTTP/HTTPS Proxy 出口、Fail-Closed 出口预检门禁与时区/Locale 自动对齐**：
+  - 支持在 SQLite `app_meta`（`egress.upstream_proxy`）、按档案 `upstream_proxy_url` 或 `--upstream-proxy` 配置 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`，纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
+  - **出口预检门禁（`egress_preflight_required`）与时区/Locale 对齐（`auto_align_timezone`）**：通过 `POST /v1/profiles/{id}/egress/preflight` 或控制面板严格经上游代理隧道采样实际出口 IP、国家与 IANA 时区（更换上游代理自动使旧预检失效）；开启门禁后，预检未通过前客机出站代理返回 `403` 并在访问监控记录 `preflight_gate_closed`；预检通过后自动放行，并按出口地域（或手动覆盖的 `guest_timezone`/`guest_locale`）向客机注入 `TZ`、`LANG` 与 `LC_ALL`。
 - **原生 OpenTelemetry（OTLP/HTTP JSON）Token 与成本账本（零 MITM）**：
   - 宿主机默认内置轻量 OTLP/HTTP JSON 接收端（在 KVM 模式下经第 4 条按 `peer_cid` 硬件归属的 `AF_VSOCK` 通道映射至客机 `127.0.0.1:18082`，无需向客机注入任何自定义根 CA，不修改官方 `BASE_URL`）。
   - Claude 模式自动注入 `CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`；Codex 模式自动在 `$CODEX_HOME/config.toml` 写入 `[otel]` `otlp-http`（`protocol = "json"`、`log_user_prompt = false`）。
@@ -110,7 +112,7 @@
   - **OpenAI Codex → `POST /v1/responses`**（OpenAI Responses）：支持非流式 JSON 与 `stream: true` 标准 Responses SSE（`output` / `output_text` / `function_call`），仅允许路由至 `codex` 客机档案。
   - **Google Antigravity → `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse` 与 `GET /v1beta/models`**（Google Gemini）：支持 `systemInstruction`、`contents`、`functionDeclarations` / `functionCall` / `functionResponse` 与 `usageMetadata`，仅允许路由至 `antigravity` 客机档案（不支持的多模态或内置工具直接返回 `400 INVALID_ARGUMENT`）。
   - 三个端点均返回 `x-vat-route` / `x-vat-id` / `x-vat-session-id` / `x-vat-profile-id` / `x-vat-guest-kind` 响应头，且任何跨协议调用均返回 `400` 明确拒绝（`vat` 不承担协议转换职责）。
-  - `--api-key` / `VAT_API_KEY`：对推理端点强制常量时间 `x-api-key` / `Authorization: Bearer` / `x-goog-api-key` 校验；`--admin-key` / `VAT_ADMIN_KEY` 与管理面分离。
+  - SQLite `app_meta`（`gateway.api_key` / `gateway.admin_key`）或 `--api-key` / `--admin-key`：对推理端点强制常量时间 `x-api-key` / `Authorization: Bearer` / `x-goog-api-key` 校验，与控制面管理密钥分离。
 
 ## Linux（KVM）快速开始
 
@@ -148,25 +150,11 @@ cargo build --workspace --release --locked
   --output /var/lib/vat/antigravity-rootfs.ext4
 ```
 
-### 3. 配置客机账户凭据（任选其一）
+### 3. 直接启动宿主机网关（统一 SQLite 配置入口）
 
-- **方式一：Observatory 控制台 / `PUT /v1/auth` 在线托管（推荐）**
-  启动网关后打开 `http://127.0.0.1:8787/`，在「账户凭据托管」卡片中选择对应模式并保存（仅写入宿主机 `0600` 凭据库）：
-  - Claude：`oauth_token`（`claude setup-token`）、`api_key`（`ANTHROPIC_API_KEY`）或 `credentials_json`（`~/.claude/.credentials.json`）；
-  - Codex：`api_key`（`OPENAI_API_KEY`）或 `credentials_json`（`~/.codex/auth.json`）。
-- **方式二：环境变量直接注入**
-  - Claude：导出 `CLAUDE_CODE_OAUTH_TOKEN` 或 `ANTHROPIC_API_KEY`；
-  - Codex：导出 `OPENAI_API_KEY` 或 `CODEX_API_KEY`。
-
-### 4. 启动网关
-
-**运行 Claude Code（KVM + 专用上游 HTTPS Proxy + 网关鉴权）：**
+直接启动单个 `vat` 宿主机服务，不再需要预先导出环境变量配置密钥、代理或客机凭据：
 
 ```bash
-export VAT_API_KEY="vat_sk_change_me"
-export VAT_UPSTREAM_PROXY="https://user:pass@proxy.corp.example:8443"
-export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
-
 ./target/release/vat \
   --listen 127.0.0.1:8787 \
   --data-dir /var/lib/vat/runtime \
@@ -174,27 +162,17 @@ export CLAUDE_CODE_OAUTH_TOKEN="sk-ant-oat01-..."
   --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
   --kvm-rootfs /var/lib/vat/claude-rootfs.ext4 \
   --idle-ttl-secs 600 \
-  --max-vats 16 \
-  --guest-kind claude
+  --max-vats 16
 ```
 
-**运行 OpenAI Codex CLI（KVM + 自动 OpenAI 出站白名单 + `per-turn` 模式）：**
+### 4. 在内置控制面板完成客机档案、凭据、硬件身份与出口预检配置
 
-```bash
-export VAT_API_KEY="vat_sk_change_me"
-export VAT_UPSTREAM_PROXY="https://user:pass@proxy.corp.example:8443"
-export OPENAI_API_KEY="sk-proj-..."
+打开 `http://127.0.0.1:8787/`（所有配置实时持久化至宿主机 SQLite `<data-dir>/default.sqlite3`，权限 `0600`）：
 
-./target/release/vat \
-  --listen 127.0.0.1:8788 \
-  --data-dir /var/lib/vat/runtime-codex \
-  --isolation linux-kvm \
-  --kvm-initrd /var/lib/vat/guest-initramfs.cpio.gz \
-  --kvm-rootfs /var/lib/vat/codex-rootfs.ext4 \
-  --idle-ttl-secs 600 \
-  --max-vats 16 \
-  --guest-kind codex
-```
+1. **创建/管理多客机档案（客机档案页）**：在同一个 `vat` 实例内同时添加 Claude Code、OpenAI Codex CLI、Google Antigravity CLI 档案，各自指定 `kvm_rootfs_path`、独立 `upstream_proxy_url`、是否开启 Fail-Closed 出口预检门禁（`egress_preflight_required`）与时区自动对齐（`auto_align_timezone`）。
+2. **托管客机凭据**：点击档案的「凭据」按钮（或调用 `PUT /v1/profiles/{id}/auth`）录入 `oauth_token` / `api_key` / `credentials_json` / `codex_auth_json`，或在面板中直接发起 Codex PKCE OAuth / 设备码登录。
+3. **核验硬件身份与执行出口预检**：点击档案的「身份与预检」查看该档案持久化的 PC 风格 `hostname` / SMBIOS / UUID / `machine-id`（可一键轮换），并点击「立即执行预检」验证上游代理出口 IP、打开门禁并自动对齐客机 `TZ` / `LANG`。
+4. **配置宿主机服务级密钥与默认代理（SQLite 与密钥页）**：按需写入 `app_meta` 内建键（`gateway.api_key`、`gateway.admin_key`、`egress.upstream_proxy`、`kvm.rootfs_dir`），重启宿主机服务即自动加载生效。
 
 三家客机原生协议流式调用示例（Claude → `/v1/messages`、Codex → `/v1/responses`、Antigravity → `/v1beta/models/{model}:streamGenerateContent?alt=sse`）：
 
@@ -232,12 +210,11 @@ curl -N -sS http://127.0.0.1:8787/v1/messages \
 
 ### 5. systemd 生产部署
 
-仓库已内置生产模板 `deploy/vat.service` 与 `deploy/vat.env.example`：
+仓库已内置生产模板 `deploy/vat.service`（宿主机密钥、上游代理与客机凭据统一持久化在 `/var/lib/vat/runtime/default.sqlite3`，无需明文 `EnvironmentFile`）：
 
 ```bash
 sudo useradd -r -s /usr/sbin/nologin -G kvm vat || true
 sudo install -Dm755 target/release/vat /usr/local/bin/vat
-sudo install -Dm600 deploy/vat.env.example /etc/vat/vat.env   # 按需填写代理与密钥
 sudo install -Dm644 deploy/vat.service /etc/systemd/system/vat.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now vat
@@ -271,9 +248,10 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | 参数 | 默认值 | 说明 |
 | --- | --- | --- |
 | `--listen <host:port>` | `127.0.0.1:8787` | 网关监听地址 |
-| `--api-key <key>` | `$VAT_API_KEY` | 网关访问密钥（启用后校验 `x-api-key` / `Bearer`） |
+| `--api-key <key>` | SQLite `app_meta.gateway.api_key` | 网关推理面访问密钥（覆盖 SQLite；启用后校验 `x-api-key` / `Bearer` / `x-goog-api-key`） |
+| `--admin-key <key>` | SQLite `app_meta.gateway.admin_key` | 控制面独立管理密钥（覆盖 SQLite；校验 `x-admin-key`） |
 | `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 工作区、凭据库、virtiofs 共享目录与快照根路径 |
-| `--db <path>` | `<data-dir>/default.sqlite3`（或 `$VAT_DB_PATH`） | 宿主机 SQLite WAL 配置与凭据库，持久化多客机档案（`guest_profiles`）、独立凭据（`guest_auth`）与键值元数据（`app_meta`） |
+| `--db <path>` | `<data-dir>/default.sqlite3` | 宿主机 SQLite WAL 唯一配置与凭据库，持久化多客机档案（`guest_profiles`）、独立凭据（`guest_auth`）与服务级键值（`app_meta`） |
 | `--guest-kind <kind>` | `auto` | 客机 CLI 家族：`auto` \| `claude` \| `codex` \| `antigravity`（按客机自动默认二进制名、驱动模式与出站白名单） |
 | `--guest-cmd <prog>` | 按 `guest-kind` 推导 | 客机内运行的未魔改 Agent CLI 命令（`claude` / `codex` 或自定义路径） |
 | `--guest-arg <arg>` | 无 | 可重复传入，追加给客机 CLI 的额外启动参数 |
@@ -281,7 +259,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--driver <mode>` | Claude=`persistent` / Codex=`per-turn` | 驱动模式：`persistent`（常驻 `stream-json`）\| `per-turn`（按轮恢复会话） |
 | `--idle-ttl-secs <n>` | `600` | 空闲 Vat 自动回收 TTL（秒，`0` 关闭；回收时保留安全点快照） |
 | `--max-vats <n>` | `16` | 最大并发活跃 Vat 上限（`0` 不限制；超限时按 LRU 回收最旧空闲 Vat） |
-| `--upstream-proxy <url>` | `$VAT_UPSTREAM_PROXY` | 专用上游代理 `http(s)://[user:pass@]host:port` |
+| `--upstream-proxy <url>` | SQLite `app_meta.egress.upstream_proxy` | 专用上游代理 `http(s)://[user:pass@]host:port`（可覆盖 SQLite 默认值，也可按档案单独配置） |
 | `--upstream-proxy-insecure` | `false` | 仅跳过上游 HTTPS 代理跳的 TLS 证书校验 |
 | `--no-otel` | 关闭（默认开启 OTLP） | 禁用宿主机内置 OTLP/HTTP JSON 遥测接收端 |
 | `--egress-allow <host:port>` | 按 `guest-kind` 默认白名单 | 可重复传入，覆盖 L3/L4 `CONNECT` 域名白名单 |
@@ -298,9 +276,9 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 
 - **严格原生客机家族路由（零跨协议转换）**：在对应协议所绑定的客机家族内执行 ① `<profile_id>/<model>` 显式定向路由 → ② 精确匹配 `exposed_models` → ③ 最长通配前缀匹配 `model_patterns` → ④ 同客机家族默认已启用档案回落；任何命中其他客机家族或跨厂商默认模型模式的请求直接返回 `400` 拒绝。`/v1/models` 同时标注每个暴露模型的 `protocol` 与 `endpoint`，响应头携带 `x-vat-profile-id` 与 `x-vat-guest-kind`。
 - **按档案硬隔离**：每组档案各自绑定独立的 `guest_auth` 凭据行、独立的 Fail-Closed L3/L4 出站代理（绝不合并三家白名单）、按 `profile_id` 隔离的前缀树命名空间，以及可选的独立 KVM ext4 `kvm_rootfs_path`。
-- **控制面 API**：提供 `GET/POST /v1/profiles`、`GET/PUT/DELETE /v1/profiles/{id}`、`GET/PUT/DELETE /v1/profiles/{id}/auth`、`GET /v1/meta`、`PUT/DELETE /v1/meta/{key}` 与聚合多档案模型的 `GET /v1/models`。
+- **控制面 API**：提供 `GET/POST /v1/profiles`、`GET/PUT/DELETE /v1/profiles/{id}`、`GET/PUT/DELETE /v1/profiles/{id}/auth`、`POST /v1/profiles/{id}/identity/rotate`、`POST /v1/profiles/{id}/egress/preflight`、`GET /v1/meta`、`PUT/DELETE /v1/meta/{key}` 与聚合多档案模型的 `GET /v1/models`。
 - **对外访问与阻塞监控**：提供 `GET /v1/monitor` 与 `DELETE /v1/monitor/events`，统一实时追踪网络出站隧道（放行/流量与 Fail-Closed 拦截）、文件边界与外部工具调用，并在控制面板「访问监控」页及顶栏高亮呈现「正在阻塞中」与「时间暂停中」（含实时冻结计时、时钟漂移与阻塞调用明细）。
-- **内嵌控制面板**：打开网关根路径 `http://<listen>/` 即可使用内置的 React 控制面板（支持中英双语切换、客机档案增删改与凭据/OAuth 配置、活跃 Vat / 模型路由观测、多模型在线调试台与 SQLite `app_meta` 管理）。前端源码位于 `web/`，由 `pnpm --dir web build` 编译为单文件并经 `crates/vat/build.rs` 自动内嵌至二进制。
+- **内嵌控制面板**：打开网关根路径 `http://<listen>/` 即可使用内置的 React 控制面板（支持中英双语切换、客机档案增删改、凭据/OAuth 配置、KVM 硬件身份观测与轮换、出口预检门禁与时区对齐、实时对外访问与阻塞监控、活跃 Vat / 模型路由观测、多模型在线调试台与 SQLite `app_meta` 管理）。前端源码位于 `web/`，由 `pnpm --dir web build` 编译为单文件并经 `crates/vat/build.rs` 自动内嵌至二进制。
 
 ## 开源协议
 

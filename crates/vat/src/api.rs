@@ -91,6 +91,14 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
             "/v1/profiles/{id}/auth/oauth/callback",
             post(complete_profile_oauth_callback),
         )
+        .route(
+            "/v1/profiles/{id}/identity/rotate",
+            post(rotate_profile_identity),
+        )
+        .route(
+            "/v1/profiles/{id}/egress/preflight",
+            post(run_profile_egress_preflight),
+        )
         .route("/v1/meta", get(list_meta))
         .route("/v1/meta/{key}", put(set_meta).delete(delete_meta))
         .route(
@@ -555,6 +563,59 @@ async fn update_profile(
     }
     input.id = id;
     match state.manager.upsert_profile(input).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct EgressPreflightRequest {
+    #[serde(default)]
+    probe_urls: Option<Vec<String>>,
+}
+
+async fn rotate_profile_identity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.rotate_profile_identity(&id).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn run_profile_egress_preflight(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    let req: EgressPreflightRequest = if body.is_empty() {
+        EgressPreflightRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": { "type": "invalid_request_error", "message": format!("invalid JSON: {err}") } })),
+                )
+                    .into_response();
+            }
+        }
+    };
+    match state
+        .manager
+        .run_profile_egress_preflight(&id, req.probe_urls)
+        .await
+    {
         Ok(view) => Json(view).into_response(),
         Err(err) => config_db_error_response(err),
     }

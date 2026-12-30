@@ -74,6 +74,35 @@ export interface AuthStatus {
   updated_at_ms: number;
 }
 
+export interface GuestIdentity {
+  hostname: string;
+  vm_uuid: string;
+  machine_id: string;
+  manufacturer: string;
+  product_name: string;
+  board_product: string;
+  system_serial: string;
+  board_serial: string;
+  chassis_serial: string;
+  generated_at_ms: number;
+}
+
+export type PreflightState = "unverified" | "passed" | "failed";
+
+export interface EgressPreflightStatus {
+  state: PreflightState;
+  checked_at_ms: number;
+  via_upstream_proxy: boolean;
+  proxy_redacted?: string | null;
+  exit_ip?: string | null;
+  country_code?: string | null;
+  timezone?: string | null;
+  locale?: string | null;
+  probe_endpoint?: string | null;
+  latency_ms?: number | null;
+  error?: string | null;
+}
+
 export interface ProfileView {
   id: string;
   label: string;
@@ -88,10 +117,19 @@ export interface ProfileView {
   kvm_rootfs_path?: string | null;
   egress_allow: string[];
   upstream_proxy_url?: string | null;
+  guest_identity?: GuestIdentity | null;
+  egress_preflight_required: boolean;
+  auto_align_timezone: boolean;
+  guest_timezone?: string | null;
+  guest_locale?: string | null;
+  egress_preflight_status?: EgressPreflightStatus | null;
   created_at_ms: number;
   updated_at_ms: number;
   effective_model_patterns: string[];
   effective_exposed_models: string[];
+  effective_timezone?: string | null;
+  effective_locale?: string | null;
+  egress_gate_open: boolean;
   auth: AuthStatus;
 }
 
@@ -109,6 +147,10 @@ export interface GuestProfileInput {
   kvm_rootfs_path?: string | null;
   egress_allow: string[];
   upstream_proxy_url?: string | null;
+  egress_preflight_required: boolean;
+  auto_align_timezone: boolean;
+  guest_timezone?: string | null;
+  guest_locale?: string | null;
 }
 
 export interface EgressStats {
@@ -119,6 +161,7 @@ export interface EgressStats {
   upstream_proxy?: string | null;
   allow_hosts: string[];
   allow_private_ips: boolean;
+  gate_open: boolean;
 }
 
 export interface TokenUsage {
@@ -417,6 +460,19 @@ export const vatApi = {
     requestJson<AuthStatus>(`/v1/profiles/${encodeURIComponent(id)}/auth`, {
       method: "DELETE",
     }),
+  rotateProfileIdentity: (id: string) =>
+    requestJson<ProfileView>(
+      `/v1/profiles/${encodeURIComponent(id)}/identity/rotate`,
+      { method: "POST" },
+    ),
+  runProfilePreflight: (id: string) =>
+    requestJson<ProfileView>(
+      `/v1/profiles/${encodeURIComponent(id)}/egress/preflight`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      },
+    ),
   startOAuth: (label?: string) =>
     requestJson<OAuthStartResponse>("/v1/auth/oauth/start", {
       method: "POST",

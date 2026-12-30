@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -295,6 +295,10 @@ impl EgressPolicy {
     }
 }
 
+fn default_gate_open() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EgressStats {
     pub listen_addr: String,
@@ -304,6 +308,8 @@ pub struct EgressStats {
     pub upstream_proxy: Option<String>,
     pub allow_hosts: Vec<String>,
     pub allow_private_ips: bool,
+    #[serde(default = "default_gate_open")]
+    pub gate_open: bool,
 }
 
 #[derive(Default)]
@@ -327,6 +333,7 @@ pub struct EgressHandler {
     counters: Arc<EgressCounters>,
     observer: Option<Arc<EgressObserver>>,
     conn_limit: Arc<Semaphore>,
+    gate_open: Arc<AtomicBool>,
 }
 
 impl EgressHandler {
@@ -355,6 +362,7 @@ impl EgressHandler {
             Arc::clone(&self.policy),
             Arc::clone(&self.counters),
             self.observer.clone(),
+            Arc::clone(&self.gate_open),
         )
         .await;
     }
@@ -373,6 +381,7 @@ pub struct EgressProxy {
     counters: Arc<EgressCounters>,
     observer: Option<Arc<EgressObserver>>,
     conn_limit: Arc<Semaphore>,
+    gate_open: Arc<AtomicBool>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -388,6 +397,16 @@ impl EgressProxy {
         profile_id: Option<String>,
         monitor: Option<Arc<BoundaryMonitor>>,
     ) -> std::io::Result<Self> {
+        Self::bind_with_gate(addr, policy, profile_id, monitor, true).await
+    }
+
+    pub async fn bind_with_gate(
+        addr: SocketAddr,
+        policy: EgressPolicy,
+        profile_id: Option<String>,
+        monitor: Option<Arc<BoundaryMonitor>>,
+        initial_gate_open: bool,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(addr).await?;
         let local_addr = listener.local_addr()?;
         let policy = Arc::new(policy);
@@ -401,10 +420,12 @@ impl EgressProxy {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+        let gate_open = Arc::new(AtomicBool::new(initial_gate_open));
         let task_policy = Arc::clone(&policy);
         let task_counters = Arc::clone(&counters);
         let task_observer = observer.clone();
         let task_limit = Arc::clone(&conn_limit);
+        let task_gate = Arc::clone(&gate_open);
 
         let task = tokio::spawn(async move {
             loop {
@@ -436,9 +457,10 @@ impl EgressProxy {
                                 let policy = Arc::clone(&task_policy);
                                 let counters = Arc::clone(&task_counters);
                                 let observer = task_observer.clone();
+                                let gate = Arc::clone(&task_gate);
                                 tokio::spawn(async move {
                                     let _permit = permit;
-                                    handle_client(stream, policy, counters, observer).await;
+                                    handle_client(stream, policy, counters, observer, gate).await;
                                 });
                             }
                             Err(_) => break,
@@ -454,6 +476,7 @@ impl EgressProxy {
             counters,
             observer,
             conn_limit,
+            gate_open,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
@@ -467,12 +490,21 @@ impl EgressProxy {
         format!("http://{}", self.local_addr)
     }
 
+    pub fn set_gate_open(&self, open: bool) {
+        self.gate_open.store(open, Ordering::Release);
+    }
+
+    pub fn is_gate_open(&self) -> bool {
+        self.gate_open.load(Ordering::Acquire)
+    }
+
     pub fn handler(&self) -> EgressHandler {
         EgressHandler {
             policy: Arc::clone(&self.policy),
             counters: Arc::clone(&self.counters),
             observer: self.observer.clone(),
             conn_limit: Arc::clone(&self.conn_limit),
+            gate_open: Arc::clone(&self.gate_open),
         }
     }
 
@@ -494,6 +526,7 @@ impl EgressProxy {
                 .map(UpstreamProxyConfig::redacted_url),
             allow_hosts,
             allow_private_ips: self.policy.allow_private_ips,
+            gate_open: self.is_gate_open(),
         }
     }
 
@@ -609,6 +642,7 @@ async fn handle_client<S>(
     policy: Arc<EgressPolicy>,
     counters: Arc<EgressCounters>,
     observer: Option<Arc<EgressObserver>>,
+    gate_open: Arc<AtomicBool>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -690,6 +724,20 @@ async fn handle_client<S>(
     };
 
     let target_display = format!("{host}:{port}");
+    if !gate_open.load(Ordering::Acquire) {
+        counters.denied.fetch_add(1, Ordering::Relaxed);
+        record_denied(
+            &observer,
+            "CONNECT",
+            &target_display,
+            AccessStatus::Denied,
+            "preflight_gate_closed",
+        );
+        let _ = client
+            .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    }
     if !policy.is_target_allowed(&host, port) {
         counters.denied.fetch_add(1, Ordering::Relaxed);
         record_denied(
@@ -1044,28 +1092,33 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 
+pub(crate) fn build_upstream_proxy_tls_config(
+    insecure_skip_verify: bool,
+) -> Result<ClientConfig, String> {
+    let provider = crypto_provider();
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?;
+    if insecure_skip_verify {
+        Ok(builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth())
+    } else {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Ok(builder
+            .with_root_certificates(root_store)
+            .with_no_client_auth())
+    }
+}
+
 async fn wrap_upstream_tls(
     tcp: TcpStream,
     cfg: &UpstreamProxyConfig,
 ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let provider = crypto_provider();
-    let tls_config = if cfg.insecure_skip_verify {
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(std::io::Error::other)?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth()
-    } else {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(std::io::Error::other)?
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
-
+    let tls_config =
+        build_upstream_proxy_tls_config(cfg.insecure_skip_verify).map_err(std::io::Error::other)?;
     let server_name = ServerName::try_from(cfg.host.clone())
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let connector = TlsConnector::from(Arc::new(tls_config));
@@ -1653,6 +1706,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(&echoed, b"PIPELINED_HELLO");
+
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn preflight_gate_closed_returns_403_until_opened() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let policy = EgressPolicy::with_allowed([format!("127.0.0.1:{}", echo_addr.port())], true);
+        let proxy = EgressProxy::bind("127.0.0.1:0".parse().unwrap(), policy)
+            .await
+            .unwrap();
+
+        proxy.set_gate_open(false);
+        assert!(!proxy.stats().gate_open);
+
+        let mut s_blocked = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            echo_addr.port()
+        );
+        s_blocked.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = String::new();
+        tokio::io::AsyncReadExt::read_to_string(&mut s_blocked, &mut resp)
+            .await
+            .unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 403"),
+            "expected 403 while gate closed, got: {resp}"
+        );
+        assert_eq!(proxy.stats().denied_connections, 1);
+
+        proxy.set_gate_open(true);
+        assert!(proxy.stats().gate_open);
+
+        let mut s_ok = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        s_ok.write_all(req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(s_ok);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(
+            line.starts_with("HTTP/1.1 200"),
+            "expected 200 after gate opened, got: {line}"
+        );
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        reader.get_mut().write_all(b"GATE_OK").await.unwrap();
+        let mut buf = [0u8; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut buf)
+            .await
+            .unwrap();
+        assert_eq!(&buf, b"GATE_OK");
 
         proxy.shutdown().await;
     }

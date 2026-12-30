@@ -176,6 +176,13 @@ def handle_prompt(prompt, session_file, session_id, memory):
         write_assistant_text(session_file, session_id, out)
         return
 
+    if prompt == "TZ_PROBE":
+        tz = os.environ.get("TZ", "")
+        lang = os.environ.get("LANG", "")
+        lc_all = os.environ.get("LC_ALL", "")
+        write_assistant_text(session_file, session_id, f"TZ={tz}|LANG={lang}|LC_ALL={lc_all}")
+        return
+
     if prompt == "ISOLATION_PROBE":
         c = ["vat-oracle", "--tool", "ping", "--args", json.dumps({"n": 1})]
         write_assistant_oracle_decl(session_file, session_id, [" ".join(c)])
@@ -3610,4 +3617,198 @@ async fn e2e_non_loopback_without_auth_refuses_to_start() {
         stderr.contains("refusing to listen on non-loopback"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn e2e_identity_rotation_egress_preflight_gate_and_timezone_alignment() {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
+
+    // 1. Start mock GeoIP probe server returning JP / Asia/Tokyo.
+    let geo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let geo_addr = geo_listener.local_addr().unwrap();
+    let geo_task = tokio::spawn(async move {
+        while let Ok((mut s, _)) = geo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut s);
+                let mut line = String::new();
+                while reader.read_line(&mut line).await.unwrap_or(0) > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    line.clear();
+                }
+                let body = r#"{"ip":"203.0.113.77","success":true,"country_code":"JP","timezone":{"id":"Asia/Tokyo"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Start mock HTTP CONNECT upstream proxy and verify preflight strictly routes through it.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let proxy_hits_bg = proxy_hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            let hits = proxy_hits_bg.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(&mut client);
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let target = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                let mut h = String::new();
+                while reader.read_line(&mut h).await.unwrap_or(0) > 0 {
+                    if h == "\r\n" || h == "\n" {
+                        break;
+                    }
+                    h.clear();
+                }
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut upstream = match TcpStream::connect(&target).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                        return;
+                    }
+                };
+                let _ = client
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .await;
+                let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+            });
+        }
+    });
+
+    // 3. Spawn vat with dummy host env vars to prove they are completely ignored (SQLite-only).
+    let srv = spawn_vat_server(
+        &["--allow-custom-guest-programs".to_string()],
+        &[
+            ("VAT_API_KEY", "ignored-host-env-api-key"),
+            ("ANTHROPIC_API_KEY", "sk-ant-ignored-host-env"),
+        ],
+    )
+    .await;
+
+    // Without SQLite gateway.api_key or --api-key, control plane is accessible despite VAT_API_KEY env.
+    let list_resp = http_request(srv.addr, "GET", "/v1/profiles", None).await;
+    assert_eq!(list_resp.status, 200, "body={}", list_resp.body);
+    let list_json: Value = serde_json::from_str(&list_resp.body).unwrap();
+    let profiles = list_json["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1);
+    let prof = &profiles[0];
+    let prof_id = prof["id"].as_str().unwrap().to_string();
+    assert_eq!(prof["auth"]["configured"], json!(false));
+
+    // Hardware identity must be auto-generated and persisted.
+    let id_before = prof["guest_identity"].clone();
+    assert!(id_before["hostname"].as_str().unwrap().len() >= 5);
+    assert_eq!(id_before["machine_id"].as_str().unwrap().len(), 32);
+
+    // 4. Rotate hardware identity via control-plane API.
+    let rot_resp = http_request(
+        srv.addr,
+        "POST",
+        &format!("/v1/profiles/{prof_id}/identity/rotate"),
+        None,
+    )
+    .await;
+    assert_eq!(rot_resp.status, 200, "body={}", rot_resp.body);
+    let rot_json: Value = serde_json::from_str(&rot_resp.body).unwrap();
+    assert_ne!(rot_json["guest_identity"]["vm_uuid"], id_before["vm_uuid"]);
+    assert_ne!(
+        rot_json["guest_identity"]["machine_id"],
+        id_before["machine_id"]
+    );
+
+    // 5. Enable fail-closed egress preflight gate + auto_align_timezone + upstream proxy.
+    let mut updated_input = serde_json::json!({
+        "id": prof_id,
+        "label": prof["label"],
+        "guest_kind": prof["guest_kind"],
+        "enabled": true,
+        "is_default": true,
+        "guest_program": prof["guest_program"],
+        "guest_args": prof["guest_args"],
+        "driver_mode": prof["driver_mode"],
+        "model_patterns": prof["model_patterns"],
+        "exposed_models": prof["exposed_models"],
+        "kvm_rootfs_path": prof["kvm_rootfs_path"],
+        "egress_allow": prof["egress_allow"],
+        "upstream_proxy_url": format!("http://{proxy_addr}"),
+        "egress_preflight_required": true,
+        "auto_align_timezone": true
+    });
+    let put_resp = http_request(
+        srv.addr,
+        "PUT",
+        &format!("/v1/profiles/{prof_id}"),
+        Some(&updated_input.to_string()),
+    )
+    .await;
+    assert_eq!(put_resp.status, 200, "body={}", put_resp.body);
+    let put_json: Value = serde_json::from_str(&put_resp.body).unwrap();
+    assert_eq!(put_json["egress_gate_open"], json!(false));
+
+    // 6. Trigger egress preflight through our local upstream proxy.
+    let pf_body = serde_json::json!({
+        "probe_urls": [format!("http://{geo_addr}/")]
+    });
+    let pf_resp = http_request(
+        srv.addr,
+        "POST",
+        &format!("/v1/profiles/{prof_id}/egress/preflight"),
+        Some(&pf_body.to_string()),
+    )
+    .await;
+    assert_eq!(pf_resp.status, 200, "body={}", pf_resp.body);
+    let pf_json: Value = serde_json::from_str(&pf_resp.body).unwrap();
+    assert_eq!(pf_json["egress_gate_open"], json!(true));
+    assert_eq!(pf_json["egress_preflight_status"]["state"], json!("passed"));
+    assert_eq!(
+        pf_json["egress_preflight_status"]["exit_ip"],
+        json!("203.0.113.77")
+    );
+    assert_eq!(
+        pf_json["egress_preflight_status"]["country_code"],
+        json!("JP")
+    );
+    assert_eq!(pf_json["effective_timezone"], json!("Asia/Tokyo"));
+    assert_eq!(pf_json["effective_locale"], json!("ja_JP.UTF-8"));
+    assert!(
+        proxy_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1,
+        "preflight must strictly traverse upstream proxy"
+    );
+
+    // 7. Run a real guest turn and verify TZ/LANG/LC_ALL injected into the guest match preflight.
+    let msg_body = serde_json::json!({
+        "model": "claude-sonnet-4-6-vat",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "TZ_PROBE"}]
+    });
+    let msg_resp = http_request(
+        srv.addr,
+        "POST",
+        "/v1/messages",
+        Some(&msg_body.to_string()),
+    )
+    .await;
+    assert_eq!(msg_resp.status, 200, "body={}", msg_resp.body);
+    let msg_json: Value = serde_json::from_str(&msg_resp.body).unwrap();
+    let reply_text = msg_json["content"][0]["text"].as_str().unwrap_or("");
+    assert_eq!(
+        reply_text,
+        "TZ=Asia/Tokyo|LANG=ja_JP.UTF-8|LC_ALL=ja_JP.UTF-8"
+    );
+
+    // Suppress unused_mut warning on updated_input by reusing it for a clean check if needed.
+    let _ = &mut updated_input;
+    geo_task.abort();
+    proxy_task.abort();
 }

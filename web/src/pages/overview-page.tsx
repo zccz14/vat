@@ -106,6 +106,20 @@ export function OverviewPage() {
           </span>
         ),
       },
+      {
+        id: "gate",
+        header: t("colEgressGate"),
+        cell: ({ row }) => (
+          <Badge
+            variant={row.original.stats.gate_open ? "secondary" : "default"}
+            className="text-[11px]"
+          >
+            {row.original.stats.gate_open
+              ? t("egressGateOpen")
+              : t("egressGateClosed")}
+          </Badge>
+        ),
+      },
     ],
     [t],
   );
