@@ -1,3 +1,58 @@
+export type AccessKind = "network" | "file" | "tool";
+export type AccessStatus = "blocking" | "allowed" | "denied" | "error";
+
+export interface AccessEvent {
+  id: number;
+  kind: AccessKind;
+  status: AccessStatus;
+  action: string;
+  target: string;
+  profile_id?: string | null;
+  guest_kind?: string | null;
+  vat_id?: string | null;
+  call_id?: string | null;
+  time_paused: boolean;
+  reason?: string | null;
+  started_at_ms: number;
+  ended_at_ms?: number | null;
+  duration_ms?: number | null;
+  bytes_sent?: number | null;
+  bytes_received?: number | null;
+}
+
+export interface BlockedVatView {
+  vat_id: string;
+  profile_id: string;
+  guest_kind: string;
+  session_id: string;
+  state: string;
+  is_blocked: boolean;
+  time_paused: boolean;
+  vcpu_frozen: boolean;
+  paused_elapsed_ms: number;
+  accumulated_pause_ms: number;
+  guest_wall_ms: number;
+  host_now_ms: number;
+  wall_drift_ms: number;
+  pending_calls: AccessEvent[];
+}
+
+export interface MonitorSummary {
+  host_now_ms: number;
+  total_events: number;
+  active_blocking_count: number;
+  paused_vats_count: number;
+  network_allowed: number;
+  network_denied: number;
+  network_blocking: number;
+  file_events: number;
+  file_blocking: number;
+  tool_events: number;
+  tool_blocking: number;
+  blocked_vats: BlockedVatView[];
+  events: AccessEvent[];
+}
+
 export type GuestKind = "claude" | "codex" | "antigravity";
 export type DriverMode = "persistent" | "per-turn";
 export type AuthMode =
@@ -269,6 +324,9 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
 export const vatApi = {
   health: () => requestJson<HealthResponse>("/healthz"),
   overview: () => requestJson<RuntimeOverview>("/v1/vats"),
+  monitor: () => requestJson<MonitorSummary>("/v1/monitor"),
+  clearMonitorEvents: () =>
+    requestJson<{ cleared: number }>("/v1/monitor/events", { method: "DELETE" }),
   models: () => requestJson<ModelsResponse>("/v1/models"),
   listProfiles: () => requestJson<ProfilesListResponse>("/v1/profiles"),
   createProfile: (input: GuestProfileInput) =>

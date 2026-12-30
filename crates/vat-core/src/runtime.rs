@@ -31,6 +31,7 @@ use crate::kvm::{
     GUEST_CODEX_SQLITE_HOME, GUEST_HOME_DIR, GUEST_OTEL_ADDR, GUEST_TMP_DIR, GUEST_WORKSPACE_DIR,
     KvmConfig, KvmInstance, VmInfo, linux_kvm_supported,
 };
+use crate::monitor::{AccessStatus, BlockedVatView, BoundaryMonitor, MonitorSummary};
 use crate::oauth::{OAuthConfig, OAuthManager};
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
 use crate::oracle_server::OracleSocketServer;
@@ -447,6 +448,7 @@ pub struct VatManager {
     egress_proxy: Option<EgressProxy>,
     profile_egress: RwLock<HashMap<String, EgressProxy>>,
     otel_collector: Option<OtelCollector>,
+    monitor: Arc<BoundaryMonitor>,
     auth: Arc<ClaudeAuthStore>,
     oauth: Arc<OAuthManager>,
     inner: Arc<ManagerInner>,
@@ -535,10 +537,14 @@ impl VatManager {
         });
         let oauth = Arc::new(OAuthManager::new(oauth_cfg));
 
+        let monitor = Arc::new(BoundaryMonitor::default());
+
         let egress_proxy = if config.enable_egress_proxy {
-            let proxy = EgressProxy::bind(
+            let proxy = EgressProxy::bind_with_monitor(
                 "127.0.0.1:0".parse().expect("valid loopback"),
                 config.egress_policy.clone(),
+                Some(seeded_profile_id.clone()),
+                Some(Arc::clone(&monitor)),
             )
             .await?;
             Some(proxy)
@@ -583,6 +589,7 @@ impl VatManager {
             egress_proxy,
             profile_egress: RwLock::new(HashMap::new()),
             otel_collector,
+            monitor,
             auth,
             oauth,
             inner,
@@ -601,6 +608,52 @@ impl VatManager {
 
     pub fn oauth(&self) -> &Arc<OAuthManager> {
         &self.oauth
+    }
+
+    pub fn monitor(&self) -> &Arc<BoundaryMonitor> {
+        &self.monitor
+    }
+
+    pub fn clear_monitor_events(&self) -> usize {
+        self.monitor.clear_completed()
+    }
+
+    /// Returns a live boundary-access monitor snapshot combining all buffered
+    /// network/file/tool events with real-time blocked and time-paused Vat state.
+    pub async fn monitor_snapshot(&self) -> MonitorSummary {
+        let now = now_unix_ms();
+        let vat_arcs: Vec<Arc<Mutex<VatInstance>>> =
+            self.inner.vats.read().await.values().cloned().collect();
+        let mut blocked_vats = Vec::new();
+        for vat_arc in vat_arcs {
+            if let Ok(mut vat) = vat_arc.try_lock() {
+                vat.clock.advance_host(now);
+                let pending_calls = self.monitor.pending_events_for_vat(&vat.vat_id);
+                let is_suspended = matches!(vat.state, VatState::Suspended { .. });
+                let time_paused = vat.clock.is_paused();
+                if is_suspended || time_paused || !pending_calls.is_empty() {
+                    let clock = vat.clock.snapshot();
+                    blocked_vats.push(BlockedVatView {
+                        vat_id: vat.vat_id.clone(),
+                        profile_id: vat.profile_id.clone(),
+                        guest_kind: vat.guest_kind.as_str().to_string(),
+                        session_id: vat.session_id.clone(),
+                        state: vat.state.label().to_string(),
+                        is_blocked: is_suspended || !pending_calls.is_empty(),
+                        time_paused,
+                        vcpu_frozen: is_suspended && vat.kvm.is_some(),
+                        paused_elapsed_ms: vat.clock.current_pause_elapsed_ms(),
+                        accumulated_pause_ms: clock.accumulated_pause_ms,
+                        guest_wall_ms: clock.guest_wall_ms,
+                        host_now_ms: clock.host_now_ms,
+                        wall_drift_ms: clock.wall_drift_ms,
+                        pending_calls,
+                    });
+                }
+            }
+        }
+        blocked_vats.sort_by(|a, b| b.paused_elapsed_ms.cmp(&a.paused_elapsed_ms));
+        self.monitor.snapshot(blocked_vats)
     }
 
     pub fn list_profiles(&self) -> Result<Vec<ProfileView>, ConfigDbError> {
@@ -797,8 +850,13 @@ impl VatManager {
             self.config.egress_policy.upstream_proxy.clone(),
             self.config.egress_policy.allow_private_ips,
         )?;
-        let proxy =
-            EgressProxy::bind("127.0.0.1:0".parse().expect("valid loopback"), policy).await?;
+        let proxy = EgressProxy::bind_with_monitor(
+            "127.0.0.1:0".parse().expect("valid loopback"),
+            policy,
+            Some(profile.id.clone()),
+            Some(Arc::clone(&self.monitor)),
+        )
+        .await?;
         let res = (proxy.proxy_url(), proxy.handler());
         self.profile_egress
             .write()
@@ -1145,6 +1203,7 @@ impl VatManager {
         // Wake every blocked `vat-oracle` process inside the live guest.
         for id in expected_ids {
             let output = results_by_id.remove(&id).unwrap_or_default();
+            self.monitor.finish_oracle_call(&id, false, None);
             vat.oracle
                 .complete_call(ToolCallResult {
                     call_id: id,
@@ -1249,6 +1308,15 @@ impl VatManager {
         let guest_kind = profile.guest_kind;
         copy_dir_recursive(&snap_ws, &workspace_dir)?;
         copy_dir_recursive(&snap_home, &home_dir)?;
+        self.monitor.record_file_event(
+            profile.id.clone(),
+            guest_kind.as_str(),
+            vat_id.clone(),
+            "fork_snapshot",
+            format!("snapshots/{snapshot_id} -> vats/{vat_id}"),
+            AccessStatus::Allowed,
+            Some(format!("session={snap_session_id}")),
+        );
         let stored_auth = self.effective_stored_auth(profile);
         seed_vat_home_from_stored(guest_kind, &stored_auth, &home_dir, &guest_ws)?;
         if guest_kind == GuestKind::Codex
@@ -1350,6 +1418,15 @@ impl VatManager {
             self.config.kvm.virtual_fs,
         );
         write_workspace_files(&workspace_dir, &files)?;
+        self.monitor.record_file_event(
+            profile.id.clone(),
+            guest_kind.as_str(),
+            vat_id.clone(),
+            "materialize_workspace",
+            format!("vats/{vat_id}/workspace"),
+            AccessStatus::Allowed,
+            Some(format!("files={}, tools={}", files.len(), req.tools.len())),
+        );
 
         let session_file =
             session_file_path_for_guest(guest_kind, &home_dir, &guest_ws, &session_id);
@@ -2050,6 +2127,17 @@ impl VatManager {
                 if let Some(kvm) = vat.kvm.as_mut() {
                     kvm.pause_vm().await?;
                 }
+                for c in &batch {
+                    self.monitor.start_oracle_blocking(
+                        vat.profile_id.clone(),
+                        vat.guest_kind.as_str(),
+                        vat.vat_id.clone(),
+                        c.call_id.clone(),
+                        &c.tool,
+                        &c.arguments,
+                        vat.clock.is_paused(),
+                    );
+                }
 
                 let tool_calls: Vec<ToolCallSummary> = batch
                     .iter()
@@ -2118,6 +2206,15 @@ impl VatManager {
                 let snap_home = snap_root.join("home");
                 copy_dir_recursive(&vat.workspace_dir, &snap_ws)?;
                 copy_dir_recursive(&vat.home_dir, &snap_home)?;
+                self.monitor.record_file_event(
+                    vat.profile_id.clone(),
+                    vat.guest_kind.as_str(),
+                    vat.vat_id.clone(),
+                    "snapshot_capture",
+                    format!("snapshots/{snapshot_id}"),
+                    AccessStatus::Allowed,
+                    Some(format!("history_len={}", vat.history.len())),
+                );
 
                 let rel = vat
                     .session_file

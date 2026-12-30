@@ -1,5 +1,5 @@
 import { type ReactNode } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { Link, NavLink, useLocation } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
@@ -7,6 +7,8 @@ import {
   Cpu,
   Database,
   Languages,
+  PauseCircle,
+  Radar,
   RefreshCw,
   Terminal,
 } from "lucide-react";
@@ -33,6 +35,7 @@ const navGroups: { labelKey: I18nKey; items: NavItem[] }[] = [
     labelKey: "navGroupCore",
     items: [
       { to: "/", labelKey: "navOverview", icon: Activity },
+      { to: "/monitor", labelKey: "navMonitor", icon: Radar },
       { to: "/profiles", labelKey: "navProfiles", icon: Cpu },
       { to: "/runtime", labelKey: "navRuntime", icon: Box },
       { to: "/playground", labelKey: "navPlayground", icon: Terminal },
@@ -54,6 +57,14 @@ export function AppShell({ children }: { children: ReactNode }) {
     queryFn: vatApi.health,
     refetchInterval: 10_000,
   });
+
+  const liveMonitorQuery = useQuery({
+    queryKey: ["monitor"],
+    queryFn: vatApi.monitor,
+    refetchInterval: 3_000,
+  });
+  const activeBlocking = liveMonitorQuery.data?.active_blocking_count ?? 0;
+  const pausedVats = liveMonitorQuery.data?.paused_vats_count ?? 0;
 
   const activeNav = navGroups
     .flatMap((g) => g.items)
@@ -145,6 +156,16 @@ export function AppShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex items-center gap-2">
+            {(activeBlocking > 0 || pausedVats > 0) && (
+              <Button asChild size="sm" className="gap-1.5 font-mono text-xs">
+                <Link to="/monitor">
+                  <PauseCircle className="h-3.5 w-3.5 animate-pulse" />
+                  <span>
+                    {t("monitorHeaderAlert")} ({activeBlocking}/{pausedVats})
+                  </span>
+                </Link>
+              </Button>
+            )}
             <Button
               variant="outline"
               size="sm"

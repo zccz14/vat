@@ -9,6 +9,7 @@ import {
 } from "@/lib/i18n";
 import { AppShell } from "@/components/app-shell";
 import { OverviewPage } from "@/pages/overview-page";
+import { MonitorPage } from "@/pages/monitor-page";
 import { ProfilesPage } from "@/pages/profiles-page";
 import { RuntimePage } from "@/pages/runtime-page";
 import { PlaygroundPage } from "@/pages/playground-page";
@@ -62,6 +63,7 @@ export function App() {
           <AppShell>
             <Routes>
               <Route path="/" element={<OverviewPage />} />
+              <Route path="/monitor" element={<MonitorPage />} />
               <Route path="/profiles" element={<ProfilesPage />} />
               <Route path="/runtime" element={<RuntimePage />} />
               <Route path="/playground" element={<PlaygroundPage />} />

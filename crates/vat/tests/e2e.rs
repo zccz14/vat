@@ -3308,3 +3308,161 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
     let _ = child2.kill().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn e2e_boundary_monitor_tracks_blocking_time_pause_network_and_files() {
+    // 1. Start a local TCP echo server allowed via --egress-allow so we observe
+    //    both allowed network tunnels (with real byte counts) and denied egress.
+    let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_listener.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = echo_listener.accept().await {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let mut buf = [0u8; 256];
+            if let Ok(n) = sock.read(&mut buf).await {
+                let _ = sock.write_all(&buf[..n]).await;
+            }
+        }
+    });
+
+    let srv = spawn_vat_server(
+        &[
+            "--isolation".into(),
+            "process".into(),
+            "--egress-allow".into(),
+            echo_addr.to_string(),
+            "--egress-allow-private".into(),
+            "--no-otel".into(),
+        ],
+        &[],
+    )
+    .await;
+
+    // 2. Trigger parallel external vat-oracle tool calls -> guest blocks & dual clock pauses.
+    let req1 = json!({
+        "model": "claude-sonnet-4-6-vat",
+        "system": "monitor test",
+        "tools": [
+            {"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}},
+            {"name": "get_time", "description": "time", "input_schema": {"type": "object"}}
+        ],
+        "messages": [{"role": "user", "content": "PARALLEL_TOOLS"}]
+    });
+    let r1 = http_request(srv.addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
+    let b1: Value = serde_json::from_str(&r1.body).unwrap();
+    assert_eq!(b1["stop_reason"], "tool_use");
+    let tool_blocks = b1["content"].as_array().unwrap().clone();
+    assert_eq!(tool_blocks.len(), 2);
+
+    // Wait briefly so paused_elapsed_ms ticks > 0 while frozen.
+    tokio::time::sleep(Duration::from_millis(45)).await;
+
+    // 3. Query GET /v1/monitor while Vat is actively blocked and time-paused.
+    let m1 = http_request(srv.addr, "GET", "/v1/monitor", None).await;
+    assert_eq!(m1.status, 200, "GET /v1/monitor failed: {}", m1.body);
+    let mj1: Value = serde_json::from_str(&m1.body).unwrap();
+    assert_eq!(mj1["paused_vats_count"], 1, "mj1={mj1}");
+    assert_eq!(mj1["active_blocking_count"], 2, "mj1={mj1}");
+    assert_eq!(mj1["tool_blocking"], 2, "mj1={mj1}");
+    assert!(
+        mj1["file_events"].as_u64().unwrap_or(0) >= 1,
+        "workspace materialization file event expected: {mj1}"
+    );
+    let blocked_vats = mj1["blocked_vats"].as_array().unwrap();
+    assert_eq!(blocked_vats.len(), 1);
+    assert_eq!(blocked_vats[0]["is_blocked"], true);
+    assert_eq!(blocked_vats[0]["time_paused"], true);
+    assert!(
+        blocked_vats[0]["paused_elapsed_ms"].as_u64().unwrap_or(0) >= 20,
+        "paused_elapsed_ms should grow while time-paused: {}",
+        blocked_vats[0]
+    );
+    assert_eq!(
+        blocked_vats[0]["pending_calls"].as_array().unwrap().len(),
+        2
+    );
+
+    // 4. Wake the blocked Vat with tool_results -> time resumes & blocking calls finish.
+    let tool_results: Vec<Value> = tool_blocks
+        .iter()
+        .map(|b| {
+            json!({
+                "type": "tool_result",
+                "tool_use_id": b["id"].as_str().unwrap(),
+                "content": "24C"
+            })
+        })
+        .collect();
+    let req2 = json!({
+        "model": "claude-sonnet-4-6-vat",
+        "system": "monitor test",
+        "tools": [
+            {"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}},
+            {"name": "get_time", "description": "time", "input_schema": {"type": "object"}}
+        ],
+        "messages": [
+            {"role": "user", "content": "PARALLEL_TOOLS"},
+            {"role": "assistant", "content": tool_blocks},
+            {"role": "user", "content": tool_results}
+        ]
+    });
+    let r2 = http_request(srv.addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
+
+    let m2 = http_request(srv.addr, "GET", "/v1/monitor", None).await;
+    let mj2: Value = serde_json::from_str(&m2.body).unwrap();
+    assert_eq!(mj2["paused_vats_count"], 0, "mj2={mj2}");
+    assert_eq!(mj2["active_blocking_count"], 0, "mj2={mj2}");
+    assert!(mj2["blocked_vats"].as_array().unwrap().is_empty());
+
+    // 5. Probe network egress (one allowed tunnel + one fail-closed denied host).
+    let req_net = json!({
+        "model": "claude-sonnet-4-6-vat",
+        "messages": [{"role": "user", "content": format!("EGRESS_PROBE:{echo_addr}")}]
+    });
+    let r_net = http_request(srv.addr, "POST", "/v1/messages", Some(&req_net.to_string())).await;
+    assert_eq!(r_net.status, 200, "r_net failed: {}", r_net.body);
+
+    let m3 = http_request(srv.addr, "GET", "/v1/monitor", None).await;
+    let mj3: Value = serde_json::from_str(&m3.body).unwrap();
+    assert!(
+        mj3["network_allowed"].as_u64().unwrap_or(0) >= 1,
+        "expected allowed network event: {mj3}"
+    );
+    assert!(
+        mj3["network_denied"].as_u64().unwrap_or(0) >= 1,
+        "expected denied network event: {mj3}"
+    );
+    let events = mj3["events"].as_array().unwrap();
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "network"
+                && e["status"] == "denied"
+                && e["target"] == "evil.example:443"
+                && e["reason"] == "not_allowlisted"
+        }),
+        "missing denied evil.example:443 event in {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| {
+            e["kind"] == "network"
+                && e["status"] == "allowed"
+                && e["target"] == echo_addr.to_string()
+                && e["bytes_sent"].as_u64().unwrap_or(0) > 0
+        }),
+        "missing allowed tunnel event with byte counts in {events:?}"
+    );
+
+    // 6. Clear completed monitor events via DELETE /v1/monitor/events.
+    let del = http_request(srv.addr, "DELETE", "/v1/monitor/events", None).await;
+    assert_eq!(del.status, 200);
+    let del_json: Value = serde_json::from_str(&del.body).unwrap();
+    assert!(del_json["cleared"].as_u64().unwrap_or(0) >= 4);
+
+    let m4 = http_request(srv.addr, "GET", "/v1/monitor", None).await;
+    let mj4: Value = serde_json::from_str(&m4.body).unwrap();
+    assert!(mj4["events"].as_array().unwrap().is_empty());
+
+    echo_task.abort();
+}

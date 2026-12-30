@@ -57,6 +57,13 @@ impl DualClock {
         self.paused_at_ms.is_some()
     }
 
+    /// Elapsed milliseconds of the currently active pause (`0` if not paused).
+    pub fn current_pause_elapsed_ms(&self) -> u64 {
+        self.paused_at_ms
+            .map(|started| (self.host_now_ms - started).max(0) as u64)
+            .unwrap_or(0)
+    }
+
     /// Pauses the guest's internal clock at the current host timestamp.
     pub fn pause(&mut self) {
         if self.paused_at_ms.is_none() {
