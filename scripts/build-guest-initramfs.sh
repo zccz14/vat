@@ -154,11 +154,17 @@ export PATH=/usr/local/bin:/usr/bin:/bin:/sbin
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
-mkdir -p /dev/pts /run /tmp /home/user /.hostfs /mnt/rootfs /usr/local/bin /usr/local/lib /etc/ssl/certs
+mkdir -p /dev/pts /run /tmp /home/user /mnt/rootfs /usr/local/bin /usr/local/lib /etc/ssl/certs
+mkdir -p -m 0700 /.hostfs
+mkdir -p /.hostfs/mnt
 mount -t tmpfs tmpfs /run 2>/dev/null || true
 mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+chmod 1777 /tmp
+chmod 0755 /run
 mount -t devpts devpts /dev/pts 2>/dev/null || true
 mkdir -p /tmp/.codex-state
+chown 1000:1000 /tmp/.codex-state /home/user 2>/dev/null || true
+chmod 0600 /dev/fuse 2>/dev/null || true
 hostname devbox 2>/dev/null || true
 
 for mod in vsock vmw_vsock_virtio_transport_common vmw_vsock_virtio_transport virtio_blk fuse; do
@@ -169,8 +175,8 @@ done
 
 ifconfig lo 127.0.0.1 netmask 255.0.0.0 up 2>/dev/null || ip link set lo up 2>/dev/null || true
 
-if ! mount -t virtiofs vatfs /.hostfs; then
-  echo "vm-init: failed to mount virtiofs tag vatfs at /.hostfs" >&2
+if ! mount -t virtiofs vatfs /.hostfs/mnt; then
+  echo "vm-init: failed to mount virtiofs tag vatfs at /.hostfs/mnt" >&2
   sleep 1
   poweroff -f
 fi
@@ -178,22 +184,27 @@ fi
 # Standard Linux $HOME workspace layout (`cwd == $HOME == /home/user`) with
 # isolated `.codex` / `.claude` submounts so host zero-copy transcript tailing
 # works cleanly alongside optional `/home/user` virtual-fs interception.
-mkdir -p /.hostfs/workspace /.hostfs/home/.codex /.hostfs/home/.claude /.hostfs/home/.gemini
+# `/.hostfs` stays `0700 root:root` (and is lazily unmounted in non-VFS mode)
+# so unprivileged guest CLI processes (uid=1000) can NEVER access raw hostfs.
+mkdir -p /.hostfs/mnt/workspace /.hostfs/mnt/home/.codex /.hostfs/mnt/home/.claude /.hostfs/mnt/home/.gemini
 case " $(cat /proc/cmdline) " in
   *" vat.vfs=1 "*)
-    # Transparent /dev/fuse virtual filesystem mode: `vat vm-init` mounts FUSE
-    # on `/home/user` and immediately bind-mounts `.codex`/`.claude`/`.gemini` on top.
+    # Transparent /dev/fuse virtual filesystem mode: `vat vm-init` (root PID 1)
+    # mounts FUSE on `/home/user` and bind-mounts `.codex`/`.claude`/`.gemini`
+    # while `/.hostfs` remains `0700 root:root` and unreachable by uid=1000.
     ;;
   *)
-    mount --bind /.hostfs/workspace /home/user
+    mount --bind /.hostfs/mnt/workspace /home/user
     mkdir -p /home/user/.codex /home/user/.claude /home/user/.gemini
-    mount --bind /.hostfs/home/.codex /home/user/.codex
-    mount --bind /.hostfs/home/.claude /home/user/.claude
-    mount --bind /.hostfs/home/.gemini /home/user/.gemini
-    if [ -f /.hostfs/home/.claude.json ]; then
+    mount --bind /.hostfs/mnt/home/.codex /home/user/.codex
+    mount --bind /.hostfs/mnt/home/.claude /home/user/.claude
+    mount --bind /.hostfs/mnt/home/.gemini /home/user/.gemini
+    if [ -f /.hostfs/mnt/home/.claude.json ]; then
       touch /home/user/.claude.json
-      mount --bind /.hostfs/home/.claude.json /home/user/.claude.json
+      mount --bind /.hostfs/mnt/home/.claude.json /home/user/.claude.json
     fi
+    umount -l /.hostfs/mnt 2>/dev/null || true
+    chmod 000 /.hostfs 2>/dev/null || true
     ;;
 esac
 

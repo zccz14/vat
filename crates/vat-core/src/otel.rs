@@ -15,8 +15,10 @@ use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::time::Duration;
 use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite,
+    AsyncWriteExt as _, BufReader,
 };
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -24,6 +26,10 @@ use tokio::task::JoinHandle;
 
 use crate::transcript::TokenUsage;
 
+const MAX_OTEL_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_OTEL_HEADERS: usize = 64;
+const MAX_OTEL_VAT_BUCKETS: usize = 256;
+const OTEL_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_OTEL_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-Vat aggregated OTLP telemetry snapshot.
@@ -148,11 +154,25 @@ impl OtelHandler {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let mut reader = BufReader::new(stream);
-        let mut req_line = String::new();
-        match reader.read_line(&mut req_line).await {
-            Ok(n) if n > 0 => {}
-            _ => return,
-        }
+        let req_line = match tokio::time::timeout(
+            OTEL_READ_TIMEOUT,
+            read_otel_line_bounded(&mut reader, MAX_OTEL_HEADER_LINE_BYTES),
+        )
+        .await
+        {
+            Ok(Ok(Some(line))) => line,
+            Ok(Ok(None)) => return,
+            Ok(Err(_)) => {
+                let mut client = reader.into_inner();
+                let _ = write_http_response(&mut client, 431, "{}").await;
+                return;
+            }
+            Err(_) => {
+                let mut client = reader.into_inner();
+                let _ = write_http_response(&mut client, 408, "{}").await;
+                return;
+            }
+        };
 
         let parts: Vec<&str> = req_line.split_whitespace().collect();
         if parts.len() < 2 {
@@ -166,28 +186,43 @@ impl OtelHandler {
         let mut content_length: usize = 0;
         let mut chunked = false;
         let mut header_vat_id: Option<String> = None;
+        let mut header_count = 0usize;
 
         loop {
-            let mut line = String::new();
-            match reader.read_line(&mut line).await {
-                Ok(0) | Err(_) => return,
-                Ok(_) => {
-                    if line == "\r\n" || line == "\n" {
-                        break;
-                    }
-                    if let Some((k, v)) = line.split_once(':') {
-                        let key = k.trim().to_ascii_lowercase();
-                        let val = v.trim();
-                        if key == "content-length" {
-                            content_length = val.parse().unwrap_or(0);
-                        } else if key == "transfer-encoding"
-                            && val.to_ascii_lowercase().contains("chunked")
-                        {
-                            chunked = true;
-                        } else if key == "x-vat-id" && !val.is_empty() {
-                            header_vat_id = Some(val.to_string());
-                        }
-                    }
+            let line = match tokio::time::timeout(
+                OTEL_READ_TIMEOUT,
+                read_otel_line_bounded(&mut reader, MAX_OTEL_HEADER_LINE_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(Some(l))) => l,
+                Ok(Ok(None)) => return,
+                Ok(Err(_)) => {
+                    let mut client = reader.into_inner();
+                    let _ = write_http_response(&mut client, 431, "{}").await;
+                    return;
+                }
+                Err(_) => return,
+            };
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            if header_count > MAX_OTEL_HEADERS {
+                let mut client = reader.into_inner();
+                let _ = write_http_response(&mut client, 431, "{}").await;
+                return;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "content-length" {
+                    content_length = val.parse().unwrap_or(0);
+                } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                } else if key == "x-vat-id" && !val.is_empty() && val.len() <= 128 {
+                    header_vat_id = Some(val.to_string());
                 }
             }
         }
@@ -266,7 +301,13 @@ impl OtelHandler {
             let res_attrs =
                 extract_otel_attrs(rm.get("resource").and_then(|r| r.get("attributes")));
             let vat_id = resolve_vat_id(vat_id_hint, &res_attrs);
-            let bucket = state.vats.entry(vat_id).or_default();
+            let bucket_key =
+                if state.vats.contains_key(&vat_id) || state.vats.len() < MAX_OTEL_VAT_BUCKETS {
+                    vat_id
+                } else {
+                    "_overflow".to_string()
+                };
+            let bucket = state.vats.entry(bucket_key).or_default();
 
             let Some(scope_metrics) = rm.get("scopeMetrics").and_then(Value::as_array) else {
                 continue;
@@ -295,7 +336,13 @@ impl OtelHandler {
             let res_attrs =
                 extract_otel_attrs(rl.get("resource").and_then(|r| r.get("attributes")));
             let vat_id = resolve_vat_id(vat_id_hint, &res_attrs);
-            let bucket = state.vats.entry(vat_id).or_default();
+            let bucket_key =
+                if state.vats.contains_key(&vat_id) || state.vats.len() < MAX_OTEL_VAT_BUCKETS {
+                    vat_id
+                } else {
+                    "_overflow".to_string()
+                };
+            let bucket = state.vats.entry(bucket_key).or_default();
 
             let Some(scope_logs) = rl.get("scopeLogs").and_then(Value::as_array) else {
                 continue;
@@ -768,6 +815,46 @@ async fn write_http_response<W: AsyncWrite + Unpin>(
     );
     writer.write_all(resp.as_bytes()).await?;
     writer.flush().await
+}
+
+async fn read_otel_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "otel header line exceeds limit",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail = buf.len();
+        if out.len() + avail > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "otel header line exceeds limit",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]

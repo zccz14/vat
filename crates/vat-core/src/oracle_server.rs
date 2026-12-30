@@ -1,6 +1,11 @@
 use std::path::{Path, PathBuf};
 
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use crate::safe_fs;
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
+
+const MAX_ORACLE_LINE_BYTES: usize = 4 * 1024 * 1024;
 use tokio::net::UnixListener;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -25,7 +30,11 @@ impl OracleSocketServer {
             let _ = std::fs::remove_file(&socket_path);
         }
 
+        if let Some(parent) = socket_path.parent() {
+            safe_fs::set_mode_0700(parent);
+        }
         let listener = UnixListener::bind(&socket_path)?;
+        safe_fs::set_mode_0600(&socket_path);
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
         let task = tokio::spawn(async move {
@@ -92,14 +101,23 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let (reader, mut writer) = tokio::io::split(stream);
-    let mut line = String::new();
-    let read_res = BufReader::new(reader).read_line(&mut line).await;
-    let Ok(n) = read_res else {
-        return;
+    let mut buf_reader = BufReader::new(reader);
+    let line = match read_oracle_line_bounded(&mut buf_reader, MAX_ORACLE_LINE_BYTES).await {
+        Ok(Some(l)) => l,
+        Ok(None) => return,
+        Err(err) => {
+            let err_res = ToolCallResult {
+                call_id: "invalid".to_string(),
+                output: format!("oracle request rejected: {err}"),
+                is_error: true,
+            };
+            if let Ok(mut encoded) = serde_json::to_string(&err_res) {
+                encoded.push('\n');
+                let _ = writer.write_all(encoded.as_bytes()).await;
+            }
+            return;
+        }
     };
-    if n == 0 {
-        return;
-    }
 
     let req: ToolCallRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
@@ -132,6 +150,46 @@ where
         let _ = writer.write_all(encoded.as_bytes()).await;
         let _ = writer.shutdown().await;
     }
+}
+
+async fn read_oracle_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "oracle request line exceeds maximum length",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail = buf.len();
+        if out.len() + avail > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "oracle request line exceeds maximum length",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[cfg(test)]

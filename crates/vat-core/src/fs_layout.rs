@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::safe_fs;
+
 /// Supported unmodified guest Agent CLI families orchestrated by Vat.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -186,10 +188,7 @@ pub fn write_workspace_files(
     std::fs::create_dir_all(workspace_dir)?;
     for (rel_path, content) in files {
         let full_path = workspace_dir.join(rel_path);
-        if let Some(parent) = full_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(full_path, content)?;
+        safe_fs::atomic_write_file(Some(workspace_dir), &full_path, content.as_bytes(), 0o644)?;
     }
     Ok(())
 }
@@ -264,17 +263,43 @@ pub fn find_codex_rollout_file(home_dir: &Path, session_id: &str) -> Option<Path
 }
 
 fn collect_rollout_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let mut visited = 0usize;
+    collect_rollout_files_bounded(dir, 0, &mut visited, out);
+}
+
+fn collect_rollout_files_bounded(
+    dir: &Path,
+    depth: usize,
+    visited: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > safe_fs::MAX_WALK_DEPTH || *visited >= safe_fs::MAX_WALK_ENTRIES {
+        return;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+    {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
+        if *visited >= safe_fs::MAX_WALK_ENTRIES {
+            break;
+        }
+        *visited += 1;
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
         let path = entry.path();
-        if path.is_dir() {
-            collect_rollout_files(&path, out);
-        } else if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+        if ft.is_dir() {
+            collect_rollout_files_bounded(&path, depth + 1, visited, out);
+        } else if ft.is_file()
+            && path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
         {
             out.push(path);
         }

@@ -15,12 +15,14 @@ use uuid::Uuid;
 
 use crate::auth::{
     AuthMode, AuthStatus, AuthUpdate, ClaudeAuthStore, PersistedAuth, configure_codex_otel,
-    env_overrides_from_stored, seed_vat_home_from_stored, status_from_stored,
+    env_overrides_from_stored_with_fallback, seed_vat_home_from_stored_with_fallback,
+    status_from_stored,
 };
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::config_db::{
     ConfigDb, ConfigDbError, GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute,
-    default_model_for_guest, resolve_profile_for_model,
+    default_model_for_guest, resolve_profile_for_model, validate_guest_program,
+    validate_kvm_rootfs_path,
 };
 use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
@@ -32,6 +34,7 @@ use crate::kvm::{
     KvmConfig, KvmInstance, VmInfo, linux_kvm_supported,
 };
 use crate::monitor::{AccessStatus, BlockedVatView, BoundaryMonitor, MonitorSummary};
+use crate::ns_init::NsBridge;
 use crate::oauth::{OAuthConfig, OAuthManager};
 use crate::oracle::{OracleBroker, ToolCallRequest, ToolCallResult};
 use crate::oracle_server::OracleSocketServer;
@@ -39,6 +42,7 @@ use crate::otel::{OtelCollector, OtelSummary};
 use crate::prefix::{
     Message, PrefixHash, PrefixRouter, Role, RouteDecision, ToolCallSummary, compute_prefix_hash,
 };
+use crate::safe_fs;
 use crate::transcript::{
     TokenUsage, TranscriptCursor, TranscriptEvent, materialize_session_for_guest,
 };
@@ -85,6 +89,44 @@ impl IsolationMode {
             Self::Process => "process",
         }
     }
+
+    pub fn strength(self) -> IsolationStrength {
+        match self {
+            Self::LinuxKvm => IsolationStrength::Hardware,
+            Self::LinuxUserNs => IsolationStrength::Namespace,
+            Self::Process | Self::Auto => IsolationStrength::WeakProcess,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum IsolationStrength {
+    Hardware,
+    Namespace,
+    WeakProcess,
+}
+
+impl IsolationStrength {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Namespace => "namespace",
+            Self::WeakProcess => "weak-process",
+        }
+    }
+
+    pub fn warning(self) -> Option<&'static str> {
+        match self {
+            Self::Hardware => None,
+            Self::Namespace => Some(
+                "Namespace isolation enforces kernel network/PID isolation (--net), but shares host filesystem visibility outside workspace; use linux-kvm for full hardware isolation.",
+            ),
+            Self::WeakProcess => Some(
+                "WEAK PROCESS ISOLATION: no KVM or Linux network namespace boundary; guest processes can bypass HTTP_PROXY and read host files. Do not run untrusted agents in process mode.",
+            ),
+        }
+    }
 }
 
 pub fn linux_userns_supported() -> bool {
@@ -99,6 +141,7 @@ pub fn linux_userns_supported() -> bool {
                     "--pid",
                     "--fork",
                     "--mount-proc",
+                    "--net",
                     "true",
                 ])
                 .stdout(Stdio::null())
@@ -170,11 +213,21 @@ pub struct VatConfig {
     pub passthrough_env: Vec<String>,
     /// Idle Vat TTL before automatic VM/process reclamation (`0` disables TTL).
     pub idle_ttl: Duration,
+    /// Suspended Vat TTL before automatic reclamation so abandoned tool calls
+    /// can never permanently exhaust the live Vat pool (`0` disables TTL).
+    pub suspended_ttl: Duration,
+    /// Maximum retained on-disk snapshots (`0` disables cap; oldest evicted LRU).
+    pub max_snapshots: usize,
     /// Maximum concurrent live Vats (`0` disables cap; oldest idle Vats are
     /// evicted LRU while preserving snapshots for transparent `ForkSnapshot`).
     pub max_vats: usize,
     /// Suffix attached to exposed proxy model IDs (default `"-vat"`; empty disables).
     pub model_suffix: String,
+    /// When `false` (default), HTTP profile mutations only allow the built-in
+    /// guest CLI allowlist (`claude`, `codex`, `agy`, `antigravity`).
+    pub allow_custom_guest_programs: bool,
+    /// Optional host directory constraining all profile `kvm_rootfs_path` files.
+    pub kvm_rootfs_dir: Option<PathBuf>,
 }
 
 impl VatConfig {
@@ -197,8 +250,12 @@ impl VatConfig {
             turn_timeout: Duration::from_secs(120),
             passthrough_env: Vec::new(),
             idle_ttl: Duration::from_secs(600),
+            suspended_ttl: Duration::from_secs(900),
+            max_snapshots: 64,
             max_vats: 16,
             model_suffix: DEFAULT_MODEL_SUFFIX.to_string(),
+            allow_custom_guest_programs: false,
+            kvm_rootfs_dir: None,
         }
     }
 }
@@ -292,6 +349,9 @@ pub struct SnapshotSummary {
 pub struct RuntimeOverview {
     pub guest_kind: String,
     pub isolation_mode: String,
+    pub isolation_strength: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_warning: Option<String>,
     pub virtual_fs: bool,
     pub model_suffix: String,
     pub driver_mode: DriverMode,
@@ -388,6 +448,7 @@ struct VatInstance {
     clock: DualClock,
     oracle: OracleBroker,
     _oracle_server: Option<OracleSocketServer>,
+    ns_bridge: Option<NsBridge>,
     kvm: Option<KvmInstance>,
     kvm_persistent_started: bool,
     cursor: TranscriptCursor,
@@ -466,8 +527,13 @@ impl Drop for VatManager {
 
 impl VatManager {
     pub async fn new(config: VatConfig) -> Result<Self, RuntimeError> {
-        std::fs::create_dir_all(config.data_dir.join("vats"))?;
-        std::fs::create_dir_all(config.data_dir.join("snapshots"))?;
+        let vats_dir = config.data_dir.join("vats");
+        let snaps_dir = config.data_dir.join("snapshots");
+        std::fs::create_dir_all(&vats_dir)?;
+        std::fs::create_dir_all(&snaps_dir)?;
+        safe_fs::set_mode_0700(&config.data_dir);
+        safe_fs::set_mode_0700(&vats_dir);
+        safe_fs::set_mode_0700(&snaps_dir);
 
         let effective_guest_kind = config.guest_kind.resolve(&config.guest_program);
         let effective_driver_mode = if is_codex_cli(&config.guest_program)
@@ -564,15 +630,20 @@ impl VatManager {
             reaped_vats: AtomicU64::new(0),
         });
 
-        let reaper_task = if !config.idle_ttl.is_zero() {
+        let reaper_task = if !config.idle_ttl.is_zero() || !config.suspended_ttl.is_zero() {
             let inner_clone = Arc::clone(&inner);
             let ttl_ms = config.idle_ttl.as_millis().min(i64::MAX as u128) as i64;
-            let interval =
-                (config.idle_ttl / 2).clamp(Duration::from_millis(50), Duration::from_secs(15));
+            let susp_ttl_ms = config.suspended_ttl.as_millis().min(i64::MAX as u128) as i64;
+            let base_ttl = if !config.idle_ttl.is_zero() {
+                config.idle_ttl
+            } else {
+                config.suspended_ttl
+            };
+            let interval = (base_ttl / 2).clamp(Duration::from_millis(50), Duration::from_secs(15));
             Some(tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(interval).await;
-                    let _ = reap_expired_idle(&inner_clone, ttl_ms).await;
+                    let _ = reap_expired_idle(&inner_clone, ttl_ms, susp_ttl_ms).await;
                 }
             }))
         } else {
@@ -691,6 +762,22 @@ impl VatManager {
         &self,
         input: GuestProfileInput,
     ) -> Result<ProfileView, ConfigDbError> {
+        if let Some(prog) = input
+            .guest_program
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_guest_program(prog, self.config.allow_custom_guest_programs)?;
+        }
+        if let Some(rootfs) = input
+            .kvm_rootfs_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            validate_kvm_rootfs_path(rootfs, self.config.kvm_rootfs_dir.as_deref())?;
+        }
         let profile = self.db.upsert_profile(input)?;
         // Drop cached per-profile egress proxy so updated allowlists / upstream
         // proxy rules take effect immediately on the next Vat spawn.
@@ -869,11 +956,69 @@ impl VatManager {
     /// Preserves all idle safe-point snapshots so returning sessions seamlessly
     /// hit `ForkSnapshot`.
     pub async fn reap_idle_vats(&self) -> usize {
-        if self.config.idle_ttl.is_zero() {
+        if self.config.idle_ttl.is_zero() && self.config.suspended_ttl.is_zero() {
             return 0;
         }
         let ttl_ms = self.config.idle_ttl.as_millis().min(i64::MAX as u128) as i64;
-        reap_expired_idle(&self.inner, ttl_ms).await
+        let susp_ttl_ms = self.config.suspended_ttl.as_millis().min(i64::MAX as u128) as i64;
+        reap_expired_idle(&self.inner, ttl_ms, susp_ttl_ms).await
+    }
+
+    async fn apply_turn_tool_allowlist(&self, vat: &VatInstance, tools: &[ToolSpec]) {
+        let mut allowed: std::collections::HashSet<String> =
+            tools.iter().map(|t| t.name.clone()).collect();
+        if vat.kvm.is_some() && self.config.kvm.virtual_fs {
+            for vfs_tool in [
+                "vfs_read",
+                "vfs_write",
+                "vfs_list",
+                "vfs_stat",
+                "vfs_mkdir",
+                "vfs_delete",
+                "vfs_rename",
+            ] {
+                allowed.insert(vfs_tool.to_string());
+            }
+        }
+        vat.oracle.set_allowed_tools(Some(allowed)).await;
+    }
+
+    async fn prune_excess_snapshots(&self) {
+        let cap = self.config.max_snapshots;
+        if cap == 0 {
+            return;
+        }
+        let evicted = {
+            let mut snaps = self.snapshots.write().await;
+            let mut removed = Vec::new();
+            while snaps.len() > cap {
+                let Some(oldest_id) = snaps
+                    .iter()
+                    .min_by_key(|(_, rec)| rec.created_at_ms)
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                if let Some(rec) = snaps.remove(&oldest_id) {
+                    removed.push(rec);
+                }
+            }
+            removed
+        };
+        if evicted.is_empty() {
+            return;
+        }
+        {
+            let mut router = self.inner.router.write().await;
+            for rec in &evicted {
+                router.unregister_snapshot(&rec.prefix_hash);
+            }
+        }
+        for rec in evicted {
+            if let Some(snap_root) = rec.workspace_dir.parent() {
+                let _ = std::fs::remove_dir_all(snap_root);
+            }
+        }
     }
 
     async fn ensure_capacity(&self) -> Result<(), RuntimeError> {
@@ -933,7 +1078,10 @@ impl VatManager {
 
     fn guest_otel_endpoint(&self) -> Option<String> {
         self.otel_collector.as_ref()?;
-        if self.effective_isolation == IsolationMode::LinuxKvm {
+        if matches!(
+            self.effective_isolation,
+            IsolationMode::LinuxKvm | IsolationMode::LinuxUserNs
+        ) {
             Some(format!("http://{GUEST_OTEL_ADDR}"))
         } else {
             self.otel_endpoint_url()
@@ -1065,9 +1213,12 @@ impl VatManager {
             })
         };
 
+        let strength = self.effective_isolation.strength();
         RuntimeOverview {
             guest_kind: default_kind.as_str().to_string(),
             isolation_mode: self.effective_isolation.as_str().to_string(),
+            isolation_strength: strength.as_str().to_string(),
+            isolation_warning: strength.warning().map(str::to_string),
             virtual_fs: self.config.kvm.virtual_fs,
             model_suffix: self.config.model_suffix.clone(),
             driver_mode: default_driver,
@@ -1100,8 +1251,12 @@ impl VatManager {
         }
 
         let resolved = self.resolve_model_route(&req.model)?;
-        let scoped_sys = scoped_system_prompt(&resolved.profile.id, &req.system_prompt);
-        let tool_names: Vec<String> = req.tools.iter().map(|t| t.name.clone()).collect();
+        let scoped_sys = scoped_system_prompt(
+            &resolved.profile.id,
+            &resolved.upstream_model,
+            &req.system_prompt,
+        );
+        let tool_names: Vec<String> = req.tools.iter().map(tool_spec_fingerprint).collect();
         let decision = {
             let router = self.inner.router.read().await;
             router.route(&scoped_sys, &tool_names, &req.messages)
@@ -1187,9 +1342,12 @@ impl VatManager {
             }
         }
 
-        // Unfreeze KVM vCPUs first (QMP `cont`) so guest processes can immediately receive oracle responses.
+        // Unfreeze KVM vCPUs (QMP `cont`) or SIGCONT non-KVM guest so oracle responses arrive immediately.
+        self.apply_turn_tool_allowlist(&vat, &req.tools).await;
         if let Some(kvm) = vat.kvm.as_mut() {
             kvm.resume_vm().await?;
+        } else {
+            signal_non_kvm_guest(&vat, false);
         }
 
         // Resume dual clock and deduct elapsed wait duration from guest monotonic time.
@@ -1261,6 +1419,7 @@ impl VatManager {
         vat.history = req.messages.clone();
 
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
+        self.apply_turn_tool_allowlist(&vat, &req.tools).await;
         self.dispatch_prompt(&mut vat, &resolved.upstream_model, &prompt, true)
             .await?;
 
@@ -1318,7 +1477,13 @@ impl VatManager {
             Some(format!("session={snap_session_id}")),
         );
         let stored_auth = self.effective_stored_auth(profile);
-        seed_vat_home_from_stored(guest_kind, &stored_auth, &home_dir, &guest_ws)?;
+        seed_vat_home_from_stored_with_fallback(
+            guest_kind,
+            &stored_auth,
+            &home_dir,
+            &guest_ws,
+            profile.id == self.seeded_profile_id,
+        )?;
         if guest_kind == GuestKind::Codex
             && let Some(ep) = self.guest_otel_endpoint()
         {
@@ -1333,11 +1498,16 @@ impl VatManager {
         } else {
             session_file_path_for_guest(guest_kind, &guest_home, &guest_ws, &snap_session_id)
         };
-        if snap_session_file.exists() && snap_session_file != new_session_file {
+        if snap_session_file.symlink_metadata().is_ok() && snap_session_file != new_session_file {
             if let Some(parent) = new_session_file.parent() {
-                std::fs::create_dir_all(parent)?;
+                safe_fs::create_dir_all_confined(&home_dir, parent)?;
             }
-            std::fs::copy(&snap_session_file, &new_session_file)?;
+            safe_fs::ensure_confined_no_symlinks(&home_dir, &new_session_file, false)?;
+            safe_fs::copy_file_nofollow(
+                &snap_session_file,
+                &new_session_file,
+                safe_fs::MAX_SESSION_FILE_BYTES,
+            )?;
         }
 
         let mut vat = self
@@ -1369,6 +1539,7 @@ impl VatManager {
 
         let mut locked = vat_arc.lock().await;
         let prompt = format_delta_prompt(&req.messages[delta_start..]);
+        self.apply_turn_tool_allowlist(&locked, &req.tools).await;
         self.dispatch_prompt(&mut locked, &resolved.upstream_model, &prompt, true)
             .await?;
 
@@ -1402,7 +1573,13 @@ impl VatManager {
         std::fs::create_dir_all(&home_dir)?;
         std::fs::create_dir_all(&tmp_dir)?;
         let stored_auth = self.effective_stored_auth(profile);
-        seed_vat_home_from_stored(guest_kind, &stored_auth, &home_dir, &guest_ws)?;
+        seed_vat_home_from_stored_with_fallback(
+            guest_kind,
+            &stored_auth,
+            &home_dir,
+            &guest_ws,
+            profile.id == self.seeded_profile_id,
+        )?;
         if guest_kind == GuestKind::Codex
             && let Some(ep) = self.guest_otel_endpoint()
         {
@@ -1493,6 +1670,7 @@ impl VatManager {
         } else {
             (format_delta_prompt(delta_slice), has_prior_history)
         };
+        self.apply_turn_tool_allowlist(&locked, &req.tools).await;
         self.dispatch_prompt(
             &mut locked,
             &resolved.upstream_model,
@@ -1556,13 +1734,14 @@ impl VatManager {
     ) -> Result<VatInstance, RuntimeError> {
         let oracle = OracleBroker::new();
         let egress_pair = self.ensure_profile_egress(profile).await?;
-        let egress_proxy_url = egress_pair.as_ref().map(|(url, _)| url.clone());
+        let mut egress_proxy_url = egress_pair.as_ref().map(|(url, _)| url.clone());
         let egress_handler = egress_pair.map(|(_, h)| h);
+        let otel_handler = self.otel_collector.as_ref().map(OtelCollector::handler);
 
-        let (oracle_server, kvm) = if self.effective_isolation == IsolationMode::LinuxKvm {
+        let (oracle_server, ns_bridge, kvm) = if self.effective_isolation == IsolationMode::LinuxKvm
+        {
             let run_dir = root_dir.join("run");
             let share_dir = root_dir.join("share");
-            let otel_handler = self.otel_collector.as_ref().map(OtelCollector::handler);
             let mut kvm_cfg = self.config.kvm.clone();
             if let Some(rootfs) = &profile.kvm_rootfs_path {
                 kvm_cfg.rootfs_path = Some(PathBuf::from(rootfs));
@@ -1577,13 +1756,24 @@ impl VatManager {
                 otel_handler,
             )
             .await?;
-            (None, Some(vm))
+            (None, None, Some(vm))
         } else {
             // Expose `vat-oracle` inside `<workspace>/.oracle/bin/vat-oracle`.
             install_oracle_bin(&workspace_dir, &self.config.oracle_bin)?;
             let sock_path = root_dir.join("run").join("oracle.sock");
             let server = OracleSocketServer::bind(sock_path, oracle.clone())?;
-            (Some(server), None)
+            let bridge = if self.effective_isolation == IsolationMode::LinuxUserNs {
+                let b =
+                    NsBridge::start(&root_dir.join("run"), &vat_id, egress_handler, otel_handler)?;
+                if b.egress_sock().is_some() {
+                    egress_proxy_url =
+                        Some(format!("http://{}", crate::kvm::GUEST_EGRESS_PROXY_ADDR));
+                }
+                Some(b)
+            } else {
+                None
+            };
+            (Some(server), bridge, None)
         };
 
         let driver_mode = Self::effective_driver_for_profile(profile);
@@ -1613,6 +1803,7 @@ impl VatManager {
             clock: DualClock::new(now_unix_ms()),
             oracle,
             _oracle_server: oracle_server,
+            ns_bridge,
             kvm,
             kvm_persistent_started: false,
             cursor,
@@ -1796,7 +1987,11 @@ impl VatManager {
             }
         }
         let stored_auth = self.stored_auth_for_profile_id(&vat.profile_id);
-        for (k, v) in env_overrides_from_stored(vat.guest_kind, &stored_auth) {
+        for (k, v) in env_overrides_from_stored_with_fallback(
+            vat.guest_kind,
+            &stored_auth,
+            vat.profile_id == self.seeded_profile_id,
+        ) {
             guest_env.insert(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -1908,8 +2103,21 @@ impl VatManager {
                     "--pid",
                     "--fork",
                     "--mount-proc",
+                    "--net",
                     "--",
                 ]);
+                let self_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("vat"));
+                c.arg(self_exe);
+                c.arg("ns-init");
+                if let Some(bridge) = &vat.ns_bridge {
+                    if let Some(es) = bridge.egress_sock() {
+                        c.arg("--egress-sock").arg(es);
+                    }
+                    if let Some(os) = bridge.otel_sock() {
+                        c.arg("--otel-sock").arg(os);
+                    }
+                }
+                c.arg("--");
                 c.arg(&vat.guest_program);
                 c.args(&guest_args);
                 c
@@ -1920,6 +2128,10 @@ impl VatManager {
                 c
             }
         };
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let oracle_bin_dir = vat.workspace_dir.join(".oracle").join("bin");
         let scoped_path = format!(
@@ -1996,7 +2208,11 @@ impl VatManager {
             }
         }
         let stored_auth = self.stored_auth_for_profile_id(&vat.profile_id);
-        for (k, v) in env_overrides_from_stored(vat.guest_kind, &stored_auth) {
+        for (k, v) in env_overrides_from_stored_with_fallback(
+            vat.guest_kind,
+            &stored_auth,
+            vat.profile_id == self.seeded_profile_id,
+        ) {
             cmd.env(k, v);
         }
         for key in &self.config.passthrough_env {
@@ -2126,6 +2342,8 @@ impl VatManager {
                 vat.clock.pause();
                 if let Some(kvm) = vat.kvm.as_mut() {
                     kvm.pause_vm().await?;
+                } else {
+                    signal_non_kvm_guest(vat, true);
                 }
                 for c in &batch {
                     self.monitor.start_oracle_blocking(
@@ -2244,6 +2462,7 @@ impl VatManager {
                     router.register_idle(prefix.clone(), vat.vat_id.clone());
                     router.register_snapshot(prefix, snapshot_id);
                 }
+                self.prune_excess_snapshots().await;
 
                 Ok(ChatResponse {
                     vat_id: vat.vat_id.clone(),
@@ -2262,8 +2481,17 @@ impl VatManager {
     }
 }
 
-fn scoped_system_prompt(profile_id: &str, system_prompt: &str) -> String {
-    format!("__vat_profile__:{profile_id}\n{system_prompt}")
+fn scoped_system_prompt(profile_id: &str, upstream_model: &str, system_prompt: &str) -> String {
+    format!("__vat_profile__:{profile_id}\n__vat_model__:{upstream_model}\n{system_prompt}")
+}
+
+fn tool_spec_fingerprint(spec: &ToolSpec) -> String {
+    format!(
+        "{}|{}|{}",
+        spec.name,
+        spec.description,
+        serde_json::to_string(&spec.input_schema).unwrap_or_default()
+    )
 }
 
 fn format_delta_prompt(delta: &[Message]) -> String {
@@ -2358,37 +2586,20 @@ fn install_oracle_bin(workspace_dir: &Path, oracle_bin: &Path) -> std::io::Resul
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if file_type.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if file_type.is_symlink() {
-            #[cfg(unix)]
-            {
-                let link_target = std::fs::read_link(&src_path)?;
-                if dst_path.symlink_metadata().is_ok() {
-                    let _ = std::fs::remove_file(&dst_path);
-                }
-                std::os::unix::fs::symlink(link_target, &dst_path)?;
-            }
-        } else {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
+    let _ = safe_fs::copy_dir_safe(src, dst, &safe_fs::CopyLimits::default())?;
     Ok(())
 }
 
+const MAX_STDERR_CAPTURE_BYTES: u64 = 256 * 1024;
+
 fn spawn_stderr_collector(stderr: Option<tokio::process::ChildStderr>) -> Arc<Mutex<String>> {
     let buf = Arc::new(Mutex::new(String::new()));
-    if let Some(mut err) = stderr {
+    if let Some(err) = stderr {
         let buf_clone = Arc::clone(&buf);
         tokio::spawn(async move {
             let mut data = Vec::new();
-            let _ = err.read_to_end(&mut data).await;
+            let mut limited = err.take(MAX_STDERR_CAPTURE_BYTES);
+            let _ = limited.read_to_end(&mut data).await;
             let text = String::from_utf8_lossy(&data).to_string();
             *buf_clone.lock().await = text;
         });
@@ -2604,7 +2815,7 @@ pub fn build_guest_args_for(
     args
 }
 
-async fn reap_expired_idle(inner: &ManagerInner, ttl_ms: i64) -> usize {
+async fn reap_expired_idle(inner: &ManagerInner, ttl_ms: i64, suspended_ttl_ms: i64) -> usize {
     let now = now_unix_ms();
     let entries: Vec<(String, Arc<Mutex<VatInstance>>)> = inner
         .vats
@@ -2614,23 +2825,115 @@ async fn reap_expired_idle(inner: &ManagerInner, ttl_ms: i64) -> usize {
         .map(|(k, v)| (k.clone(), Arc::clone(v)))
         .collect();
 
-    let mut expired_ids = Vec::new();
+    let mut expired_idle = Vec::new();
+    let mut expired_suspended = Vec::new();
     for (id, vat_arc) in entries {
-        if let Ok(vat) = vat_arc.try_lock()
-            && vat.state == VatState::Idle
-            && now.saturating_sub(vat.last_activity_ms) >= ttl_ms
-        {
-            expired_ids.push(id);
+        if let Ok(vat) = vat_arc.try_lock() {
+            let age = now.saturating_sub(vat.last_activity_ms);
+            match vat.state {
+                VatState::Idle if ttl_ms > 0 && age >= ttl_ms => {
+                    expired_idle.push(id);
+                }
+                VatState::Suspended { .. } if suspended_ttl_ms > 0 && age >= suspended_ttl_ms => {
+                    expired_suspended.push(id);
+                }
+                _ => {}
+            }
         }
     }
 
     let mut reaped = 0usize;
-    for id in expired_ids {
+    for id in expired_idle {
         if reclaim_idle_vat_by_id(inner, &id).await {
             reaped += 1;
         }
     }
+    for id in expired_suspended {
+        if reclaim_suspended_vat_by_id(inner, &id).await {
+            reaped += 1;
+        }
+    }
     reaped
+}
+
+async fn reclaim_suspended_vat_by_id(inner: &ManagerInner, vat_id: &str) -> bool {
+    let vat_arc = {
+        let map = inner.vats.read().await;
+        map.get(vat_id).cloned()
+    };
+    let Some(vat_arc) = vat_arc else {
+        return false;
+    };
+    let mut vat = vat_arc.lock().await;
+    if !matches!(vat.state, VatState::Suspended { .. }) {
+        return false;
+    }
+    if vat.kvm.is_none() {
+        signal_non_kvm_guest(&vat, false);
+    }
+    if let Some(prefix) = vat.prefix_hash.take() {
+        inner.router.write().await.unregister_suspended(&prefix);
+    }
+    vat.oracle
+        .fail_all_pending("suspended vat ttl expired")
+        .await;
+    if let Some(mut persistent) = vat.persistent.take() {
+        kill_non_kvm_guest_group(&persistent.child);
+        let _ = persistent.child.kill().await;
+    }
+    if let Some(mut per_turn) = vat.per_turn.take() {
+        kill_non_kvm_guest_group(&per_turn.child);
+        let _ = per_turn.child.kill().await;
+    }
+    vat.kvm.take();
+    let root_dir = vat.root_dir.clone();
+    drop(vat);
+
+    inner.vats.write().await.remove(vat_id);
+    inner.reaped_vats.fetch_add(1, Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&root_dir);
+    true
+}
+
+fn signal_non_kvm_guest(vat: &VatInstance, stop: bool) {
+    #[cfg(unix)]
+    {
+        let sig = if stop { libc::SIGSTOP } else { libc::SIGCONT };
+        if let Some(p) = &vat.persistent
+            && let Some(pid) = p.child.id()
+            && pid > 0
+        {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), sig);
+            }
+        }
+        if let Some(p) = &vat.per_turn
+            && let Some(pid) = p.child.id()
+            && pid > 0
+        {
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), sig);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (vat, stop);
+    }
+}
+
+fn kill_non_kvm_guest_group(child: &tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id()
+        && pid > 0
+    {
+        unsafe {
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGCONT);
+            let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = child;
 }
 
 async fn evict_oldest_idle_vat(inner: &ManagerInner) -> bool {
@@ -2674,9 +2977,11 @@ async fn reclaim_idle_vat_by_id(inner: &ManagerInner, vat_id: &str) -> bool {
     inner.vats.write().await.remove(vat_id);
 
     if let Some(mut persistent) = vat.persistent.take() {
+        kill_non_kvm_guest_group(&persistent.child);
         let _ = persistent.child.kill().await;
     }
     if let Some(mut per_turn) = vat.per_turn.take() {
+        kill_non_kvm_guest_group(&per_turn.child);
         let _ = per_turn.child.kill().await;
     }
     // Dropping KvmInstance terminates QEMU & virtiofsd cleanly.

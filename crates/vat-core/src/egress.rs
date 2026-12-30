@@ -1,7 +1,8 @@
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -9,9 +10,18 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, BufReader,
+};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::{Semaphore, oneshot};
+
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HEADERS: usize = 128;
+const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
@@ -316,13 +326,30 @@ pub struct EgressHandler {
     policy: Arc<EgressPolicy>,
     counters: Arc<EgressCounters>,
     observer: Option<Arc<EgressObserver>>,
+    conn_limit: Arc<Semaphore>,
 }
 
 impl EgressHandler {
-    pub async fn handle_stream<S>(&self, stream: S)
+    pub async fn handle_stream<S>(&self, mut stream: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
+        let Ok(_permit) = Arc::clone(&self.conn_limit).try_acquire_owned() else {
+            self.counters.denied.fetch_add(1, Ordering::Relaxed);
+            record_denied(
+                &self.observer,
+                "CONNECT",
+                "egress_pool",
+                AccessStatus::Denied,
+                "concurrency_limit_exceeded",
+            );
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        };
         handle_client(
             stream,
             Arc::clone(&self.policy),
@@ -345,6 +372,7 @@ pub struct EgressProxy {
     policy: Arc<EgressPolicy>,
     counters: Arc<EgressCounters>,
     observer: Option<Arc<EgressObserver>>,
+    conn_limit: Arc<Semaphore>,
     shutdown_tx: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
 }
@@ -372,9 +400,11 @@ impl EgressProxy {
         });
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
 
+        let conn_limit = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
         let task_policy = Arc::clone(&policy);
         let task_counters = Arc::clone(&counters);
         let task_observer = observer.clone();
+        let task_limit = Arc::clone(&conn_limit);
 
         let task = tokio::spawn(async move {
             loop {
@@ -384,11 +414,30 @@ impl EgressProxy {
                     }
                     accepted = listener.accept() => {
                         match accepted {
-                            Ok((stream, _)) => {
+                            Ok((mut stream, _)) => {
+                                let Ok(permit) = Arc::clone(&task_limit).try_acquire_owned() else {
+                                    task_counters.denied.fetch_add(1, Ordering::Relaxed);
+                                    record_denied(
+                                        &task_observer,
+                                        "CONNECT",
+                                        "egress_pool",
+                                        AccessStatus::Denied,
+                                        "concurrency_limit_exceeded",
+                                    );
+                                    tokio::spawn(async move {
+                                        let _ = stream
+                                            .write_all(
+                                                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                            )
+                                            .await;
+                                    });
+                                    continue;
+                                };
                                 let policy = Arc::clone(&task_policy);
                                 let counters = Arc::clone(&task_counters);
                                 let observer = task_observer.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     handle_client(stream, policy, counters, observer).await;
                                 });
                             }
@@ -404,6 +453,7 @@ impl EgressProxy {
             policy,
             counters,
             observer,
+            conn_limit,
             shutdown_tx: Some(shutdown_tx),
             task: Some(task),
         })
@@ -422,6 +472,7 @@ impl EgressProxy {
             policy: Arc::clone(&self.policy),
             counters: Arc::clone(&self.counters),
             observer: self.observer.clone(),
+            conn_limit: Arc::clone(&self.conn_limit),
         }
     }
 
@@ -480,6 +531,79 @@ fn record_denied(
     }
 }
 
+async fn read_line_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> std::io::Result<Option<String>> {
+    let mut out = Vec::new();
+    loop {
+        let buf = reader.fill_buf().await?;
+        if buf.is_empty() {
+            if out.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "http header line too long",
+                ));
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            break;
+        }
+        let avail = buf.len();
+        if out.len() + avail > max_len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "http header line too long",
+            ));
+        }
+        out.extend_from_slice(buf);
+        reader.consume(avail);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+async fn read_http_head_bounded<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+) -> std::io::Result<Option<String>> {
+    let Some(first_line) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES).await? else {
+        return Ok(None);
+    };
+    let mut total_bytes = first_line.len();
+    let mut header_count = 0usize;
+    loop {
+        let Some(header) = read_line_bounded(reader, MAX_HEADER_LINE_BYTES).await? else {
+            return Ok(None);
+        };
+        total_bytes += header.len();
+        if total_bytes > MAX_TOTAL_HEADER_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "http headers exceed max total bytes",
+            ));
+        }
+        if header == "\r\n" || header == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > MAX_HEADERS {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "http header count exceeds limit",
+            ));
+        }
+    }
+    Ok(Some(first_line))
+}
+
 async fn handle_client<S>(
     stream: S,
     policy: Arc<EgressPolicy>,
@@ -488,27 +612,48 @@ async fn handle_client<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    match reader.read_line(&mut request_line).await {
-        Ok(n) if n > 0 => {}
-        _ => return,
-    }
-
-    // Drain remaining HTTP headers up to the blank line.
-    loop {
-        let mut header = String::new();
-        match reader.read_line(&mut header).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {
-                if header == "\r\n" || header == "\n" {
-                    break;
-                }
-            }
+    let mut client = BufReader::new(stream);
+    let request_line = match tokio::time::timeout(
+        HEADER_READ_TIMEOUT,
+        read_http_head_bounded(&mut client),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
+        Ok(Ok(None)) => return,
+        Ok(Err(_)) => {
+            counters.denied.fetch_add(1, Ordering::Relaxed);
+            record_denied(
+                &observer,
+                "CONNECT",
+                "malformed_headers",
+                AccessStatus::Denied,
+                "header_limit_exceeded",
+            );
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
         }
-    }
-
-    let mut client = reader.into_inner();
+        Err(_) => {
+            counters.denied.fetch_add(1, Ordering::Relaxed);
+            record_denied(
+                &observer,
+                "CONNECT",
+                "timeout",
+                AccessStatus::Denied,
+                "header_read_timeout",
+            );
+            let _ = client
+                .write_all(
+                    b"HTTP/1.1 408 Request Timeout\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        }
+    };
     let parts: Vec<&str> = request_line.split_whitespace().collect();
     if parts.len() < 2 || !parts[0].eq_ignore_ascii_case("CONNECT") {
         counters.denied.fetch_add(1, Ordering::Relaxed);
@@ -565,9 +710,14 @@ async fn handle_client<S>(
         // proxy: never fall back to a direct connection on any error.
         match upstream_cfg.scheme {
             UpstreamProxyScheme::Http => {
-                let Ok(tcp) =
-                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)).await
-                else {
+                let Ok(tcp) = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(()) else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
                     record_denied(
                         &observer,
@@ -595,9 +745,14 @@ async fn handle_client<S>(
                 .await;
             }
             UpstreamProxyScheme::Https => {
-                let Ok(tcp) =
-                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)).await
-                else {
+                let Ok(tcp) = tokio::time::timeout(
+                    CONNECT_TIMEOUT,
+                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(()) else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
                     record_denied(
                         &observer,
@@ -613,7 +768,13 @@ async fn handle_client<S>(
                         .await;
                     return;
                 };
-                let Ok(tls_stream) = wrap_upstream_tls(tcp, upstream_cfg).await else {
+                let Ok(tls_stream) =
+                    tokio::time::timeout(CONNECT_TIMEOUT, wrap_upstream_tls(tcp, upstream_cfg))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                        .ok_or(())
+                else {
                     counters.denied.fetch_add(1, Ordering::Relaxed);
                     record_denied(
                         &observer,
@@ -644,9 +805,14 @@ async fn handle_client<S>(
         return;
     }
 
-    let resolved: Vec<SocketAddr> = match tokio::net::lookup_host((host.as_str(), port)).await {
-        Ok(addrs) => addrs.collect(),
-        Err(_) => {
+    let resolved: Vec<SocketAddr> = match tokio::time::timeout(
+        CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.collect(),
+        _ => {
             counters.denied.fetch_add(1, Ordering::Relaxed);
             record_denied(
                 &observer,
@@ -664,9 +830,14 @@ async fn handle_client<S>(
         }
     };
 
-    let target_addr = resolved
-        .into_iter()
-        .find(|addr| policy.allow_private_ips || !is_blocked_ip(addr.ip()));
+    let all_allowed = !resolved.is_empty()
+        && (policy.allow_private_ips || resolved.iter().all(|addr| !is_blocked_ip(addr.ip())));
+
+    let target_addr = if all_allowed {
+        resolved.into_iter().next()
+    } else {
+        None
+    };
 
     let Some(target_addr) = target_addr else {
         counters.denied.fetch_add(1, Ordering::Relaxed);
@@ -683,7 +854,12 @@ async fn handle_client<S>(
         return;
     };
 
-    let mut upstream = match TcpStream::connect(target_addr).await {
+    let mut upstream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(target_addr))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or(())
+    {
         Ok(s) => s,
         Err(_) => {
             counters.denied.fetch_add(1, Ordering::Relaxed);
@@ -782,9 +958,13 @@ async fn tunnel_via_upstream_stream<C, U>(
         return;
     }
 
-    let mut status_line = String::new();
-    match upstream_buf.read_line(&mut status_line).await {
-        Ok(n) if n > 0 => {}
+    let status_line = match tokio::time::timeout(
+        HEADER_READ_TIMEOUT,
+        read_http_head_bounded(&mut upstream_buf),
+    )
+    .await
+    {
+        Ok(Ok(Some(line))) => line,
         _ => {
             counters.denied.fetch_add(1, Ordering::Relaxed);
             let _ = client
@@ -794,33 +974,12 @@ async fn tunnel_via_upstream_stream<C, U>(
                 .await;
             return;
         }
-    }
+    };
 
     let upstream_ok = status_line
         .split_whitespace()
         .nth(1)
         .is_some_and(|code| code == "200");
-
-    // Drain upstream response headers up to the blank line.
-    loop {
-        let mut hdr = String::new();
-        match upstream_buf.read_line(&mut hdr).await {
-            Ok(0) | Err(_) => {
-                counters.denied.fetch_add(1, Ordering::Relaxed);
-                let _ = client
-                    .write_all(
-                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .await;
-                return;
-            }
-            Ok(_) => {
-                if hdr == "\r\n" || hdr == "\n" {
-                    break;
-                }
-            }
-        }
-    }
 
     if !upstream_ok {
         counters.denied.fetch_add(1, Ordering::Relaxed);
@@ -953,32 +1112,109 @@ impl ServerCertVerifier for NoCertificateVerification {
     }
 }
 
+fn is_valid_connect_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && host.bytes().all(|b| {
+            b > 0x20
+                && b < 0x7f
+                && !matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#' | b'"' | b'<' | b'>')
+        })
+}
+
 fn parse_authority(authority: &str) -> Option<(String, u16)> {
     if let Some(rest) = authority.strip_prefix('[') {
         let (host, port_part) = rest.split_once("]:")?;
+        if !is_valid_connect_host(host) {
+            return None;
+        }
         let port = port_part.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
         return Some((host.to_string(), port));
     }
     let (host, port_part) = authority.rsplit_once(':')?;
-    if host.is_empty() {
+    if !is_valid_connect_host(host) || host.contains(':') {
         return None;
     }
     let port = port_part.parse::<u16>().ok()?;
+    if port == 0 {
+        return None;
+    }
     Some((host.to_string(), port))
 }
 
-fn is_blocked_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => {
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 0b0100_0000)
-        }
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_blocked_ipv4(v4);
+            }
+            let seg = v6.segments();
+            // Deprecated IPv4-compatible IPv6 (::a.b.c.d)
+            if seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let v4 = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return v6.is_unspecified() || v6.is_loopback() || is_blocked_ipv4(v4);
+            }
+            // NAT64 well-known prefix 64:ff9b::/96 -> inspect embedded IPv4
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let v4 = Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_blocked_ipv4(v4);
+            }
+            // NAT64 local-use prefix 64:ff9b:1::/48
+            if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001 {
+                return true;
+            }
+            // 6to4 2002::/16 -> inspect embedded IPv4
+            if seg[0] == 0x2002 {
+                let v4 = Ipv4Addr::new(
+                    (seg[1] >> 8) as u8,
+                    (seg[1] & 0xff) as u8,
+                    (seg[2] >> 8) as u8,
+                    (seg[2] & 0xff) as u8,
+                );
+                return is_blocked_ipv4(v4);
+            }
+            // Teredo 2001:0000::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0000 {
+                return true;
+            }
+            // Documentation 2001:db8::/32
+            if seg[0] == 0x2001 && seg[1] == 0x0db8 {
+                return true;
+            }
+            // Discard-only 0100::/64
+            if seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 {
+                return true;
+            }
+            // Deprecated site-local fec0::/10
+            if (seg[0] & 0xffc0) == 0xfec0 {
+                return true;
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -986,6 +1222,24 @@ fn is_blocked_ip(ip: IpAddr) -> bool {
                 || v6.is_unicast_link_local()
         }
     }
+}
+
+fn is_blocked_ipv4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_multicast()
+        || v4.is_broadcast()
+        || o[0] == 0
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 0b0100_0000)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 240
 }
 
 #[cfg(test)]
@@ -1286,6 +1540,120 @@ mod tests {
         );
         assert_eq!(proxy.stats().allowed_connections, 0);
         assert_eq!(proxy.stats().denied_connections, 1);
+        proxy.shutdown().await;
+    }
+
+    #[test]
+    fn blocks_ipv4_mapped_ipv6_nat64_and_reserved_ranges() {
+        let blocked = [
+            "0.0.0.0",
+            "0.1.2.3",
+            "127.0.0.1",
+            "10.0.0.1",
+            "100.64.0.1",
+            "169.254.169.254",
+            "172.16.0.1",
+            "192.0.2.1",
+            "192.168.1.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+            "::ffff:0.0.0.0",
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::1",
+            "2002:7f00:0001::1",
+            "2001:0000::1",
+            "2001:db8::1",
+            "fc00::1",
+            "fe80::1",
+            "fec0::1",
+            "ff02::1",
+        ];
+        for raw in blocked {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(is_blocked_ip(ip), "expected {raw} to be blocked");
+        }
+        let allowed = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "::ffff:1.1.1.1",
+            "64:ff9b::1.1.1.1",
+            "2606:4700:4700::1111",
+        ];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(!is_blocked_ip(ip), "expected {raw} to be allowed");
+        }
+    }
+
+    #[test]
+    fn parse_authority_rejects_control_chars_and_port_zero() {
+        assert!(parse_authority("api.anthropic.com:443").is_some());
+        assert!(parse_authority("[::1]:443").is_some());
+        assert!(parse_authority("api.anthropic.com:0").is_none());
+        assert!(parse_authority("api.anthropic.com\r\nX-Inject:443").is_none());
+        assert!(parse_authority("evil.com/path:443").is_none());
+        assert!(parse_authority("user@evil.com:443").is_none());
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_header_and_preserves_pipelined_bytes() {
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = echo_listener.accept().await {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                    let _ = s.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        let policy = EgressPolicy::with_allowed([format!("127.0.0.1:{}", echo_addr.port())], true);
+        let proxy = EgressProxy::bind("127.0.0.1:0".parse().unwrap(), policy)
+            .await
+            .unwrap();
+
+        // 1. Oversized header line must be rejected with 431.
+        let mut s1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let huge = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nX-Big: {}\r\n\r\n",
+            echo_addr.port(),
+            "A".repeat(MAX_HEADER_LINE_BYTES + 128)
+        );
+        let _ = s1.write_all(huge.as_bytes()).await;
+        let mut resp1 = String::new();
+        let _ = tokio::io::AsyncReadExt::read_to_string(&mut s1, &mut resp1).await;
+        assert!(resp1.starts_with("HTTP/1.1 431"), "resp1={resp1}");
+
+        // 2. Pipelined payload sent in same write after CONNECT headers must NOT be lost.
+        let mut s2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let pipelined = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nPIPELINED_HELLO",
+            echo_addr.port()
+        );
+        s2.write_all(pipelined.as_bytes()).await.unwrap();
+        let mut reader = BufReader::new(s2);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "line={line}");
+        line.clear();
+        reader.read_line(&mut line).await.unwrap();
+        let mut echoed = [0u8; 15];
+        tokio::io::AsyncReadExt::read_exact(&mut reader, &mut echoed)
+            .await
+            .unwrap();
+        assert_eq!(&echoed, b"PIPELINED_HELLO");
+
         proxy.shutdown().await;
     }
 }

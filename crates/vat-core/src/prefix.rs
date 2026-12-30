@@ -61,6 +61,11 @@ impl Message {
 /// Computes a deterministic hash over a normalized conversation prefix.
 /// Volatile billing headers and whitespace-only trailing noise are stripped so
 /// semantically identical turns reuse the same live session.
+fn hash_lp(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
 pub fn compute_prefix_hash(
     system_prompt: &str,
     tool_names: &[String],
@@ -68,45 +73,41 @@ pub fn compute_prefix_hash(
 ) -> PrefixHash {
     let mut hasher = Sha256::new();
     let normalized_system = strip_volatile_headers(system_prompt);
-    hasher.update(b"sys:");
-    hasher.update(normalized_system.as_bytes());
-    hasher.update(b"\0tools:");
+    hasher.update(b"vat-prefix-v2");
+    hash_lp(&mut hasher, normalized_system.as_bytes());
 
     let mut sorted_tools: Vec<&str> = tool_names.iter().map(String::as_str).collect();
     sorted_tools.sort_unstable();
+    hasher.update((sorted_tools.len() as u64).to_le_bytes());
     for tool in sorted_tools {
-        hasher.update(tool.as_bytes());
-        hasher.update(b",");
+        hash_lp(&mut hasher, tool.as_bytes());
     }
 
-    hasher.update(b"\0msgs:");
+    hasher.update((messages.len() as u64).to_le_bytes());
     for msg in messages {
-        let role = match msg.role {
-            Role::System => "system",
-            Role::User => "user",
-            Role::Assistant => "assistant",
-            Role::Tool => "tool",
+        let role_tag: u8 = match msg.role {
+            Role::System => 1,
+            Role::User => 2,
+            Role::Assistant => 3,
+            Role::Tool => 4,
         };
-        hasher.update(role.as_bytes());
-        hasher.update(b":");
-        if let Some(id) = &msg.tool_call_id {
-            hasher.update(id.as_bytes());
-        }
-        hasher.update(b":");
-        hasher.update(strip_volatile_headers(&msg.content).as_bytes());
-        if !msg.tool_calls.is_empty() {
-            hasher.update(b":tc[");
-            for tc in &msg.tool_calls {
-                hasher.update(tc.id.as_bytes());
-                hasher.update(b"=");
-                hasher.update(tc.name.as_bytes());
-                hasher.update(b"(");
-                hasher.update(canonicalize_json_str(&tc.arguments).as_bytes());
-                hasher.update(b");");
+        hasher.update([role_tag]);
+        match &msg.tool_call_id {
+            Some(id) => {
+                hasher.update([1u8]);
+                hash_lp(&mut hasher, id.as_bytes());
             }
-            hasher.update(b"]");
+            None => hasher.update([0u8]),
         }
-        hasher.update(b"\0");
+        let content = strip_volatile_headers(&msg.content);
+        hash_lp(&mut hasher, content.as_bytes());
+        hasher.update((msg.tool_calls.len() as u64).to_le_bytes());
+        for tc in &msg.tool_calls {
+            hash_lp(&mut hasher, tc.id.as_bytes());
+            hash_lp(&mut hasher, tc.name.as_bytes());
+            let args = canonicalize_json_str(&tc.arguments);
+            hash_lp(&mut hasher, args.as_bytes());
+        }
     }
 
     let digest = hasher.finalize();
@@ -192,6 +193,14 @@ pub struct PrefixRouter {
 impl PrefixRouter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn unregister_suspended(&mut self, prefix: &PrefixHash) {
+        self.suspended.remove(prefix);
+    }
+
+    pub fn unregister_snapshot(&mut self, prefix: &PrefixHash) {
+        self.snapshots.remove(prefix);
     }
 
     pub fn register_suspended(&mut self, prefix: PrefixHash, vat_id: impl Into<String>) {
@@ -405,5 +414,29 @@ mod tests {
         let router = PrefixRouter::new();
         let decision = router.route("sys", &[], &[msg(Role::User, "fresh start")]);
         assert_eq!(decision, RouteDecision::ColdReplay);
+    }
+
+    #[test]
+    fn length_prefixed_hash_prevents_boundary_collisions_and_unregister_clears_entries() {
+        let h1 = compute_prefix_hash("sys", &["a".to_string(), "bc".to_string()], &[]);
+        let h2 = compute_prefix_hash("sys", &["ab".to_string(), "c".to_string()], &[]);
+        assert_ne!(
+            h1, h2,
+            "length-prefixed encoding must prevent tool boundary collisions"
+        );
+
+        let h3 = compute_prefix_hash("sys|tool", &[], &[]);
+        let h4 = compute_prefix_hash("sys", &["tool".to_string()], &[]);
+        assert_ne!(h3, h4, "system prompt and tool names must never collide");
+
+        // Unregistering suspended/snapshot entries prevents stale routing.
+        let mut router = PrefixRouter::new();
+        let msgs = vec![msg(Role::User, "hi")];
+        let hash = compute_prefix_hash("sys", &[], &msgs);
+        router.register_suspended(hash.clone(), "vat-s1");
+        router.register_snapshot(hash.clone(), "snap-s1");
+        router.unregister_suspended(&hash);
+        router.unregister_snapshot(&hash);
+        assert_eq!(router.route("sys", &[], &msgs), RouteDecision::ColdReplay);
     }
 }

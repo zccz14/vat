@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
-use vat::api::build_app_with_api_key;
+use vat::api::{GatewayAuthConfig, build_app_with_auth};
 use vat_core::egress::{EgressPolicy, UpstreamProxyConfig};
 use vat_core::fs_layout::GuestKind;
 use vat_core::kvm::KvmConfig;
@@ -14,7 +14,23 @@ use vat_core::runtime::{DEFAULT_MODEL_SUFFIX, DriverMode, IsolationMode, VatConf
 struct GatewayCli {
     listen: SocketAddr,
     api_key: Option<String>,
+    admin_key: Option<String>,
+    allow_unauthenticated_remote: bool,
     config: VatConfig,
+}
+
+fn default_data_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(".vat").join("runtime");
+    }
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("vat").join("runtime");
+    }
+    std::env::temp_dir().join(format!("vat-runtime-{}", std::process::id()))
 }
 
 fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, String> {
@@ -22,7 +38,18 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     let mut api_key: Option<String> = std::env::var("VAT_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let mut data_dir = std::env::temp_dir().join("vat-runtime");
+    let mut admin_key: Option<String> = std::env::var("VAT_ADMIN_KEY")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let mut allow_unauthenticated_remote = false;
+    let mut allow_custom_guest_programs = std::env::var("VAT_ALLOW_CUSTOM_GUEST_PROGRAMS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
+    let mut kvm_rootfs_dir: Option<PathBuf> = std::env::var("VAT_KVM_ROOTFS_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    let mut data_dir = default_data_dir();
     let mut db_path: Option<PathBuf> = std::env::var("VAT_DB_PATH")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -61,6 +88,21 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             }
             "--api-key" => {
                 api_key = Some(it.next().ok_or("--api-key requires a key string")?);
+            }
+            "--admin-key" => {
+                admin_key = Some(it.next().ok_or("--admin-key requires a key string")?);
+            }
+            "--allow-unauthenticated-remote" => {
+                allow_unauthenticated_remote = true;
+            }
+            "--allow-custom-guest-programs" => {
+                allow_custom_guest_programs = true;
+            }
+            "--kvm-rootfs-dir" => {
+                kvm_rootfs_dir = Some(PathBuf::from(
+                    it.next()
+                        .ok_or("--kvm-rootfs-dir requires a directory path")?,
+                ));
             }
             "--data-dir" => {
                 data_dir = PathBuf::from(it.next().ok_or("--data-dir requires a path")?);
@@ -261,10 +303,14 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     config.max_vats = max_vats;
     config.model_suffix = model_suffix;
     config.passthrough_env = passthrough_env;
+    config.allow_custom_guest_programs = allow_custom_guest_programs;
+    config.kvm_rootfs_dir = kvm_rootfs_dir;
 
     Ok(GatewayCli {
         listen,
         api_key,
+        admin_key,
+        allow_unauthenticated_remote,
         config,
     })
 }
@@ -297,6 +343,9 @@ async fn main() -> ExitCode {
     if raw_args.get(1).map(String::as_str) == Some("oracle") {
         return vat_core::oracle_client::run_oracle_cli(raw_args.into_iter().skip(2)).await;
     }
+    if raw_args.get(1).map(String::as_str) == Some("ns-init") {
+        return vat_core::ns_init::run_ns_init(raw_args.into_iter().skip(2)).await;
+    }
     if raw_args.get(1).map(String::as_str) == Some("vm-init") {
         return match vat_core::kvm::run_vm_init().await {
             Ok(()) => ExitCode::SUCCESS,
@@ -321,6 +370,18 @@ async fn main() -> ExitCode {
         }
     };
 
+    if !cli.listen.ip().is_loopback()
+        && cli.api_key.is_none()
+        && cli.admin_key.is_none()
+        && !cli.allow_unauthenticated_remote
+    {
+        eprintln!(
+            "error: refusing to listen on non-loopback address {} without --api-key or --admin-key (pass --allow-unauthenticated-remote only on a private trusted network)",
+            cli.listen
+        );
+        return ExitCode::from(2);
+    }
+
     let manager = match VatManager::new(cli.config).await {
         Ok(m) => Arc::new(m),
         Err(err) => {
@@ -329,7 +390,22 @@ async fn main() -> ExitCode {
         }
     };
 
-    let app = build_app_with_api_key(Arc::clone(&manager), cli.api_key.clone());
+    if let Some(warn_msg) = manager.effective_isolation().strength().warning() {
+        tracing::warn!(
+            isolation = manager.effective_isolation().as_str(),
+            strength = manager.effective_isolation().strength().as_str(),
+            "{warn_msg}"
+        );
+    }
+
+    let app = build_app_with_auth(
+        Arc::clone(&manager),
+        GatewayAuthConfig {
+            api_key: cli.api_key.clone(),
+            admin_key: cli.admin_key.clone(),
+            enforce_loopback_host: cli.listen.ip().is_loopback(),
+        },
+    );
     let listener = match tokio::net::TcpListener::bind(cli.listen).await {
         Ok(l) => l,
         Err(err) => {

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,10 +44,14 @@ pub enum OracleError {
     CallerGone(String),
     #[error("oracle broker closed while waiting for result: {0}")]
     BrokerClosed(String),
+    #[error("tool `{0}` is not in the current turn allowlist")]
+    ToolNotAllowed(String),
 }
 
 struct BrokerState {
     pending: HashMap<String, oneshot::Sender<ToolCallResult>>,
+    used_call_ids: HashSet<String>,
+    allowed_tools: Option<HashSet<String>>,
     incoming: Vec<ToolCallRequest>,
     expected_turn_calls: usize,
     turn_waiter: Option<oneshot::Sender<Vec<ToolCallRequest>>>,
@@ -75,6 +79,8 @@ impl Default for BrokerState {
     fn default() -> Self {
         Self {
             pending: HashMap::new(),
+            used_call_ids: HashSet::new(),
+            allowed_tools: None,
             incoming: Vec::new(),
             expected_turn_calls: 1,
             turn_waiter: None,
@@ -187,13 +193,37 @@ impl OracleBroker {
 
     /// Called when a guest `vat-oracle` process invokes a tool. Blocks until
     /// the host delivers the matching `ToolCallResult` via `complete_call`.
-    pub async fn invoke(&self, req: ToolCallRequest) -> Result<ToolCallResult, OracleError> {
-        let call_id = req.call_id.clone();
+    /// Sets the allowed tool names for the current turn. Passing `None`
+    /// disables filtering (used only in isolated unit tests).
+    pub async fn set_allowed_tools(&self, tools: Option<HashSet<String>>) {
+        let mut state = self.inner.lock().await;
+        state.allowed_tools = tools;
+    }
+
+    pub async fn invoke(&self, mut req: ToolCallRequest) -> Result<ToolCallResult, OracleError> {
         let (tx, rx) = oneshot::channel();
 
-        {
+        let call_id = {
             let mut state = self.inner.lock().await;
-            state.pending.insert(call_id.clone(), tx);
+            if let Some(allowed) = &state.allowed_tools
+                && !allowed.contains(&req.tool)
+            {
+                return Err(OracleError::ToolNotAllowed(req.tool));
+            }
+            let invalid_or_reused = req.call_id.trim().is_empty()
+                || req.call_id.len() > 128
+                || !req
+                    .call_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+                || state.pending.contains_key(&req.call_id)
+                || state.used_call_ids.contains(&req.call_id);
+            if invalid_or_reused {
+                req.call_id = format!("call_{}", Uuid::new_v4().simple());
+            }
+            let cid = req.call_id.clone();
+            state.used_call_ids.insert(cid.clone());
+            state.pending.insert(cid.clone(), tx);
             state.incoming.push(req);
             if state.incoming.len() >= state.expected_turn_calls
                 && let Some(waiter) = state.turn_waiter.take()
@@ -202,7 +232,8 @@ impl OracleBroker {
                 let batch: Vec<_> = state.incoming.drain(..count).collect();
                 let _ = waiter.send(batch);
             }
-        }
+            cid
+        };
         self.arrived.notify_waiters();
 
         rx.await.map_err(|_| OracleError::BrokerClosed(call_id))
@@ -338,5 +369,64 @@ mod tests {
         }
         assert_eq!(h1.await.unwrap().unwrap().output, "done:t1");
         assert_eq!(h2.await.unwrap().unwrap().output, "done:t2");
+    }
+
+    #[tokio::test]
+    async fn enforces_tool_allowlist_and_sanitizes_duplicate_or_malformed_call_ids() {
+        let broker = OracleBroker::new();
+        let mut allowed = std::collections::HashSet::new();
+        allowed.insert("lookup".to_string());
+        broker.set_allowed_tools(Some(allowed)).await;
+
+        // Disallowed tool must be rejected immediately without queueing.
+        let denied = broker
+            .invoke(ToolCallRequest::new("shell_exec", json!({"cmd": "id"})))
+            .await;
+        assert!(denied.is_err(), "undeclared tool must be rejected");
+        assert_eq!(broker.pending_count().await, 0);
+
+        // Two concurrent calls forging the same/malformed call_id must be re-signed to unique host UUIDs.
+        let b1 = broker.clone();
+        let b2 = broker.clone();
+        let h1 = tokio::spawn(async move {
+            b1.invoke(ToolCallRequest {
+                call_id: "forged/../bad".to_string(),
+                tool: "lookup".to_string(),
+                arguments: json!({"q": "a"}),
+            })
+            .await
+        });
+        let h2 = tokio::spawn(async move {
+            b2.invoke(ToolCallRequest {
+                call_id: "forged/../bad".to_string(),
+                tool: "lookup".to_string(),
+                arguments: json!({"q": "b"}),
+            })
+            .await
+        });
+
+        let batch = broker
+            .wait_and_drain_batch(Duration::from_millis(150), Some(2))
+            .await;
+        assert_eq!(batch.len(), 2);
+        assert_ne!(batch[0].call_id, batch[1].call_id);
+        assert_ne!(batch[0].call_id, "forged/../bad");
+        assert!(batch[0].call_id.starts_with("call_"));
+        assert!(batch[1].call_id.starts_with("call_"));
+
+        for req in batch {
+            broker
+                .complete_call(ToolCallResult {
+                    call_id: req.call_id,
+                    output: format!("ok:{}", req.arguments["q"].as_str().unwrap_or("")),
+                    is_error: false,
+                })
+                .await
+                .unwrap();
+        }
+        let r1 = h1.await.unwrap().unwrap();
+        let r2 = h2.await.unwrap().unwrap();
+        assert_eq!(r1.output, "ok:a");
+        assert_eq!(r2.output, "ok:b");
     }
 }

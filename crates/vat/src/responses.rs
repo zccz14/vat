@@ -21,7 +21,8 @@ use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError};
 use vat_core::transcript::TokenUsage;
 
 use crate::api::{
-    AppState, REQ_SEQ, extract_gateway_api_key, push_sse_event, vat_response_headers,
+    AppState, REQ_SEQ, check_browser_origin_and_host, extract_gateway_api_key, push_sse_event,
+    vat_response_headers,
 };
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +134,15 @@ pub(crate) async fn openai_responses(
 }
 
 fn check_openai_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if let Err(msg) = check_browser_origin_and_host(state, headers) {
+        return Err(openai_error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            None,
+            Some("origin_or_host_forbidden"),
+            msg.to_string(),
+        ));
+    }
     if extract_gateway_api_key(state, headers) {
         Ok(())
     } else {

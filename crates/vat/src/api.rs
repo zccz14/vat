@@ -23,21 +23,51 @@ use vat_core::transcript::TokenUsage;
 const CONTROL_PANEL_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/panel.html"));
 pub(crate) static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Clone, Default)]
+pub struct GatewayAuthConfig {
+    pub api_key: Option<String>,
+    pub admin_key: Option<String>,
+    pub enforce_loopback_host: bool,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub manager: Arc<VatManager>,
     pub api_key: Option<String>,
+    pub admin_key: Option<String>,
+    pub enforce_loopback_host: bool,
 }
 
 pub fn build_app(manager: Arc<VatManager>) -> Router {
-    build_app_with_api_key(manager, None)
+    build_app_with_auth(manager, GatewayAuthConfig::default())
 }
 
 pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>) -> Router {
-    let api_key = api_key
+    build_app_with_auth(
+        manager,
+        GatewayAuthConfig {
+            api_key,
+            admin_key: None,
+            enforce_loopback_host: true,
+        },
+    )
+}
+
+pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) -> Router {
+    let api_key = auth
+        .api_key
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let state = AppState { manager, api_key };
+    let admin_key = auth
+        .admin_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let state = AppState {
+        manager,
+        api_key,
+        admin_key,
+        enforce_loopback_host: auth.enforce_loopback_host,
+    };
     Router::new()
         .route("/", get(index_ui))
         .route("/healthz", get(healthz))
@@ -76,15 +106,19 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .with_state(state)
 }
 
-pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(expected) = state.api_key.as_deref() else {
-        return true;
-    };
-
-    let candidate = headers
-        .get("x-api-key")
+fn extract_presented_key(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-admin-key")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-api-key")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| {
             headers
                 .get(header::AUTHORIZATION)
@@ -94,15 +128,130 @@ pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> 
                         .or_else(|| raw.strip_prefix("bearer "))
                 })
                 .map(str::trim)
-        });
+                .filter(|s| !s.is_empty())
+        })
+}
 
+fn is_loopback_host_header(host: &str) -> bool {
+    let trimmed = host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((ip, _)) = rest.split_once(']') {
+            return ip == "::1";
+        }
+        return false;
+    }
+    let name = trimmed.split(':').next().unwrap_or("");
     matches!(
-        candidate,
-        Some(provided) if constant_time_eq(provided.as_bytes(), expected.as_bytes())
+        name.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1"
     )
 }
 
+fn extract_origin_host(origin: &str) -> Option<&str> {
+    let rest = origin
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| origin.trim().strip_prefix("https://"))?;
+    Some(rest.split('/').next().unwrap_or(rest))
+}
+
+pub(crate) fn check_browser_origin_and_host(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), &'static str> {
+    let host_hdr = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Defend loopback listeners against DNS rebinding (`Host: evil.rebind.io:8787`).
+    if state.enforce_loopback_host
+        && let Some(host) = host_hdr
+        && !is_loopback_host_header(host)
+    {
+        return Err("rejected non-loopback Host header (DNS rebinding protection)");
+    }
+
+    // Defend browser-accessible endpoints against cross-origin CSRF requests.
+    if let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let Some(origin_host) = extract_origin_host(origin) else {
+            return Err("rejected malformed Origin header");
+        };
+        let same_host = host_hdr.is_some_and(|h| origin_host.eq_ignore_ascii_case(h));
+        let both_loopback =
+            is_loopback_host_header(origin_host) && host_hdr.is_none_or(is_loopback_host_header);
+        if !same_host && !both_loopback {
+            return Err("rejected cross-origin request");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> bool {
+    if state.api_key.is_none() && state.admin_key.is_none() {
+        return true;
+    }
+    let Some(provided) = extract_presented_key(headers) else {
+        return false;
+    };
+    let matches_api = state
+        .api_key
+        .as_deref()
+        .is_some_and(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+    let matches_admin = state
+        .admin_key
+        .as_deref()
+        .is_some_and(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
+    matches_api || matches_admin
+}
+
+fn check_admin_key_only(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, &'static str)> {
+    if state.admin_key.is_none() && state.api_key.is_none() {
+        return Ok(());
+    }
+    let Some(provided) = extract_presented_key(headers) else {
+        return Err((StatusCode::UNAUTHORIZED, "invalid or missing admin/api key"));
+    };
+    if let Some(admin) = state.admin_key.as_deref() {
+        if constant_time_eq(provided.as_bytes(), admin.as_bytes()) {
+            return Ok(());
+        }
+        if let Some(api) = state.api_key.as_deref()
+            && constant_time_eq(provided.as_bytes(), api.as_bytes())
+        {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "admin key required for control-plane endpoint",
+            ));
+        }
+        return Err((StatusCode::UNAUTHORIZED, "invalid or missing admin key"));
+    }
+    // Single-key mode: fall back to api_key when admin_key is not separately set.
+    if let Some(api) = state.api_key.as_deref()
+        && constant_time_eq(provided.as_bytes(), api.as_bytes())
+    {
+        return Ok(());
+    }
+    Err((StatusCode::UNAUTHORIZED, "invalid or missing x-api-key"))
+}
+
 fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if let Err(msg) = check_browser_origin_and_host(state, headers) {
+        return Err(anthropic_error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            msg.to_string(),
+        ));
+    }
     if extract_gateway_api_key(state, headers) {
         Ok(())
     } else {
@@ -111,6 +260,28 @@ fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
             "authentication_error",
             "invalid or missing x-api-key".to_string(),
         ))
+    }
+}
+
+fn check_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+    if let Err(msg) = check_browser_origin_and_host(state, headers) {
+        return Err(anthropic_error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            msg.to_string(),
+        ));
+    }
+    match check_admin_key_only(state, headers) {
+        Ok(()) => Ok(()),
+        Err((status, msg)) => Err(anthropic_error_response(
+            status,
+            if status == StatusCode::FORBIDDEN {
+                "permission_error"
+            } else {
+                "authentication_error"
+            },
+            msg.to_string(),
+        )),
     }
 }
 
@@ -125,8 +296,25 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn index_ui() -> Html<&'static str> {
-    Html(CONTROL_PANEL_HTML)
+async fn index_ui() -> Response {
+    let mut resp = Html(CONTROL_PANEL_HTML).into_response();
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 #[derive(Serialize)]
@@ -138,6 +326,9 @@ struct HealthResponse {
     enabled_profiles_count: usize,
     guest_kind: String,
     isolation_mode: String,
+    isolation_strength: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    isolation_warning: Option<String>,
     virtual_fs: bool,
     model_suffix: String,
     active_vats: usize,
@@ -145,13 +336,18 @@ struct HealthResponse {
     reaped_vats: u64,
     pending_oracle_calls: usize,
     gateway_auth_enabled: bool,
+    admin_auth_enabled: bool,
     claude_auth_configured: bool,
     guest_auth_configured: bool,
     otel_enabled: bool,
     egress: Option<EgressStats>,
 }
 
-async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
+async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let auth_configured = state.api_key.is_some() || state.admin_key.is_some();
+    if auth_configured && check_admin_key_only(&state, &headers).is_err() {
+        return Json(json!({ "status": "ok" })).into_response();
+    }
     let overview = state.manager.overview().await;
     let profiles_count = overview.profiles.len();
     let enabled_profiles_count = overview
@@ -167,6 +363,8 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         enabled_profiles_count,
         guest_kind: overview.guest_kind,
         isolation_mode: overview.isolation_mode,
+        isolation_strength: overview.isolation_strength,
+        isolation_warning: overview.isolation_warning,
         virtual_fs: overview.virtual_fs,
         model_suffix: overview.model_suffix,
         active_vats: overview.active_vats,
@@ -174,15 +372,17 @@ async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
         reaped_vats: overview.reaped_vats,
         pending_oracle_calls: overview.pending_oracle_calls,
         gateway_auth_enabled: state.api_key.is_some(),
+        admin_auth_enabled: state.admin_key.is_some(),
         claude_auth_configured: overview.auth.configured,
         guest_auth_configured: overview.auth.configured,
         otel_enabled: overview.otel.is_some(),
         egress: overview.egress,
     })
+    .into_response()
 }
 
 async fn list_vats(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     Json(state.manager.overview().await).into_response()
@@ -221,21 +421,21 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Respo
 }
 
 async fn get_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     Json(state.manager.otel_summary()).into_response()
 }
 
 async fn get_monitor(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     Json(state.manager.monitor_snapshot().await).into_response()
 }
 
 async fn clear_monitor_events(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let cleared = state.manager.clear_monitor_events();
@@ -247,7 +447,7 @@ async fn clear_monitor_events(State(state): State<AppState>, headers: HeaderMap)
 // ---------------------------------------------------------------------------
 
 async fn list_profiles(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.list_profiles() {
@@ -265,7 +465,7 @@ async fn get_profile(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.get_profile_view(&id) {
@@ -280,7 +480,7 @@ async fn create_profile(
     headers: HeaderMap,
     Json(input): Json<GuestProfileInput>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.upsert_profile(input).await {
@@ -295,7 +495,7 @@ async fn update_profile(
     Path(id): Path<String>,
     Json(mut input): Json<GuestProfileInput>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     input.id = id;
@@ -310,7 +510,7 @@ async fn delete_profile(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.delete_profile(&id).await {
@@ -325,7 +525,7 @@ async fn get_profile_auth(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.get_profile_auth_status(&id) {
@@ -340,7 +540,7 @@ async fn update_profile_auth(
     Path(id): Path<String>,
     Json(req): Json<AuthUpdate>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
@@ -355,7 +555,7 @@ async fn clear_profile_auth(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
@@ -371,24 +571,14 @@ async fn complete_profile_oauth_callback(
     Path(id): Path<String>,
     Json(req): Json<OAuthCallbackRequest>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    match state
-        .manager
-        .oauth()
-        .complete_oauth_callback(req, state.manager.auth())
-        .await
-    {
-        Ok(_) => {
-            if let Err(err) = state.manager.sync_legacy_auth_to_profile(Some(&id)) {
-                return config_db_error_response(err);
-            }
-            match state.manager.get_profile_auth_status(&id) {
-                Ok(status) => Json(status).into_response(),
-                Err(err) => config_db_error_response(err),
-            }
-        }
+    match state.manager.oauth().exchange_oauth_callback(req).await {
+        Ok(update) => match state.manager.update_profile_auth(&id, update) {
+            Ok(status) => Json(status).into_response(),
+            Err(err) => config_db_error_response(err),
+        },
         Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     }
 }
@@ -399,7 +589,7 @@ struct MetaValueRequest {
 }
 
 async fn list_meta(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.db().list_meta() {
@@ -418,7 +608,7 @@ async fn set_meta(
     Path(key): Path<String>,
     Json(req): Json<MetaValueRequest>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.db().set_meta(&key, &req.value) {
@@ -432,7 +622,7 @@ async fn delete_meta(
     headers: HeaderMap,
     Path(key): Path<String>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.db().delete_meta(&key) {
@@ -452,7 +642,7 @@ struct ProfileQuery {
 }
 
 async fn get_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     if let Some(default_profile) = state.manager.default_profile()
@@ -472,7 +662,7 @@ async fn update_auth(
     headers: HeaderMap,
     Json(req): Json<AuthUpdate>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
@@ -493,7 +683,7 @@ async fn update_auth(
 }
 
 async fn clear_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
@@ -518,7 +708,7 @@ async fn start_oauth_login(
     headers: HeaderMap,
     payload: Option<Json<OAuthStartRequest>>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let label = payload.and_then(|Json(req)| req.label);
@@ -532,7 +722,7 @@ async fn complete_oauth_callback(
     Query(query): Query<ProfileQuery>,
     Json(req): Json<OAuthCallbackRequest>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state
@@ -556,7 +746,7 @@ async fn start_device_login(
     headers: HeaderMap,
     payload: Option<Json<DeviceAuthStartRequest>>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     let label = payload.and_then(|Json(req)| req.label);
@@ -577,7 +767,7 @@ async fn get_device_login_status(
     Path(session_id): Path<String>,
     Query(query): Query<ProfileQuery>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
     match state.manager.oauth().device_auth_status(&session_id) {
@@ -638,7 +828,7 @@ async fn anthropic_messages(
     headers: HeaderMap,
     Json(req): Json<AnthropicRequest>,
 ) -> Response {
-    if let Err(resp) = check_gateway_auth(&state, &headers) {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
 
@@ -1259,6 +1449,230 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(del_last.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn control_plane_hardening_dual_keys_dns_rebinding_csrf_and_profile_rce_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "vat-api-hardening-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = VatConfig::new(dir.clone(), PathBuf::from("/bin/true"), "claude");
+        cfg.db_path = Some(dir.join("default.sqlite3"));
+        cfg.isolation = vat_core::runtime::IsolationMode::Process;
+        cfg.enable_egress_proxy = false;
+        cfg.enable_otel = false;
+        cfg.allow_custom_guest_programs = false;
+
+        let manager = Arc::new(VatManager::new(cfg).await.unwrap());
+        let app = build_app_with_auth(
+            manager,
+            GatewayAuthConfig {
+                api_key: Some("infer-secret-key".to_string()),
+                admin_key: Some("admin-secret-key".to_string()),
+                enforce_loopback_host: true,
+            },
+        );
+
+        // 1. Unauthenticated /healthz is minimized (no db_path / profile leak).
+        let hz_unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz_unauth.status(), StatusCode::OK);
+        let hz_unauth_json = read_json(hz_unauth).await;
+        assert_eq!(hz_unauth_json, json!({"status": "ok"}));
+
+        // 2. Inference key cannot access control-plane routes (403 Forbidden),
+        //    but CAN access /v1/models (200 OK).
+        for uri in ["/v1/profiles", "/v1/vats", "/v1/meta", "/v1/monitor"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .header("x-api-key", "infer-secret-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "inference key must get 403 on control-plane {uri}"
+            );
+        }
+        let models_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-api-key", "infer-secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_resp.status(), StatusCode::OK);
+
+        // 3. Wrong key gets 401 Unauthorized.
+        let bad_key = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "wrong-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_key.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Admin key accesses full /healthz including isolation_strength & admin_auth_enabled.
+        let hz_admin = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/healthz")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "admin-secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hz_admin.status(), StatusCode::OK);
+        let hz_admin_json = read_json(hz_admin).await;
+        assert_eq!(hz_admin_json["admin_auth_enabled"], true);
+        assert_eq!(hz_admin_json["isolation_strength"], "weak-process");
+        assert!(hz_admin_json["isolation_warning"].as_str().is_some());
+
+        // 5. DNS rebinding Host header & cross-origin Origin header are rejected (403).
+        let rebind = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/profiles")
+                    .header("host", "evil.rebind.attacker:8787")
+                    .header("x-admin-key", "admin-secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rebind.status(), StatusCode::FORBIDDEN);
+
+        let csrf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "https://evil.attacker.example")
+                    .header("x-admin-key", "admin-secret-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(csrf.status(), StatusCode::FORBIDDEN);
+
+        // 6. Control panel GET / includes strict browser hardening headers.
+        let ui_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+        assert!(ui_resp.headers().contains_key("content-security-policy"));
+        assert_eq!(
+            ui_resp
+                .headers()
+                .get("x-frame-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("DENY")
+        );
+        assert_eq!(
+            ui_resp
+                .headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        // 7. HTTP Profile RCE & bad kvm_rootfs_path are rejected (400 Bad Request).
+        let rce_prof = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "admin-secret-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "evil-rce",
+                            "guest_kind": "claude",
+                            "guest_program": "/bin/sh",
+                            "guest_args": ["-c", "id"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rce_prof.status(), StatusCode::BAD_REQUEST);
+
+        let bad_rootfs = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "admin-secret-key")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "bad-rootfs",
+                            "guest_kind": "claude",
+                            "guest_program": "claude",
+                            "kvm_rootfs_path": "/etc/passwd"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_rootfs.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

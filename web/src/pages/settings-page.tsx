@@ -2,7 +2,13 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ColumnDef } from "@tanstack/react-table";
 import { Plus, Trash2 } from "lucide-react";
-import { getStoredApiKey, setStoredApiKey, vatApi } from "@/lib/api";
+import {
+  getStoredAdminKey,
+  getStoredApiKey,
+  setStoredAdminKey,
+  setStoredApiKey,
+  vatApi,
+} from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { Alert } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -25,6 +31,7 @@ export function SettingsPage() {
   const { t } = useI18n();
   const queryClient = useQueryClient();
 
+  const [adminKeyInput, setAdminKeyInput] = useState(getStoredAdminKey);
   const [apiKeyInput, setApiKeyInput] = useState(getStoredApiKey);
   const [metaKey, setMetaKey] = useState("");
   const [metaVal, setMetaVal] = useState("");
@@ -112,6 +119,44 @@ export function SettingsPage() {
           {errorMsg ?? (metaQuery.error as Error).message}
         </Alert>
       )}
+
+      <Card>
+        <CardHeader>
+          <CardTitle>{t("settingsAdminKeyTitle")}</CardTitle>
+          <CardDescription>{t("settingsAdminKeyHint")}</CardDescription>
+        </CardHeader>
+        <CardContent>
+          <div className="flex flex-col gap-2 sm:flex-row">
+            <Input
+              type="password"
+              className="max-w-md font-mono text-xs"
+              value={adminKeyInput}
+              onChange={(e) => setAdminKeyInput(e.target.value)}
+              placeholder={t("settingsAdminKeyPlaceholder")}
+            />
+            <div className="flex gap-2">
+              <Button
+                onClick={() => {
+                  setStoredAdminKey(adminKeyInput);
+                  queryClient.invalidateQueries();
+                }}
+              >
+                {t("settingsGatewayKeySave")}
+              </Button>
+              <Button
+                variant="outline"
+                onClick={() => {
+                  setAdminKeyInput("");
+                  setStoredAdminKey("");
+                  queryClient.invalidateQueries();
+                }}
+              >
+                {t("settingsGatewayKeyClear")}
+              </Button>
+            </div>
+          </div>
+        </CardContent>
+      </Card>
 
       <Card>
         <CardHeader>

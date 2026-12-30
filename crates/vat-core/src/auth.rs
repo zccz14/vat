@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 
 use crate::clock::now_unix_ms;
 use crate::fs_layout::GuestKind;
+use crate::safe_fs;
 
 /// Credential mode configured for guest CLI sessions (Claude Code or Codex CLI).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -351,6 +352,17 @@ pub fn env_overrides_from_stored(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
 ) -> Vec<(String, String)> {
+    env_overrides_from_stored_with_fallback(guest_kind, stored, true)
+}
+
+/// Computes guest environment overrides from a stored credential record.
+/// When `allow_env_fallback` is `false` (used for non-default multi-account
+/// profiles), an unconfigured profile never silently inherits host env keys.
+pub fn env_overrides_from_stored_with_fallback(
+    guest_kind: GuestKind,
+    stored: &PersistedAuth,
+    allow_env_fallback: bool,
+) -> Vec<(String, String)> {
     match guest_kind {
         GuestKind::Codex => match (stored.mode, stored.secret.as_deref()) {
             (AuthMode::ApiKey, Some(key)) if !key.is_empty() => vec![
@@ -361,7 +373,7 @@ pub fn env_overrides_from_stored(
                 vec![("CODEX_API_KEY".to_string(), tok.to_string())]
             }
             (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ => match read_env_credential_for(GuestKind::Codex) {
+            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Codex) {
                 Some((AuthMode::ApiKey, key)) => vec![
                     ("OPENAI_API_KEY".to_string(), key.clone()),
                     ("CODEX_API_KEY".to_string(), key),
@@ -371,16 +383,18 @@ pub fn env_overrides_from_stored(
                 }
                 _ => Vec::new(),
             },
+            _ => Vec::new(),
         },
         GuestKind::Antigravity => match (stored.mode, stored.secret.as_deref()) {
             (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
                 vec![("GEMINI_API_KEY".to_string(), key.to_string())]
             }
             (AuthMode::OAuthToken | AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ => match read_env_credential_for(GuestKind::Antigravity) {
+            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Antigravity) {
                 Some((AuthMode::ApiKey, key)) => vec![("GEMINI_API_KEY".to_string(), key)],
                 _ => Vec::new(),
             },
+            _ => Vec::new(),
         },
         GuestKind::Auto | GuestKind::Claude => match (stored.mode, stored.secret.as_deref()) {
             (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
@@ -390,13 +404,14 @@ pub fn env_overrides_from_stored(
                 vec![("ANTHROPIC_API_KEY".to_string(), key.to_string())]
             }
             (AuthMode::CredentialsJson, Some(_)) => Vec::new(),
-            _ => match read_env_credential_for(GuestKind::Claude) {
+            _ if allow_env_fallback => match read_env_credential_for(GuestKind::Claude) {
                 Some((AuthMode::OAuthToken, tok)) => {
                     vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
                 }
                 Some((AuthMode::ApiKey, key)) => vec![("ANTHROPIC_API_KEY".to_string(), key)],
                 _ => Vec::new(),
             },
+            _ => Vec::new(),
         },
     }
 }
@@ -408,9 +423,19 @@ pub fn seed_vat_home_from_stored(
     home_dir: &Path,
     guest_workspace: &Path,
 ) -> std::io::Result<()> {
+    seed_vat_home_from_stored_with_fallback(guest_kind, stored, home_dir, guest_workspace, true)
+}
+
+pub fn seed_vat_home_from_stored_with_fallback(
+    guest_kind: GuestKind,
+    stored: &PersistedAuth,
+    home_dir: &Path,
+    guest_workspace: &Path,
+    allow_env_fallback: bool,
+) -> std::io::Result<()> {
     match guest_kind {
         GuestKind::Codex => seed_codex_home(stored, home_dir),
-        GuestKind::Antigravity => seed_antigravity_home(stored, home_dir),
+        GuestKind::Antigravity => seed_antigravity_home(stored, home_dir, allow_env_fallback),
         GuestKind::Auto | GuestKind::Claude => seed_claude_home(stored, home_dir, guest_workspace),
     }
 }
@@ -421,7 +446,7 @@ fn seed_claude_home(
     guest_workspace: &Path,
 ) -> std::io::Result<()> {
     let claude_dir = home_dir.join(".claude");
-    std::fs::create_dir_all(&claude_dir)?;
+    safe_fs::create_dir_all_confined(home_dir, &claude_dir)?;
 
     let ws_key = guest_workspace.to_string_lossy().to_string();
     let onboarding = json!({
@@ -445,13 +470,13 @@ fn seed_claude_home(
         home_dir.join(".claude.json"),
         claude_dir.join(".claude.json"),
     ] {
-        if !path.exists() {
-            std::fs::write(&path, &onboarding_str)?;
+        if path.symlink_metadata().is_err() {
+            safe_fs::atomic_write_file(Some(home_dir), &path, onboarding_str.as_bytes(), 0o644)?;
         }
     }
 
     let settings_path = claude_dir.join("settings.json");
-    if !settings_path.exists() {
+    if settings_path.symlink_metadata().is_err() {
         let settings = json!({
             "permissions": {
                 "defaultMode": "bypassPermissions"
@@ -459,7 +484,12 @@ fn seed_claude_home(
         });
         let settings_str =
             serde_json::to_string_pretty(&settings).map_err(std::io::Error::other)?;
-        std::fs::write(&settings_path, settings_str)?;
+        safe_fs::atomic_write_file(
+            Some(home_dir),
+            &settings_path,
+            settings_str.as_bytes(),
+            0o644,
+        )?;
     }
 
     if stored.mode == AuthMode::CredentialsJson
@@ -468,7 +498,7 @@ fn seed_claude_home(
     {
         let sanitized = strip_refresh_token_for_guest(raw_json);
         let cred_path = claude_dir.join(".credentials.json");
-        write_secret_file(&cred_path, &sanitized)?;
+        write_secret_file_confined(home_dir, &cred_path, &sanitized)?;
     }
 
     Ok(())
@@ -476,18 +506,18 @@ fn seed_claude_home(
 
 fn seed_codex_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Result<()> {
     let codex_dir = home_dir.join(".codex");
-    std::fs::create_dir_all(codex_dir.join("sessions"))?;
+    safe_fs::create_dir_all_confined(home_dir, &codex_dir.join("sessions"))?;
 
     // Pin non-interactive file-backed auth and bypass inner CLI sandboxing
     // (isolation is enforced by Vat's outer KVM MicroVM / namespace boundary).
     let config_path = codex_dir.join("config.toml");
-    if !config_path.exists() {
+    if config_path.symlink_metadata().is_err() {
         let config = "\
 approval_policy = \"never\"\n\
 sandbox_mode = \"danger-full-access\"\n\
 cli_auth_credentials_store = \"file\"\n\
 check_for_update_on_startup = false\n";
-        std::fs::write(&config_path, config)?;
+        safe_fs::atomic_write_file(Some(home_dir), &config_path, config.as_bytes(), 0o644)?;
     }
 
     if stored.mode == AuthMode::CredentialsJson
@@ -498,21 +528,25 @@ check_for_update_on_startup = false\n";
         // parallel Vats cannot race on token rotation.
         let sanitized = strip_refresh_token_for_guest(raw_json);
         let auth_path = codex_dir.join("auth.json");
-        write_secret_file(&auth_path, &sanitized)?;
+        write_secret_file_confined(home_dir, &auth_path, &sanitized)?;
     }
 
     Ok(())
 }
 
-fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Result<()> {
+fn seed_antigravity_home(
+    stored: &PersistedAuth,
+    home_dir: &Path,
+    allow_env_fallback: bool,
+) -> std::io::Result<()> {
     let agy_dir = home_dir.join(".gemini").join("antigravity-cli");
     let cache_dir = agy_dir.join("cache");
-    std::fs::create_dir_all(&cache_dir)?;
-    std::fs::create_dir_all(agy_dir.join("conversations"))?;
-    std::fs::create_dir_all(agy_dir.join("transcripts"))?;
+    safe_fs::create_dir_all_confined(home_dir, &cache_dir)?;
+    safe_fs::create_dir_all_confined(home_dir, &agy_dir.join("conversations"))?;
+    safe_fs::create_dir_all_confined(home_dir, &agy_dir.join("transcripts"))?;
 
     let onboarding_path = cache_dir.join("onboarding.json");
-    if !onboarding_path.exists() {
+    if onboarding_path.symlink_metadata().is_err() {
         let onboarding = json!({
             "consumerOnboardingComplete": true,
             "enterpriseOnboardingComplete": true,
@@ -520,10 +554,15 @@ fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Re
         });
         let onboarding_str =
             serde_json::to_string_pretty(&onboarding).map_err(std::io::Error::other)?;
-        std::fs::write(&onboarding_path, onboarding_str)?;
+        safe_fs::atomic_write_file(
+            Some(home_dir),
+            &onboarding_path,
+            onboarding_str.as_bytes(),
+            0o644,
+        )?;
     }
 
-    let env_cred = if stored.mode == AuthMode::None {
+    let env_cred = if stored.mode == AuthMode::None && allow_env_fallback {
         read_env_credential_for(GuestKind::Antigravity)
     } else {
         None
@@ -532,7 +571,7 @@ fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Re
         stored.mode == AuthMode::ApiKey || matches!(env_cred, Some((AuthMode::ApiKey, _)));
 
     let settings_path = agy_dir.join("settings.json");
-    if !settings_path.exists() {
+    if settings_path.symlink_metadata().is_err() {
         let mut settings = serde_json::Map::new();
         settings.insert(
             "toolPermission".to_string(),
@@ -550,14 +589,19 @@ fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Re
         }
         let settings_str = serde_json::to_string_pretty(&Value::Object(settings))
             .map_err(std::io::Error::other)?;
-        std::fs::write(&settings_path, settings_str)?;
+        safe_fs::atomic_write_file(
+            Some(home_dir),
+            &settings_path,
+            settings_str.as_bytes(),
+            0o644,
+        )?;
     }
 
     if stored.mode == AuthMode::CredentialsJson
         && let Some(raw_json) = stored.secret.as_deref()
         && !raw_json.is_empty()
     {
-        seed_antigravity_credentials_json(&agy_dir, raw_json)?;
+        seed_antigravity_credentials_json(home_dir, &agy_dir, raw_json)?;
     } else if let Some(tok) = match (stored.mode, stored.secret.as_deref()) {
         (AuthMode::OAuthToken, Some(t)) if !t.is_empty() => Some(t.to_string()),
         _ => match env_cred {
@@ -575,7 +619,7 @@ fn seed_antigravity_home(stored: &PersistedAuth, home_dir: &Path) -> std::io::Re
         });
         let encoded =
             serde_json::to_string_pretty(&token_payload).map_err(std::io::Error::other)?;
-        write_secret_file(&agy_dir.join("antigravity-oauth-token"), &encoded)?;
+        write_secret_file_confined(home_dir, &agy_dir.join("antigravity-oauth-token"), &encoded)?;
     }
 
     Ok(())
@@ -590,12 +634,16 @@ pub fn configure_codex_otel(
     vat_id: &str,
 ) -> std::io::Result<()> {
     let codex_dir = home_dir.join(".codex");
-    std::fs::create_dir_all(&codex_dir)?;
+    safe_fs::create_dir_all_confined(home_dir, &codex_dir)?;
     let config_path = codex_dir.join("config.toml");
-    let mut existing = if config_path.exists() {
-        std::fs::read_to_string(&config_path)?
-    } else {
-        String::new()
+    let mut existing = match safe_fs::read_to_string_bounded_under(
+        home_dir,
+        &config_path,
+        safe_fs::MAX_CONFIG_FILE_BYTES,
+    ) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err),
     };
     if existing.contains("[otel]") {
         return Ok(());
@@ -605,21 +653,27 @@ pub fn configure_codex_otel(
         "\n[otel]\nenvironment = \"vat\"\nlog_user_prompt = false\nexporter = {{ otlp-http = {{ endpoint = \"{base}/v1/logs\", protocol = \"json\", headers = {{ \"x-vat-id\" = \"{vat_id}\" }} }} }}\nmetrics_exporter = {{ otlp-http = {{ endpoint = \"{base}/v1/metrics\", protocol = \"json\", headers = {{ \"x-vat-id\" = \"{vat_id}\" }} }} }}\n"
     );
     existing.push_str(&block);
-    std::fs::write(&config_path, existing)
+    safe_fs::atomic_write_file(Some(home_dir), &config_path, existing.as_bytes(), 0o644)
 }
 
-fn seed_antigravity_credentials_json(agy_dir: &Path, raw_json: &str) -> std::io::Result<()> {
+fn seed_antigravity_credentials_json(
+    home_dir: &Path,
+    agy_dir: &Path,
+    raw_json: &str,
+) -> std::io::Result<()> {
     if let Ok(parsed) = serde_json::from_str::<Value>(raw_json)
         && let Some(unified) = parsed.get("antigravity-oauth-token-unified")
     {
         let unified_str = json_value_to_file_text(unified)?;
-        write_secret_file(
+        write_secret_file_confined(
+            home_dir,
             &agy_dir.join("antigravity-oauth-token-unified"),
             &unified_str,
         )?;
         if let Some(session) = parsed.get("antigravity-oauth-token-unified-session") {
             let session_str = json_value_to_file_text(session)?;
-            write_secret_file(
+            write_secret_file_confined(
+                home_dir,
                 &agy_dir.join("antigravity-oauth-token-unified-session"),
                 &session_str,
             )?;
@@ -628,7 +682,7 @@ fn seed_antigravity_credentials_json(agy_dir: &Path, raw_json: &str) -> std::io:
     }
     // Google OAuth refresh tokens are reusable (non-rotating) and required by
     // `agy` to refresh expired access tokens, so preserve the payload intact.
-    write_secret_file(&agy_dir.join("antigravity-oauth-token"), raw_json)
+    write_secret_file_confined(home_dir, &agy_dir.join("antigravity-oauth-token"), raw_json)
 }
 
 fn json_value_to_file_text(val: &Value) -> std::io::Result<String> {
@@ -770,13 +824,11 @@ fn mask_secret(mode: AuthMode, secret: &str) -> String {
 }
 
 fn write_secret_file(path: &Path, content: &str) -> std::io::Result<()> {
-    std::fs::write(path, content)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(())
+    safe_fs::atomic_write_file(None, path, content.as_bytes(), 0o600)
+}
+
+fn write_secret_file_confined(root: &Path, path: &Path, content: &str) -> std::io::Result<()> {
+    safe_fs::atomic_write_file(Some(root), path, content.as_bytes(), 0o600)
 }
 
 fn set_dir_mode_0700(path: &Path) {
@@ -1036,6 +1088,30 @@ mod tests {
         )
         .unwrap();
         assert_eq!(api_settings["modelProvider"], "gemini");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secondary_profile_never_falls_back_to_host_env_credentials() {
+        let dir = std::env::temp_dir().join(format!("vat-auth-iso-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty = PersistedAuth::default();
+
+        // With allow_env_fallback = false (used for non-default multi-account profiles),
+        // neither Claude, Codex, nor Antigravity may pull host environment credentials.
+        for kind in [GuestKind::Claude, GuestKind::Codex, GuestKind::Antigravity] {
+            let overrides = env_overrides_from_stored_with_fallback(kind, &empty, false);
+            assert!(
+                overrides.is_empty(),
+                "secondary profile for {kind:?} must never inherit host env credentials"
+            );
+            let home = dir.join(format!("home-{kind:?}"));
+            seed_vat_home_from_stored_with_fallback(kind, &empty, &home, Path::new("/ws"), false)
+                .unwrap();
+            assert!(!home.join(".claude/.credentials.json").exists());
+            assert!(!home.join(".codex/auth.json").exists());
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

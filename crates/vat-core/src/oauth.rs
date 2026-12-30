@@ -263,6 +263,78 @@ impl OAuthManager {
         persist_codex_tokens(auth_store, &token_payload, label).await
     }
 
+    /// Exchanges an OAuth callback into a profile-scoped `AuthUpdate` WITHOUT
+    /// touching the global legacy singleton `auth_store`, eliminating concurrent
+    /// multi-profile OAuth overwrites.
+    pub async fn exchange_oauth_callback(
+        &self,
+        req: OAuthCallbackRequest,
+    ) -> Result<AuthUpdate, String> {
+        let (code, state_opt) = extract_callback_code_and_state(&req)?;
+        let now = now_unix_ms();
+
+        let pending = {
+            let mut sessions = self.oauth_sessions.write().unwrap();
+            sessions.retain(|_, s| s.expires_at_ms > now);
+
+            let matched_id = if let Some(st) = state_opt.as_deref() {
+                sessions
+                    .values()
+                    .find(|s| constant_time_eq_str(&s.state, st))
+                    .map(|s| s.session_id.clone())
+            } else if let Some(sid) = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                sessions.get(sid).map(|s| s.session_id.clone())
+            } else if sessions.len() == 1 {
+                sessions.keys().next().cloned()
+            } else {
+                None
+            };
+
+            let Some(id) = matched_id else {
+                return Err(
+                    "no matching or unexpired OAuth session found; start a new OAuth flow and paste the full callback URL"
+                        .to_string(),
+                );
+            };
+            let sess = sessions.remove(&id).unwrap();
+            if let Some(expected_sid) = req
+                .session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && expected_sid != sess.session_id
+            {
+                return Err("OAuth callback state does not match session_id".to_string());
+            }
+            if let Some(st) = state_opt.as_deref()
+                && !constant_time_eq_str(&sess.state, st)
+            {
+                return Err("OAuth callback state mismatch".to_string());
+            }
+            sess
+        };
+
+        let token_payload = exchange_authorization_code(
+            &self.config,
+            &code,
+            &pending.code_verifier,
+            &self.config.redirect_uri,
+        )
+        .await?;
+
+        let label = req
+            .label
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or(pending.label);
+        build_codex_auth_update(&token_payload, label)
+    }
+
     pub async fn start_device_auth(
         &self,
         label: Option<String>,
@@ -539,11 +611,7 @@ async fn exchange_authorization_code(
     serde_json::from_str(&body).map_err(|e| format!("invalid token exchange response JSON: {e}"))
 }
 
-async fn persist_codex_tokens(
-    auth_store: &ClaudeAuthStore,
-    tokens: &Value,
-    label: Option<String>,
-) -> Result<AuthStatus, String> {
+fn build_codex_auth_update(tokens: &Value, label: Option<String>) -> Result<AuthUpdate, String> {
     let access_token = tokens
         .get("access_token")
         .and_then(Value::as_str)
@@ -579,18 +647,24 @@ async fn persist_codex_tokens(
         "tokens": Value::Object(token_obj),
         "last_refresh": rfc3339_utc_now(),
     });
+    Ok(AuthUpdate {
+        mode: AuthMode::CredentialsJson,
+        secret: Some(
+            serde_json::to_string_pretty(&auth_json)
+                .map_err(|e| format!("serialize auth.json: {e}"))?,
+        ),
+        label,
+    })
+}
+
+async fn persist_codex_tokens(
+    auth_store: &ClaudeAuthStore,
+    tokens: &Value,
+    label: Option<String>,
+) -> Result<AuthStatus, String> {
+    let update = build_codex_auth_update(tokens, label)?;
     let _guard = auth_store.lock_refresh().await;
-    auth_store.update_for(
-        GuestKind::Codex,
-        AuthUpdate {
-            mode: AuthMode::CredentialsJson,
-            secret: Some(
-                serde_json::to_string_pretty(&auth_json)
-                    .map_err(|e| format!("serialize auth.json: {e}"))?,
-            ),
-            label,
-        },
-    )
+    auth_store.update_for(GuestKind::Codex, update)
 }
 
 pub fn extract_callback_code_and_state(

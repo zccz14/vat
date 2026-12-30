@@ -1367,7 +1367,7 @@ async fn e2e_sse_streaming_usage_auth_and_gateway_api_key() {
         "model": "claude-sonnet-4-5",
         "stream": true,
         "system": "SSE test.",
-        "tools": [{"name": "get_weather", "description": "weather", "input_schema": {"type": "object"}}],
+        "tools": [{"name": "lookup", "description": "weather", "input_schema": {"type": "object"}}],
         "messages": [{"role": "user", "content": "SINGLE_TOOL:weather"}]
     })
     .to_string();
@@ -3047,6 +3047,7 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
                 "claude",
                 "--guest-cmd",
                 &claude_mock.to_string_lossy(),
+                "--allow-custom-guest-programs",
                 "--isolation",
                 "process",
                 "--no-otel",
@@ -3465,4 +3466,27 @@ async fn e2e_boundary_monitor_tracks_blocking_time_pause_network_and_files() {
     assert!(mj4["events"].as_array().unwrap().is_empty());
 
     echo_task.abort();
+}
+
+#[tokio::test]
+async fn e2e_non_loopback_without_auth_refuses_to_start() {
+    let bin = env!("CARGO_BIN_EXE_vat");
+    let output = tokio::process::Command::new(bin)
+        .args(["--listen", "0.0.0.0:19999"])
+        .env_remove("VAT_API_KEY")
+        .env_remove("VAT_ADMIN_KEY")
+        .output()
+        .await
+        .expect("spawn vat binary");
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "expected exit code 2 for unauthenticated non-loopback bind; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("refusing to listen on non-loopback"),
+        "unexpected stderr: {stderr}"
+    );
 }
