@@ -1,7 +1,11 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Play } from "lucide-react";
-import { vatApi } from "@/lib/api";
+import {
+  nativeProtocolForGuest,
+  vatApi,
+  type PlaygroundProtocol,
+} from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -19,7 +23,7 @@ import { Textarea } from "@/components/ui/textarea";
 
 export function PlaygroundPage() {
   const { t } = useI18n();
-  const [protocol, setProtocol] = useState<"messages" | "responses">("messages");
+  const [protocol, setProtocol] = useState<PlaygroundProtocol>("messages");
   const [model, setModel] = useState("");
   const [system, setSystem] = useState("");
   const [prompt, setPrompt] = useState("Reply with OK only.");
@@ -31,9 +35,19 @@ export function PlaygroundPage() {
 
   useEffect(() => {
     if (!model && modelsQuery.data?.data.length) {
-      setModel(modelsQuery.data.data[0].explicit_id);
+      const first = modelsQuery.data.data[0];
+      setModel(first.explicit_id);
+      setProtocol(nativeProtocolForGuest(first.guest_kind));
     }
   }, [model, modelsQuery.data]);
+
+  const handleSelectModel = (explicitId: string) => {
+    setModel(explicitId);
+    const matched = modelsQuery.data?.data.find((m) => m.explicit_id === explicitId);
+    if (matched) {
+      setProtocol(nativeProtocolForGuest(matched.guest_kind));
+    }
+  };
 
   const runMutation = useMutation({
     mutationFn: () =>
@@ -63,34 +77,9 @@ export function PlaygroundPage() {
           <div className="grid gap-4 sm:grid-cols-2">
             <div className="space-y-1.5">
               <label className="text-xs font-medium">
-                {t("playgroundProtocol")}
-              </label>
-              <Select
-                value={protocol}
-                onValueChange={(v: "messages" | "responses") => setProtocol(v)}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="messages">
-                    POST /v1/messages (Anthropic Messages)
-                  </SelectItem>
-                  <SelectItem value="responses">
-                    POST /v1/responses (OpenAI Responses)
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
                 {t("playgroundModelSelect")}
               </label>
-              <Select
-                value={model}
-                onValueChange={(v) => setModel(v)}
-              >
+              <Select value={model} onValueChange={handleSelectModel}>
                 <SelectTrigger>
                   <SelectValue placeholder="Select a routed model..." />
                 </SelectTrigger>
@@ -100,6 +89,31 @@ export function PlaygroundPage() {
                       {m.explicit_id} ({m.guest_kind})
                     </SelectItem>
                   ))}
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("playgroundProtocol")}
+              </label>
+              <Select
+                value={protocol}
+                onValueChange={(v: PlaygroundProtocol) => setProtocol(v)}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="messages">
+                    POST /v1/messages (Anthropic · Claude)
+                  </SelectItem>
+                  <SelectItem value="responses">
+                    POST /v1/responses (OpenAI Responses · Codex)
+                  </SelectItem>
+                  <SelectItem value="gemini">
+                    POST /v1beta/models/&#123;model&#125;:generateContent (Gemini · Antigravity)
+                  </SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -140,7 +154,7 @@ export function PlaygroundPage() {
           </div>
 
           <Button
-            disabled={runMutation.isPending || !prompt.trim()}
+            disabled={runMutation.isPending || !prompt.trim() || !model.trim()}
             onClick={() => runMutation.mutate()}
           >
             <Play className="h-4 w-4" />

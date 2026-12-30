@@ -1741,103 +1741,123 @@ async fn e2e_codex_guest_lifecycle_agents_md_oracle_usage_and_fork() {
     assert_eq!(put_json["masked_preview"], "auth.json (chatgpt)");
 
     // 1. ColdReplay: verify AGENTS.md, config.toml, stripped refresh_token, dynamic thread_id & usage.
+    // Cross-protocol call on /v1/messages MUST be rejected for Codex guest.
+    let bad_proto = http_request(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(
+            &json!({"model": "gpt-5.4", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        bad_proto.status, 400,
+        "expected 400 on /v1/messages for codex: {}",
+        bad_proto.body
+    );
+
     let tools = json!([{
+        "type": "function",
         "name": "lookup",
         "description": "Lookup key",
-        "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}}
+        "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
     }]);
     let req1 = json!({
         "model": "gpt-5.4",
-        "system": "You are a Codex guest.",
+        "instructions": "You are a Codex guest.",
         "tools": tools,
-        "messages": [{"role": "user", "content": "CHECK_CODEX_ENV"}]
+        "input": "CHECK_CODEX_ENV"
     });
-    let r1 = http_request(addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    let r1 = http_request(addr, "POST", "/v1/responses", Some(&req1.to_string())).await;
     assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
     assert_eq!(
         r1.headers.get("x-vat-session-id").map(String::as_str),
         Some("0199codex-thread-live")
     );
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    let t1 = b1["content"][0]["text"].as_str().unwrap().to_string();
+    let t1 = b1["output_text"].as_str().unwrap().to_string();
     assert!(t1.contains("AGENTS=True"), "t1={t1}");
     assert!(t1.contains("STORE_FILE=True"), "t1={t1}");
     assert!(t1.contains("NO_REFRESH=True"), "t1={t1}");
     assert_eq!(b1["usage"]["input_tokens"], 500);
-    assert_eq!(b1["usage"]["cache_read_input_tokens"], 300);
+    assert_eq!(b1["usage"]["input_tokens_details"]["cached_tokens"], 300);
     assert_eq!(b1["usage"]["output_tokens"], 40);
-    assert_eq!(b1["usage"]["reasoning_output_tokens"], 12);
+    assert_eq!(b1["usage"]["output_tokens_details"]["reasoning_tokens"], 12);
 
     // 2. ResumeIdle -> Oracle suspend -> WakeSuspended -> verify incremental usage deltas.
     let req2 = json!({
         "model": "gpt-5.4",
-        "system": "You are a Codex guest.",
+        "instructions": "You are a Codex guest.",
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_CODEX_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "USE_ORACLE"}
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "USE_ORACLE"}
         ]
     });
-    let r2 = http_request(addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    let r2 = http_request(addr, "POST", "/v1/responses", Some(&req2.to_string())).await;
     assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
     assert_eq!(
         r2.headers.get("x-vat-route").map(String::as_str),
         Some("resume_idle")
     );
     let b2: Value = serde_json::from_str(&r2.body).unwrap();
-    assert_eq!(b2["stop_reason"], "tool_use");
-    let call_id = b2["content"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(b2["output"][0]["type"], "function_call");
+    let call_id = b2["output"][0]["call_id"].as_str().unwrap().to_string();
+    let call_name = b2["output"][0]["name"].as_str().unwrap().to_string();
+    let call_args = b2["output"][0]["arguments"].as_str().unwrap().to_string();
     assert_eq!(b2["usage"]["input_tokens"], 300); // 800 - 500
-    assert_eq!(b2["usage"]["cache_read_input_tokens"], 200); // 500 - 300
+    assert_eq!(b2["usage"]["input_tokens_details"]["cached_tokens"], 200); // 500 - 300
     assert_eq!(b2["usage"]["output_tokens"], 20); // 60 - 40
-    assert_eq!(b2["usage"]["reasoning_output_tokens"], 6); // 18 - 12
+    assert_eq!(b2["usage"]["output_tokens_details"]["reasoning_tokens"], 6); // 18 - 12
 
     let req3 = json!({
         "model": "gpt-5.4",
-        "system": "You are a Codex guest.",
+        "instructions": "You are a Codex guest.",
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_CODEX_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "USE_ORACLE"},
-            {"role": "assistant", "content": b2["content"]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "42"}]}
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "USE_ORACLE"},
+            {"type": "function_call", "call_id": call_id, "name": call_name, "arguments": call_args},
+            {"type": "function_call_output", "call_id": call_id, "output": "42"}
         ]
     });
-    let r3 = http_request(addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
+    let r3 = http_request(addr, "POST", "/v1/responses", Some(&req3.to_string())).await;
     assert_eq!(r3.status, 200, "r3 failed: {}", r3.body);
     assert_eq!(
         r3.headers.get("x-vat-route").map(String::as_str),
         Some("wake_suspended")
     );
     let b3: Value = serde_json::from_str(&r3.body).unwrap();
-    let t3 = b3["content"][0]["text"].as_str().unwrap();
+    let t3 = b3["output_text"].as_str().unwrap();
     assert!(t3.contains("CODEX_ORACLE=42"), "t3={t3}");
     assert_eq!(b3["usage"]["input_tokens"], 250); // 1050 - 800
-    assert_eq!(b3["usage"]["cache_read_input_tokens"], 200); // 700 - 500
+    assert_eq!(b3["usage"]["input_tokens_details"]["cached_tokens"], 200); // 700 - 500
     assert_eq!(b3["usage"]["output_tokens"], 35); // 95 - 60
-    assert_eq!(b3["usage"]["reasoning_output_tokens"], 7); // 25 - 18
+    assert_eq!(b3["usage"]["output_tokens_details"]["reasoning_tokens"], 7); // 25 - 18
 
     // 3. ForkSnapshot from Turn 1 preserves rollout & cumulative token baseline.
     let req_fork = json!({
         "model": "gpt-5.4",
-        "system": "You are a Codex guest.",
+        "instructions": "You are a Codex guest.",
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_CODEX_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "BRANCH_B"}
+        "input": [
+            {"type": "message", "role": "user", "content": "CHECK_CODEX_ENV"},
+            {"type": "message", "role": "assistant", "content": t1},
+            {"type": "message", "role": "user", "content": "BRANCH_B"}
         ]
     });
-    let r_fork = http_request(addr, "POST", "/v1/messages", Some(&req_fork.to_string())).await;
+    let r_fork = http_request(addr, "POST", "/v1/responses", Some(&req_fork.to_string())).await;
     assert_eq!(r_fork.status, 200, "r_fork failed: {}", r_fork.body);
     assert_eq!(
         r_fork.headers.get("x-vat-route").map(String::as_str),
         Some("fork_snapshot")
     );
     let b_fork: Value = serde_json::from_str(&r_fork.body).unwrap();
-    let t_fork = b_fork["content"][0]["text"].as_str().unwrap();
+    let t_fork = b_fork["output_text"].as_str().unwrap();
     assert!(
         t_fork.contains("CODEX_ECHO=BRANCH_B|RESUME=True"),
         "t_fork={t_fork}"
@@ -2032,12 +2052,26 @@ if __name__ == "__main__":
         }
         assert!(ready, "{guest_kind} otel server failed to start");
 
-        let req = json!({
-            "model": expected_model,
-            "system": "otel test",
-            "messages": [{"role": "user", "content": "ping"}]
-        });
-        let r = http_request(addr, "POST", "/v1/messages", Some(&req.to_string())).await;
+        let (endpoint, req) = if guest_kind == "codex" {
+            (
+                "/v1/responses",
+                json!({
+                    "model": expected_model,
+                    "instructions": "otel test",
+                    "input": "ping"
+                }),
+            )
+        } else {
+            (
+                "/v1/messages",
+                json!({
+                    "model": expected_model,
+                    "system": "otel test",
+                    "messages": [{"role": "user", "content": "ping"}]
+                }),
+            )
+        };
+        let r = http_request(addr, "POST", endpoint, Some(&req.to_string())).await;
         assert_eq!(r.status, 200, "{guest_kind} request failed: {}", r.body);
 
         let tel = http_request(addr, "GET", "/v1/telemetry", None).await;
@@ -2749,21 +2783,50 @@ async fn e2e_antigravity_persistent_stdout_stream_json_oracle_fork_and_error() {
         "antigravity-oauth-token (consumer)"
     );
 
+    // Cross-protocol calls on /v1/messages and /v1/responses MUST be rejected for Antigravity.
+    let bad_msg = http_request(
+        addr,
+        "POST",
+        "/v1/messages",
+        Some(&json!({"model": "gemini-3.1-pro-preview-vat", "messages": [{"role": "user", "content": "hi"}]}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        bad_msg.status, 400,
+        "expected 400 on /v1/messages: {}",
+        bad_msg.body
+    );
+    let bad_resp = http_request(
+        addr,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "gemini-3.1-pro-preview-vat", "input": "hi"}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        bad_resp.status, 400,
+        "expected 400 on /v1/responses: {}",
+        bad_resp.body
+    );
+
+    let gemini_endpoint = "/v1beta/models/gemini-3.1-pro-preview-vat:generateContent";
     let tools = json!([{
-        "name": "lookup",
-        "description": "Lookup key",
-        "input_schema": {"type": "object", "properties": {"k": {"type": "string"}}}
+        "functionDeclarations": [{
+            "name": "lookup",
+            "description": "Lookup key",
+            "parameters": {"type": "object", "properties": {"k": {"type": "string"}}}
+        }]
     }]);
+    let sys = json!({"parts": [{"text": "You are an Antigravity guest."}]});
 
     // 1. ColdReplay: verify AGENTS.md, SSH headless env, preserved refresh_token, stdout capture,
-    // dynamic conversation_id discovery, and usage extraction.
+    // dynamic conversation_id discovery, and Gemini native usageMetadata extraction.
     let req1 = json!({
-        "model": "gemini-3.1-pro-preview-vat",
-        "system": "You are an Antigravity guest.",
+        "systemInstruction": sys,
         "tools": tools,
-        "messages": [{"role": "user", "content": "CHECK_AGY_ENV"}]
+        "contents": [{"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]}]
     });
-    let r1 = http_request(addr, "POST", "/v1/messages", Some(&req1.to_string())).await;
+    let r1 = http_request(addr, "POST", gemini_endpoint, Some(&req1.to_string())).await;
     assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
     assert_eq!(
         r1.headers.get("x-vat-route").map(String::as_str),
@@ -2774,105 +2837,113 @@ async fn e2e_antigravity_persistent_stdout_stream_json_oracle_fork_and_error() {
         Some("agy-session-live-0001")
     );
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    let t1 = b1["content"][0]["text"].as_str().unwrap().to_string();
+    let t1 = b1["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(t1.contains("AGENTS=True"), "t1={t1}");
     assert!(t1.contains("SSH=True"), "t1={t1}");
     assert!(t1.contains("REFRESH=True"), "t1={t1}");
     assert!(t1.contains("MODEL=gemini-3.1-pro-preview"), "t1={t1}");
     assert!(t1.contains("TURN=1"), "t1={t1}");
-    assert_eq!(b1["usage"]["input_tokens"], 130);
-    assert_eq!(b1["usage"]["output_tokens"], 35);
-    assert_eq!(b1["usage"]["cache_read_input_tokens"], 40);
+    assert_eq!(b1["usageMetadata"]["promptTokenCount"], 130);
+    assert_eq!(b1["usageMetadata"]["candidatesTokenCount"], 35);
+    assert_eq!(b1["usageMetadata"]["cachedContentTokenCount"], 40);
 
     // 2. ResumeIdle (same persistent process, turn 2) -> Oracle suspend -> WakeSuspended.
     let req2 = json!({
-        "model": "gemini-3.1-pro-preview-vat",
-        "system": "You are an Antigravity guest.",
+        "systemInstruction": sys,
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_AGY_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "USE_ORACLE"}
+        "contents": [
+            {"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]},
+            {"role": "model", "parts": [{"text": t1}]},
+            {"role": "user", "parts": [{"text": "USE_ORACLE"}]}
         ]
     });
-    let r2 = http_request(addr, "POST", "/v1/messages", Some(&req2.to_string())).await;
+    let r2 = http_request(addr, "POST", gemini_endpoint, Some(&req2.to_string())).await;
     assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
     assert_eq!(
         r2.headers.get("x-vat-route").map(String::as_str),
         Some("resume_idle")
     );
     let b2: Value = serde_json::from_str(&r2.body).unwrap();
-    assert_eq!(b2["stop_reason"], "tool_use");
-    let call_id = b2["content"][0]["id"].as_str().unwrap().to_string();
+    let fc_part = &b2["candidates"][0]["content"]["parts"][0];
+    let fc_name = fc_part["functionCall"]["name"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(fc_name, "lookup");
 
+    // Verify Gemini native functionResponse matching by function name (even without echoing id).
     let req3 = json!({
-        "model": "gemini-3.1-pro-preview-vat",
-        "system": "You are an Antigravity guest.",
+        "systemInstruction": sys,
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_AGY_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "USE_ORACLE"},
-            {"role": "assistant", "content": b2["content"]},
-            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": call_id, "content": "777"}]}
+        "contents": [
+            {"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]},
+            {"role": "model", "parts": [{"text": t1}]},
+            {"role": "user", "parts": [{"text": "USE_ORACLE"}]},
+            {"role": "model", "parts": b2["candidates"][0]["content"]["parts"]},
+            {"role": "user", "parts": [{"functionResponse": {"name": fc_name, "response": "777"}}]}
         ]
     });
-    let r3 = http_request(addr, "POST", "/v1/messages", Some(&req3.to_string())).await;
+    let r3 = http_request(addr, "POST", gemini_endpoint, Some(&req3.to_string())).await;
     assert_eq!(r3.status, 200, "r3 failed: {}", r3.body);
     assert_eq!(
         r3.headers.get("x-vat-route").map(String::as_str),
         Some("wake_suspended")
     );
     let b3: Value = serde_json::from_str(&r3.body).unwrap();
-    let t3 = b3["content"][0]["text"].as_str().unwrap();
+    let t3 = b3["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(t3.contains("AGY_ORACLE=777"), "t3={t3}");
-    assert_eq!(b3["usage"]["input_tokens"], 140);
-    assert_eq!(b3["usage"]["output_tokens"], 40);
+    assert_eq!(b3["usageMetadata"]["promptTokenCount"], 140);
+    assert_eq!(b3["usageMetadata"]["candidatesTokenCount"], 40);
 
     // 3. ForkSnapshot from Turn 1 resumes via `--conversation agy-session-live-0001`
     // and preserves cumulative usage baseline from Turn 1.
     let req_fork = json!({
-        "model": "gemini-3.1-pro-preview-vat",
-        "system": "You are an Antigravity guest.",
+        "systemInstruction": sys,
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_AGY_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "BRANCH_AGY"}
+        "contents": [
+            {"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]},
+            {"role": "model", "parts": [{"text": t1}]},
+            {"role": "user", "parts": [{"text": "BRANCH_AGY"}]}
         ]
     });
-    let r_fork = http_request(addr, "POST", "/v1/messages", Some(&req_fork.to_string())).await;
+    let r_fork = http_request(addr, "POST", gemini_endpoint, Some(&req_fork.to_string())).await;
     assert_eq!(r_fork.status, 200, "r_fork failed: {}", r_fork.body);
     assert_eq!(
         r_fork.headers.get("x-vat-route").map(String::as_str),
         Some("fork_snapshot")
     );
     let b_fork: Value = serde_json::from_str(&r_fork.body).unwrap();
-    let t_fork = b_fork["content"][0]["text"].as_str().unwrap();
+    let t_fork = b_fork["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(
         t_fork.contains("AGY_ECHO=BRANCH_AGY|RESUMED=True|TURN=1"),
         "t_fork={t_fork}"
     );
-    assert_eq!(b_fork["usage"]["input_tokens"], 130);
-    assert_eq!(b_fork["usage"]["output_tokens"], 35);
+    assert_eq!(b_fork["usageMetadata"]["promptTokenCount"], 130);
+    assert_eq!(b_fork["usageMetadata"]["candidatesTokenCount"], 35);
 
-    // 4. Guest result status == ERROR surfaces immediately as HTTP 500 api_error instead of hanging or returning empty text.
+    // 4. Guest result status == ERROR surfaces immediately as HTTP 500 Google error instead of hanging.
     let req_err = json!({
-        "model": "gemini-3.1-pro-preview-vat",
-        "system": "You are an Antigravity guest.",
+        "systemInstruction": sys,
         "tools": tools,
-        "messages": [
-            {"role": "user", "content": "CHECK_AGY_ENV"},
-            {"role": "assistant", "content": [{"type": "text", "text": t1}]},
-            {"role": "user", "content": "BRANCH_AGY"},
-            {"role": "assistant", "content": [{"type": "text", "text": t_fork}]},
-            {"role": "user", "content": "TRIGGER_ERROR"}
+        "contents": [
+            {"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]},
+            {"role": "model", "parts": [{"text": t1}]},
+            {"role": "user", "parts": [{"text": "BRANCH_AGY"}]},
+            {"role": "model", "parts": [{"text": t_fork}]},
+            {"role": "user", "parts": [{"text": "TRIGGER_ERROR"}]}
         ]
     });
-    let r_err = http_request(addr, "POST", "/v1/messages", Some(&req_err.to_string())).await;
+    let r_err = http_request(addr, "POST", gemini_endpoint, Some(&req_err.to_string())).await;
     assert_eq!(
-        r_err.status, 500,
-        "expected 500 for guest ERROR, got {}: {}",
+        r_err.status, 502,
+        "expected 502 for guest ERROR, got {}: {}",
         r_err.status, r_err.body
     );
     assert!(
@@ -2886,7 +2957,7 @@ async fn e2e_antigravity_persistent_stdout_stream_json_oracle_fork_and_error() {
 }
 
 #[tokio::test]
-async fn e2e_antigravity_per_turn_responses_api_and_gemini_api_key() {
+async fn e2e_antigravity_per_turn_gemini_api_and_gemini_api_key() {
     let dir = std::env::temp_dir().join(format!(
         "va-r-{}-{}",
         std::process::id(),
@@ -2961,39 +3032,51 @@ async fn e2e_antigravity_per_turn_responses_api_and_gemini_api_key() {
     let put_res = http_request(addr, "PUT", "/v1/auth", Some(&auth_put)).await;
     assert_eq!(put_res.status, 200, "PUT /v1/auth failed: {}", put_res.body);
 
-    // 1. Non-streaming POST /v1/responses verifies GEMINI_API_KEY + modelProvider=gemini.
+    // 1. Non-streaming POST /v1beta/models/{model}:generateContent verifies GEMINI_API_KEY + modelProvider=gemini.
     let req1 = json!({
-        "model": "gemini-3.8-flash-high-vat",
-        "instructions": "You are Antigravity.",
-        "input": "CHECK_AGY_ENV"
+        "systemInstruction": {"parts": [{"text": "You are Antigravity."}]},
+        "contents": [{"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]}]
     });
-    let r1 = http_request(addr, "POST", "/v1/responses", Some(&req1.to_string())).await;
+    let r1 = http_request(
+        addr,
+        "POST",
+        "/v1beta/models/gemini-3.8-flash-high-vat:generateContent",
+        Some(&req1.to_string()),
+    )
+    .await;
     assert_eq!(r1.status, 200, "r1 failed: {}", r1.body);
     let b1: Value = serde_json::from_str(&r1.body).unwrap();
-    let t1 = b1["output_text"].as_str().unwrap().to_string();
+    let t1 = b1["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
     assert!(t1.contains("PROVIDER=gemini"), "t1={t1}");
     assert!(t1.contains("APIKEY=True"), "t1={t1}");
     assert!(t1.contains("MODEL=gemini-3.8-flash-high"), "t1={t1}");
     assert!(t1.contains("RESUMED=False"), "t1={t1}");
 
-    // 2. Streaming POST /v1/responses resumes via `--conversation <session_id>`.
+    // 2. Streaming POST /v1beta/models/{model}:streamGenerateContent?alt=sse resumes via `--conversation <session_id>`.
     let req2 = json!({
-        "model": "gemini-3.8-flash-high-vat",
-        "instructions": "You are Antigravity.",
-        "stream": true,
-        "input": [
-            {"type": "message", "role": "user", "content": "CHECK_AGY_ENV"},
-            {"type": "message", "role": "assistant", "content": t1},
-            {"type": "message", "role": "user", "content": "SECOND_TURN"}
+        "systemInstruction": {"parts": [{"text": "You are Antigravity."}]},
+        "contents": [
+            {"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]},
+            {"role": "model", "parts": [{"text": t1}]},
+            {"role": "user", "parts": [{"text": "SECOND_TURN"}]}
         ]
     });
-    let r2 = http_request(addr, "POST", "/v1/responses", Some(&req2.to_string())).await;
+    let r2 = http_request(
+        addr,
+        "POST",
+        "/v1beta/models/gemini-3.8-flash-high-vat:streamGenerateContent?alt=sse",
+        Some(&req2.to_string()),
+    )
+    .await;
     assert_eq!(r2.status, 200, "r2 failed: {}", r2.body);
     assert_eq!(
         r2.headers.get("x-vat-route").map(String::as_str),
         Some("resume_idle")
     );
-    assert!(r2.body.contains("event: response.output_text.delta\n"));
+    assert!(r2.body.starts_with("data: "), "r2.body={}", r2.body);
     assert!(
         r2.body.contains("AGY_ECHO=SECOND_TURN|RESUMED=True|TURN=1"),
         "r2.body={}",
@@ -3189,15 +3272,14 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
         Some("codex")
     );
 
-    // 3. Explicit `<profile_id>/<model>` route to Antigravity + verify isolated Gemini credential
+    // 3. Explicit `<profile_id>/<model>` route to Antigravity via native Gemini endpoint + verify isolated Gemini credential
     let r_agy = http_request(
         addr1,
         "POST",
-        "/v1/responses",
+        "/v1beta/models/agy-flash/gemini-3.8-flash-high-vat:generateContent",
         Some(
             &json!({
-                "model": "agy-flash/gemini-3.8-flash-high-vat",
-                "input": "CHECK_AGY_ENV"
+                "contents": [{"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]}]
             })
             .to_string(),
         ),
@@ -3213,9 +3295,49 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
         Some("antigravity")
     );
     let agy_json: Value = serde_json::from_str(&r_agy.body).unwrap();
-    let agy_text = agy_json["output_text"].as_str().unwrap();
+    let agy_text = agy_json["candidates"][0]["content"]["parts"][0]["text"]
+        .as_str()
+        .unwrap();
     assert!(agy_text.contains("PROVIDER=gemini"), "agy_text={agy_text}");
     assert!(agy_text.contains("APIKEY=True"), "agy_text={agy_text}");
+
+    // 4. Cross-protocol routing across the 3 heterogeneous guests MUST be rejected with 400.
+    let cross_codex_on_msg = http_request(
+        addr1,
+        "POST",
+        "/v1/messages",
+        Some(
+            &json!({"model": "gpt-6.3-astra-vat", "messages": [{"role": "user", "content": "hi"}]})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        cross_codex_on_msg.status, 400,
+        "codex on /v1/messages should be rejected"
+    );
+    let cross_agy_on_resp = http_request(
+        addr1,
+        "POST",
+        "/v1/responses",
+        Some(&json!({"model": "agy-flash/gemini-3.8-flash-high-vat", "input": "hi"}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        cross_agy_on_resp.status, 400,
+        "agy on /v1/responses should be rejected"
+    );
+    let cross_claude_on_gem = http_request(
+        addr1,
+        "POST",
+        "/v1beta/models/claude-sonnet-4-6-vat:generateContent",
+        Some(&json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}).to_string()),
+    )
+    .await;
+    assert_eq!(
+        cross_claude_on_gem.status, 400,
+        "claude on Gemini endpoint should be rejected"
+    );
 
     // Verify per-profile isolated egress proxies are all active on distinct ports with isolated allowlists
     let vats_res = http_request(addr1, "GET", "/v1/vats", None).await;
@@ -3272,15 +3394,14 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
     assert!(models.iter().any(|m| m["profile_id"] == "codex-team"));
     assert!(models.iter().any(|m| m["profile_id"] == "agy-flash"));
 
-    // Verify Antigravity credential persisted in SQLite after restart
+    // Verify Antigravity credential persisted in SQLite after restart (via Gemini native endpoint)
     let r_agy_after = http_request(
         addr2,
         "POST",
-        "/v1/responses",
+        "/v1beta/models/gemini-3.8-flash-high-vat:generateContent",
         Some(
             &json!({
-                "model": "gemini-3.8-flash-high-vat",
-                "input": "CHECK_AGY_ENV"
+                "contents": [{"role": "user", "parts": [{"text": "CHECK_AGY_ENV"}]}]
             })
             .to_string(),
         ),
@@ -3300,7 +3421,7 @@ async fn e2e_single_instance_multi_guest_sqlite_routing_egress_and_restart() {
     );
     let agy_after_json: Value = serde_json::from_str(&r_agy_after.body).unwrap();
     assert!(
-        agy_after_json["output_text"]
+        agy_after_json["candidates"][0]["content"]["parts"][0]["text"]
             .as_str()
             .unwrap()
             .contains("APIKEY=True")
