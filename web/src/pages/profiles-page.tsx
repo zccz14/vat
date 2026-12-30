@@ -1,0 +1,966 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type ColumnDef } from "@tanstack/react-table";
+import { KeyRound, Pencil, Plus, Star, Trash2 } from "lucide-react";
+import {
+  vatApi,
+  type AuthMode,
+  type DeviceAuthStartResponse,
+  type DeviceAuthStatusResponse,
+  type DriverMode,
+  type GuestKind,
+  type GuestProfileInput,
+  type OAuthStartResponse,
+  type ProfileView,
+} from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import { formatLines, parseListInput } from "@/lib/utils";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { DataTable } from "@/components/ui/data-table";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+
+interface ProfileFormState {
+  id: string;
+  label: string;
+  guest_kind: GuestKind;
+  enabled: boolean;
+  is_default: boolean;
+  guest_program: string;
+  guest_args: string;
+  driver_mode: DriverMode;
+  model_patterns: string;
+  exposed_models: string;
+  kvm_rootfs_path: string;
+  egress_allow: string;
+  upstream_proxy_url: string;
+}
+
+function defaultFormForKind(kind: GuestKind): ProfileFormState {
+  const defaultProgram =
+    kind === "codex" ? "codex" : kind === "antigravity" ? "agy" : "claude";
+  const defaultDriver: DriverMode = kind === "codex" ? "per-turn" : "persistent";
+  return {
+    id: "",
+    label: "",
+    guest_kind: kind,
+    enabled: true,
+    is_default: false,
+    guest_program: defaultProgram,
+    guest_args: "",
+    driver_mode: defaultDriver,
+    model_patterns: "",
+    exposed_models: "",
+    kvm_rootfs_path: "",
+    egress_allow: "",
+    upstream_proxy_url: "",
+  };
+}
+
+function profileToForm(p: ProfileView): ProfileFormState {
+  return {
+    id: p.id,
+    label: p.label,
+    guest_kind: p.guest_kind,
+    enabled: p.enabled,
+    is_default: p.is_default,
+    guest_program: p.guest_program,
+    guest_args: formatLines(p.guest_args),
+    driver_mode: p.driver_mode,
+    model_patterns: formatLines(p.model_patterns),
+    exposed_models: formatLines(p.exposed_models),
+    kvm_rootfs_path: p.kvm_rootfs_path ?? "",
+    egress_allow: formatLines(p.egress_allow),
+    upstream_proxy_url: p.upstream_proxy_url ?? "",
+  };
+}
+
+function formToPayload(form: ProfileFormState): GuestProfileInput {
+  return {
+    id: form.id.trim(),
+    label: form.label.trim() || null,
+    guest_kind: form.guest_kind,
+    enabled: form.enabled,
+    is_default: form.is_default,
+    guest_program: form.guest_program.trim() || null,
+    guest_args: parseListInput(form.guest_args),
+    driver_mode: form.driver_mode,
+    model_patterns: parseListInput(form.model_patterns),
+    exposed_models: parseListInput(form.exposed_models),
+    kvm_rootfs_path: form.kvm_rootfs_path.trim() || null,
+    egress_allow: parseListInput(form.egress_allow),
+    upstream_proxy_url: form.upstream_proxy_url.trim() || null,
+  };
+}
+
+export function ProfilesPage() {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+  const [search, setSearch] = useState("");
+  const [pageError, setPageError] = useState<string | null>(null);
+
+  // Edit / Create dialog state
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [form, setForm] = useState<ProfileFormState>(() =>
+    defaultFormForKind("claude"),
+  );
+  const [editorError, setEditorError] = useState<string | null>(null);
+
+  // Auth dialog state
+  const [authProfile, setAuthProfile] = useState<ProfileView | null>(null);
+  const [authMode, setAuthMode] = useState<AuthMode>("api_key");
+  const [authSecret, setAuthSecret] = useState("");
+  const [authLabel, setAuthLabel] = useState("");
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [oauthStart, setOauthStart] = useState<OAuthStartResponse | null>(null);
+  const [oauthCallback, setOauthCallback] = useState("");
+  const [deviceStart, setDeviceStart] =
+    useState<DeviceAuthStartResponse | null>(null);
+  const [deviceStatus, setDeviceStatus] =
+    useState<DeviceAuthStatusResponse | null>(null);
+
+  // Delete dialog state
+  const [deletingProfile, setDeletingProfile] = useState<ProfileView | null>(
+    null,
+  );
+
+  const profilesQuery = useQuery({
+    queryKey: ["profiles"],
+    queryFn: vatApi.listProfiles,
+    refetchInterval: 8_000,
+  });
+
+  const invalidateAll = () => {
+    queryClient.invalidateQueries({ queryKey: ["profiles"] });
+    queryClient.invalidateQueries({ queryKey: ["overview"] });
+    queryClient.invalidateQueries({ queryKey: ["models"] });
+    queryClient.invalidateQueries({ queryKey: ["health"] });
+  };
+
+  const saveMutation = useMutation({
+    mutationFn: async (input: { isEdit: boolean; payload: GuestProfileInput }) =>
+      input.isEdit
+        ? vatApi.updateProfile(input.payload.id, input.payload)
+        : vatApi.createProfile(input.payload),
+    onSuccess: () => {
+      setEditorOpen(false);
+      setEditorError(null);
+      setPageError(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setEditorError(err.message);
+    },
+  });
+
+  const quickUpdateMutation = useMutation({
+    mutationFn: async (p: ProfileView) =>
+      vatApi.updateProfile(p.id, formToPayload(profileToForm(p))),
+    onSuccess: () => {
+      setPageError(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => setPageError(err.message),
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => vatApi.deleteProfile(id),
+    onSuccess: () => {
+      setDeletingProfile(null);
+      setPageError(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setDeletingProfile(null);
+      setPageError(err.message);
+    },
+  });
+
+  const saveAuthMutation = useMutation({
+    mutationFn: (vars: {
+      id: string;
+      mode: AuthMode;
+      secret: string;
+      label: string;
+    }) =>
+      vatApi.updateProfileAuth(vars.id, {
+        mode: vars.mode,
+        secret: vars.secret.trim() || null,
+        label: vars.label.trim() || null,
+      }),
+    onSuccess: () => {
+      setAuthSecret("");
+      setAuthError(null);
+      setAuthProfile(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => setAuthError(err.message),
+  });
+
+  const clearAuthMutation = useMutation({
+    mutationFn: (id: string) => vatApi.clearProfileAuth(id),
+    onSuccess: () => {
+      setAuthError(null);
+      setAuthProfile(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => setAuthError(err.message),
+  });
+
+  const filteredProfiles = useMemo(() => {
+    const list = profilesQuery.data?.profiles ?? [];
+    const q = search.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (p) =>
+        p.id.toLowerCase().includes(q) ||
+        p.label.toLowerCase().includes(q) ||
+        p.guest_kind.toLowerCase().includes(q) ||
+        p.effective_model_patterns.some((m) => m.toLowerCase().includes(q)),
+    );
+  }, [profilesQuery.data, search]);
+
+  const openCreate = () => {
+    setEditingId(null);
+    setForm(defaultFormForKind("claude"));
+    setEditorError(null);
+    setEditorOpen(true);
+  };
+
+  const openEdit = (p: ProfileView) => {
+    setEditingId(p.id);
+    setForm(profileToForm(p));
+    setEditorError(null);
+    setEditorOpen(true);
+  };
+
+  const openAuth = (p: ProfileView) => {
+    setAuthProfile(p);
+    setAuthMode(
+      p.guest_kind === "codex"
+        ? "codex_auth_json"
+        : p.auth.mode !== "none"
+          ? p.auth.mode
+          : "api_key",
+    );
+    setAuthSecret("");
+    setAuthLabel(p.auth.label ?? "");
+    setAuthError(null);
+    setOauthStart(null);
+    setOauthCallback("");
+    setDeviceStart(null);
+    setDeviceStatus(null);
+  };
+
+  const columns = useMemo<ColumnDef<ProfileView>[]>(
+    () => [
+      {
+        accessorKey: "id",
+        header: t("profilesColId"),
+        cell: ({ row }) => {
+          const p = row.original;
+          return (
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-1.5">
+                <span className="font-mono text-xs font-semibold">{p.id}</span>
+                {p.is_default && (
+                  <Badge variant="default" className="text-[10px]">
+                    {t("statusDefault")}
+                  </Badge>
+                )}
+              </div>
+              <div className="text-xs text-muted-foreground">{p.label}</div>
+            </div>
+          );
+        },
+      },
+      {
+        accessorKey: "guest_kind",
+        header: t("profilesColKind"),
+        cell: ({ row }) => (
+          <Badge variant="secondary" className="font-mono text-xs">
+            {row.original.guest_kind}
+          </Badge>
+        ),
+      },
+      {
+        id: "program",
+        header: t("profilesColProgram"),
+        cell: ({ row }) => (
+          <div className="space-y-0.5 font-mono text-xs">
+            <div>{row.original.guest_program}</div>
+            <div className="text-[11px] text-muted-foreground">
+              {row.original.driver_mode}
+            </div>
+          </div>
+        ),
+      },
+      {
+        id: "routing",
+        header: t("profilesColRouting"),
+        cell: ({ row }) => (
+          <div className="flex flex-wrap gap-1 max-w-xs">
+            {row.original.effective_model_patterns.map((pat) => (
+              <Badge
+                key={pat}
+                variant="outline"
+                className="font-mono text-[11px]"
+              >
+                {pat}
+              </Badge>
+            ))}
+          </div>
+        ),
+      },
+      {
+        id: "auth",
+        header: t("profilesColAuth"),
+        cell: ({ row }) => {
+          const a = row.original.auth;
+          return (
+            <div className="space-y-0.5">
+              <Badge variant={a.configured ? "default" : "muted"} className="text-[11px]">
+                {a.configured
+                  ? a.expired
+                    ? t("statusExpired")
+                    : t("statusConfigured")
+                  : t("statusUnconfigured")}
+              </Badge>
+              {a.masked_preview && (
+                <div className="font-mono text-[11px] text-muted-foreground">
+                  {a.masked_preview}
+                </div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        id: "status",
+        header: t("profilesColStatus"),
+        cell: ({ row }) => {
+          const p = row.original;
+          return (
+            <div className="flex items-center gap-2">
+              <Switch
+                checked={p.enabled}
+                onCheckedChange={(checked) =>
+                  quickUpdateMutation.mutate({ ...p, enabled: checked })
+                }
+                aria-label={t("fieldEnabled")}
+              />
+              <span className="text-xs text-muted-foreground">
+                {p.enabled ? t("statusEnabled") : t("statusDisabled")}
+              </span>
+            </div>
+          );
+        },
+      },
+      {
+        id: "actions",
+        header: t("profilesColActions"),
+        cell: ({ row }) => {
+          const p = row.original;
+          return (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="sm"
+                disabled={p.is_default}
+                title={p.is_default ? t("statusDefault") : t("profilesSetDefault")}
+                onClick={() =>
+                  quickUpdateMutation.mutate({
+                    ...p,
+                    is_default: true,
+                    enabled: true,
+                  })
+                }
+              >
+                <Star className={p.is_default ? "h-3.5 w-3.5 fill-current" : "h-3.5 w-3.5"} />
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openAuth(p)}
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                <span>{t("profilesAuth")}</span>
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => openEdit(p)}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+                <span>{t("profilesEdit")}</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="sm"
+                title={t("profilesDelete")}
+                onClick={() => setDeletingProfile(p)}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          );
+        },
+      },
+    ],
+    [t, quickUpdateMutation],
+  );
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h2 className="text-lg font-semibold tracking-tight">
+            {t("profilesTitle")}
+          </h2>
+          <p className="text-sm text-muted-foreground">{t("profilesDesc")}</p>
+        </div>
+        <Button onClick={openCreate}>
+          <Plus className="h-4 w-4" />
+          <span>{t("profilesAdd")}</span>
+        </Button>
+      </div>
+
+      {(pageError || profilesQuery.isError) && (
+        <Alert variant="error">
+          {pageError ?? (profilesQuery.error as Error).message}
+        </Alert>
+      )}
+
+      <div className="flex items-center gap-3">
+        <Input
+          className="max-w-sm"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder={t("profilesSearchPlaceholder")}
+        />
+      </div>
+
+      <DataTable
+        columns={columns}
+        data={filteredProfiles}
+        emptyMessage={t("loading")}
+      />
+
+      {/* Create / Edit Guest Profile Dialog */}
+      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {editingId ? t("profilesDialogEdit") : t("profilesDialogCreate")}
+            </DialogTitle>
+            <DialogDescription>{t("profilesDesc")}</DialogDescription>
+          </DialogHeader>
+
+          {editorError && <Alert variant="error">{editorError}</Alert>}
+
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">{t("fieldId")}</label>
+              <Input
+                value={form.id}
+                disabled={Boolean(editingId)}
+                onChange={(e) => setForm({ ...form, id: e.target.value })}
+                placeholder="codex-prod"
+              />
+              <p className="text-[11px] text-muted-foreground">
+                {t("fieldIdHint")}
+              </p>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">{t("fieldLabel")}</label>
+              <Input
+                value={form.label}
+                onChange={(e) => setForm({ ...form, label: e.target.value })}
+                placeholder="OpenAI Codex Production"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldGuestKind")}
+              </label>
+              <Select
+                value={form.guest_kind}
+                onValueChange={(val: GuestKind) => {
+                  const defaultProg =
+                    val === "codex"
+                      ? "codex"
+                      : val === "antigravity"
+                        ? "agy"
+                        : "claude";
+                  const defaultDrv: DriverMode =
+                    val === "codex" ? "per-turn" : "persistent";
+                  setForm({
+                    ...form,
+                    guest_kind: val,
+                    guest_program: editingId ? form.guest_program : defaultProg,
+                    driver_mode: editingId ? form.driver_mode : defaultDrv,
+                  });
+                }}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="claude">claude (Claude Code)</SelectItem>
+                  <SelectItem value="codex">codex (OpenAI Codex CLI)</SelectItem>
+                  <SelectItem value="antigravity">
+                    antigravity (Google Antigravity CLI)
+                  </SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldDriverMode")}
+              </label>
+              <Select
+                value={form.driver_mode}
+                onValueChange={(val: DriverMode) =>
+                  setForm({ ...form, driver_mode: val })
+                }
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="persistent">persistent</SelectItem>
+                  <SelectItem value="per-turn">per-turn</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldGuestProgram")}
+              </label>
+              <Input
+                value={form.guest_program}
+                onChange={(e) =>
+                  setForm({ ...form, guest_program: e.target.value })
+                }
+                placeholder="claude / codex / agy"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldKvmRootfs")}
+              </label>
+              <Input
+                value={form.kvm_rootfs_path}
+                onChange={(e) =>
+                  setForm({ ...form, kvm_rootfs_path: e.target.value })
+                }
+                placeholder="/var/lib/vat/rootfs-codex.ext4"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldModelPatterns")}
+              </label>
+              <Textarea
+                value={form.model_patterns}
+                onChange={(e) =>
+                  setForm({ ...form, model_patterns: e.target.value })
+                }
+                placeholder="gpt-*, o3*"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldExposedModels")}
+              </label>
+              <Textarea
+                value={form.exposed_models}
+                onChange={(e) =>
+                  setForm({ ...form, exposed_models: e.target.value })
+                }
+                placeholder="gpt-6.3-astra, gpt-5.4"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldEgressAllow")}
+              </label>
+              <Textarea
+                value={form.egress_allow}
+                onChange={(e) =>
+                  setForm({ ...form, egress_allow: e.target.value })
+                }
+                placeholder="api.openai.com:443"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">
+                {t("fieldGuestArgs")}
+              </label>
+              <Textarea
+                value={form.guest_args}
+                onChange={(e) =>
+                  setForm({ ...form, guest_args: e.target.value })
+                }
+                placeholder="--verbose"
+              />
+            </div>
+
+            <div className="space-y-1.5 sm:col-span-2">
+              <label className="text-xs font-medium">
+                {t("fieldUpstreamProxy")}
+              </label>
+              <Input
+                value={form.upstream_proxy_url}
+                onChange={(e) =>
+                  setForm({ ...form, upstream_proxy_url: e.target.value })
+                }
+                placeholder="http://127.0.0.1:7890"
+              />
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border px-3 py-2">
+              <span className="text-xs font-medium">{t("fieldEnabled")}</span>
+              <Switch
+                checked={form.enabled}
+                onCheckedChange={(v) => setForm({ ...form, enabled: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between rounded-md border px-3 py-2">
+              <span className="text-xs font-medium">{t("fieldIsDefault")}</span>
+              <Switch
+                checked={form.is_default}
+                onCheckedChange={(v) => setForm({ ...form, is_default: v })}
+              />
+            </div>
+          </div>
+
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setEditorOpen(false)}>
+              {t("actionCancel")}
+            </Button>
+            <Button
+              disabled={saveMutation.isPending}
+              onClick={() =>
+                saveMutation.mutate({
+                  isEdit: Boolean(editingId),
+                  payload: formToPayload(form),
+                })
+              }
+            >
+              {t("actionSave")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Profile Credentials Dialog */}
+      <Dialog
+        open={Boolean(authProfile)}
+        onOpenChange={(open) => !open && setAuthProfile(null)}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {t("authDialogTitle")} ·{" "}
+              <span className="font-mono">{authProfile?.id}</span>
+            </DialogTitle>
+            <DialogDescription>
+              {authProfile?.label} ({authProfile?.guest_kind})
+            </DialogDescription>
+          </DialogHeader>
+
+          {authError && <Alert variant="error">{authError}</Alert>}
+
+          {authProfile && (
+            <div className="flex items-center justify-between rounded-md border bg-muted/40 px-3 py-2 text-xs">
+              <span>{t("authCurrentStatus")}</span>
+              <div className="flex items-center gap-2 font-mono">
+                <Badge
+                  variant={authProfile.auth.configured ? "default" : "muted"}
+                >
+                  {authProfile.auth.configured
+                    ? authProfile.auth.mode
+                    : t("statusUnconfigured")}
+                </Badge>
+                {authProfile.auth.masked_preview && (
+                  <span>{authProfile.auth.masked_preview}</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          <Tabs defaultValue="manual">
+            <TabsList>
+              <TabsTrigger value="manual">{t("authOAuthTab")}</TabsTrigger>
+              {authProfile?.guest_kind === "codex" && (
+                <TabsTrigger value="codex_oauth">
+                  {t("authCodexOAuthTab")}
+                </TabsTrigger>
+              )}
+            </TabsList>
+
+            <TabsContent value="manual" className="space-y-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">{t("authMode")}</label>
+                <Select
+                  value={authMode}
+                  onValueChange={(v: AuthMode) => setAuthMode(v)}
+                >
+                  <SelectTrigger>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="api_key">api_key</SelectItem>
+                    <SelectItem value="oauth_token">oauth_token</SelectItem>
+                    <SelectItem value="credentials_json">
+                      credentials_json
+                    </SelectItem>
+                    <SelectItem value="codex_auth_json">
+                      codex_auth_json
+                    </SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">{t("authSecret")}</label>
+                <Textarea
+                  className="font-mono text-xs min-h-[110px]"
+                  value={authSecret}
+                  onChange={(e) => setAuthSecret(e.target.value)}
+                  placeholder={t("authSecretPlaceholder")}
+                />
+              </div>
+
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">{t("authLabel")}</label>
+                <Input
+                  value={authLabel}
+                  onChange={(e) => setAuthLabel(e.target.value)}
+                  placeholder="Account label"
+                />
+              </div>
+
+              <DialogFooter>
+                {authProfile?.auth.configured && (
+                  <Button
+                    variant="destructive"
+                    disabled={clearAuthMutation.isPending}
+                    onClick={() =>
+                      authProfile && clearAuthMutation.mutate(authProfile.id)
+                    }
+                  >
+                    {t("authClear")}
+                  </Button>
+                )}
+                <Button
+                  disabled={saveAuthMutation.isPending || !authProfile}
+                  onClick={() =>
+                    authProfile &&
+                    saveAuthMutation.mutate({
+                      id: authProfile.id,
+                      mode: authMode,
+                      secret: authSecret,
+                      label: authLabel,
+                    })
+                  }
+                >
+                  {t("authSave")}
+                </Button>
+              </DialogFooter>
+            </TabsContent>
+
+            <TabsContent value="codex_oauth" className="space-y-4">
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      setAuthError(null);
+                      const started = await vatApi.startOAuth(
+                        authLabel || authProfile?.label,
+                      );
+                      setOauthStart(started);
+                    } catch (err) {
+                      setAuthError((err as Error).message);
+                    }
+                  }}
+                >
+                  {t("authOAuthStart")}
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      setAuthError(null);
+                      const started = await vatApi.startDeviceAuth(
+                        authLabel || authProfile?.label,
+                      );
+                      setDeviceStart(started);
+                      setDeviceStatus(null);
+                    } catch (err) {
+                      setAuthError((err as Error).message);
+                    }
+                  }}
+                >
+                  {t("authDeviceStart")}
+                </Button>
+              </div>
+
+              {oauthStart && (
+                <div className="space-y-3 rounded-md border p-3 text-xs">
+                  <a
+                    href={oauthStart.authorize_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block break-all font-mono underline"
+                  >
+                    {oauthStart.authorize_url}
+                  </a>
+                  <Input
+                    value={oauthCallback}
+                    onChange={(e) => setOauthCallback(e.target.value)}
+                    placeholder={t("authOAuthCallbackUrl")}
+                  />
+                  <Button
+                    size="sm"
+                    onClick={async () => {
+                      if (!authProfile) return;
+                      try {
+                        setAuthError(null);
+                        await vatApi.completeProfileOAuth(authProfile.id, {
+                          session_id: oauthStart.session_id,
+                          callback_url: oauthCallback.trim(),
+                          label: authLabel || authProfile.label,
+                        });
+                        setAuthProfile(null);
+                        invalidateAll();
+                      } catch (err) {
+                        setAuthError((err as Error).message);
+                      }
+                    }}
+                  >
+                    {t("authOAuthComplete")}
+                  </Button>
+                </div>
+              )}
+
+              {deviceStart && (
+                <div className="space-y-2 rounded-md border p-3 text-xs">
+                  <div>
+                    <span className="text-muted-foreground">
+                      {t("authDeviceCode")}:{" "}
+                    </span>
+                    <span className="font-mono text-sm font-bold">
+                      {deviceStart.user_code}
+                    </span>
+                  </div>
+                  <a
+                    href={deviceStart.verification_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block break-all font-mono underline"
+                  >
+                    {deviceStart.verification_url}
+                  </a>
+                  <div className="flex items-center gap-2 pt-1">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={async () => {
+                        if (!authProfile) return;
+                        try {
+                          const st = await vatApi.pollDeviceAuth(
+                            deviceStart.session_id,
+                            authProfile.id,
+                          );
+                          setDeviceStatus(st);
+                          if (st.status === "completed") {
+                            invalidateAll();
+                          }
+                        } catch (err) {
+                          setAuthError((err as Error).message);
+                        }
+                      }}
+                    >
+                      {t("refresh")}
+                    </Button>
+                    {deviceStatus && (
+                      <Badge variant="outline" className="font-mono">
+                        {deviceStatus.status}
+                      </Badge>
+                    )}
+                  </div>
+                </div>
+              )}
+            </TabsContent>
+          </Tabs>
+        </DialogContent>
+      </Dialog>
+
+      {/* Delete Confirmation Dialog */}
+      <Dialog
+        open={Boolean(deletingProfile)}
+        onOpenChange={(open) => !open && setDeletingProfile(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {t("profilesDelete")} ·{" "}
+              <span className="font-mono">{deletingProfile?.id}</span>
+            </DialogTitle>
+            <DialogDescription>{t("profilesDeleteConfirm")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setDeletingProfile(null)}
+            >
+              {t("actionCancel")}
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={deleteMutation.isPending}
+              onClick={() =>
+                deletingProfile && deleteMutation.mutate(deletingProfile.id)
+              }
+            >
+              {t("actionConfirmDelete")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

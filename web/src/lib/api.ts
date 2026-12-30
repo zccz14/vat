@@ -1,0 +1,387 @@
+export type GuestKind = "claude" | "codex" | "antigravity";
+export type DriverMode = "persistent" | "per-turn";
+export type AuthMode =
+  | "none"
+  | "api_key"
+  | "oauth_token"
+  | "credentials_json"
+  | "codex_auth_json";
+
+export interface AuthStatus {
+  mode: AuthMode;
+  source: string;
+  configured: boolean;
+  masked_preview?: string | null;
+  label?: string | null;
+  expires_at_ms?: number | null;
+  expired: boolean;
+  onboarding_seeded: boolean;
+  updated_at_ms: number;
+}
+
+export interface ProfileView {
+  id: string;
+  label: string;
+  guest_kind: GuestKind;
+  enabled: boolean;
+  is_default: boolean;
+  guest_program: string;
+  guest_args: string[];
+  driver_mode: DriverMode;
+  model_patterns: string[];
+  exposed_models: string[];
+  kvm_rootfs_path?: string | null;
+  egress_allow: string[];
+  upstream_proxy_url?: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+  effective_model_patterns: string[];
+  effective_exposed_models: string[];
+  auth: AuthStatus;
+}
+
+export interface GuestProfileInput {
+  id: string;
+  label?: string | null;
+  guest_kind: GuestKind;
+  enabled: boolean;
+  is_default: boolean;
+  guest_program?: string | null;
+  guest_args: string[];
+  driver_mode?: DriverMode | null;
+  model_patterns: string[];
+  exposed_models: string[];
+  kvm_rootfs_path?: string | null;
+  egress_allow: string[];
+  upstream_proxy_url?: string | null;
+}
+
+export interface EgressStats {
+  listen_addr: string;
+  allowed_connections: number;
+  denied_connections: number;
+  upstream_forwarded_connections: number;
+  upstream_proxy?: string | null;
+  allow_hosts: string[];
+  allow_private_ips: boolean;
+}
+
+export interface TokenUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_creation_input_tokens: number;
+  cache_read_input_tokens: number;
+  reasoning_output_tokens: number;
+}
+
+export interface OtelSummary {
+  listen_addr: string;
+  ingested_batches: number;
+  api_requests: number;
+  api_errors: number;
+  token_usage: TokenUsage;
+  estimated_cost_usd: number;
+}
+
+export interface VatSummary {
+  vat_id: string;
+  session_id: string;
+  profile_id: string;
+  guest_kind: string;
+  state: string;
+  pending_oracle_calls: number;
+  history_len: number;
+  prefix_hash?: string | null;
+  clock?: {
+    wall_ms?: number;
+    virtual_ms?: number;
+    last_active_wall_ms?: number;
+  };
+}
+
+export interface SnapshotSummary {
+  snapshot_id: string;
+  source_vat_id: string;
+  session_id: string;
+  profile_id: string;
+  guest_kind: string;
+  prefix_hash: string;
+  history_len: number;
+  created_at_ms: number;
+}
+
+export interface RuntimeOverview {
+  guest_kind: string;
+  isolation_mode: string;
+  virtual_fs: boolean;
+  model_suffix: string;
+  driver_mode: DriverMode;
+  db_path: string;
+  active_vats: number;
+  suspended_vats: number;
+  idle_vats: number;
+  snapshots_count: number;
+  pending_oracle_calls: number;
+  reaped_vats: number;
+  max_vats: number;
+  idle_ttl_secs: number;
+  auth: AuthStatus;
+  egress?: EgressStats | null;
+  egress_by_profile?: Record<string, EgressStats>;
+  otel?: OtelSummary | null;
+  profiles: ProfileView[];
+  vats: VatSummary[];
+  snapshots: SnapshotSummary[];
+}
+
+export interface HealthResponse {
+  status: string;
+  version: string;
+  db_path: string;
+  profiles_count: number;
+  enabled_profiles_count: number;
+  guest_kind: string;
+  isolation_mode: string;
+  virtual_fs: boolean;
+  model_suffix: string;
+  active_vats: number;
+  max_vats: number;
+  reaped_vats: number;
+  pending_oracle_calls: number;
+  gateway_auth_enabled: boolean;
+  guest_auth_configured: boolean;
+  otel_enabled: boolean;
+}
+
+export interface ModelItem {
+  id: string;
+  explicit_id: string;
+  upstream_model: string;
+  guest_kind: string;
+  profile_id: string;
+  is_default: boolean;
+}
+
+export interface ModelsResponse {
+  object: string;
+  model_suffix: string;
+  data: ModelItem[];
+}
+
+export interface ProfilesListResponse {
+  db_path: string;
+  profiles: ProfileView[];
+}
+
+export interface MetaListResponse {
+  db_path: string;
+  entries: Record<string, string>;
+}
+
+export interface AuthUpdatePayload {
+  mode: AuthMode;
+  secret?: string | null;
+  label?: string | null;
+}
+
+export interface OAuthStartResponse {
+  session_id: string;
+  authorize_url: string;
+  redirect_uri: string;
+  expires_at_ms: number;
+}
+
+export interface DeviceAuthStartResponse {
+  session_id: string;
+  verification_url: string;
+  user_code: string;
+  interval_secs: number;
+  expires_at_ms: number;
+}
+
+export interface DeviceAuthStatusResponse {
+  session_id: string;
+  status: "pending" | "completed" | "expired" | "error";
+  verification_url: string;
+  user_code: string;
+  expires_at_ms: number;
+  error?: string | null;
+  auth?: AuthStatus | null;
+}
+
+const API_KEY_STORAGE = "vat_gateway_api_key";
+
+export function getStoredApiKey(): string {
+  try {
+    return sessionStorage.getItem(API_KEY_STORAGE) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredApiKey(key: string) {
+  try {
+    const trimmed = key.trim();
+    if (trimmed) {
+      sessionStorage.setItem(API_KEY_STORAGE, trimmed);
+    } else {
+      sessionStorage.removeItem(API_KEY_STORAGE);
+    }
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...extra };
+  const key = getStoredApiKey();
+  if (key) {
+    headers["x-api-key"] = key;
+  }
+  return headers;
+}
+
+async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: authHeaders({
+      "Content-Type": "application/json",
+      ...(init?.headers as Record<string, string> | undefined),
+    }),
+  });
+  const text = await res.text();
+  let parsed: unknown = null;
+  if (text) {
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      parsed = text;
+    }
+  }
+  if (!res.ok) {
+    const errObj = parsed as { error?: { message?: string } } | null;
+    const msg = errObj?.error?.message || (typeof parsed === "string" ? parsed : res.statusText);
+    throw new Error(`${res.status}: ${msg}`);
+  }
+  return parsed as T;
+}
+
+export const vatApi = {
+  health: () => requestJson<HealthResponse>("/healthz"),
+  overview: () => requestJson<RuntimeOverview>("/v1/vats"),
+  models: () => requestJson<ModelsResponse>("/v1/models"),
+  listProfiles: () => requestJson<ProfilesListResponse>("/v1/profiles"),
+  createProfile: (input: GuestProfileInput) =>
+    requestJson<ProfileView>("/v1/profiles", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateProfile: (id: string, input: GuestProfileInput) =>
+    requestJson<ProfileView>(`/v1/profiles/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteProfile: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/v1/profiles/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  getProfileAuth: (id: string) =>
+    requestJson<AuthStatus>(`/v1/profiles/${encodeURIComponent(id)}/auth`),
+  updateProfileAuth: (id: string, payload: AuthUpdatePayload) =>
+    requestJson<AuthStatus>(`/v1/profiles/${encodeURIComponent(id)}/auth`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  clearProfileAuth: (id: string) =>
+    requestJson<AuthStatus>(`/v1/profiles/${encodeURIComponent(id)}/auth`, {
+      method: "DELETE",
+    }),
+  startOAuth: (label?: string) =>
+    requestJson<OAuthStartResponse>("/v1/auth/oauth/start", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
+  completeProfileOAuth: (
+    profileId: string,
+    payload: { session_id?: string; callback_url?: string; code?: string; label?: string },
+  ) =>
+    requestJson<AuthStatus>(
+      `/v1/profiles/${encodeURIComponent(profileId)}/auth/oauth/callback`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  startDeviceAuth: (label?: string) =>
+    requestJson<DeviceAuthStartResponse>("/v1/auth/device/start", {
+      method: "POST",
+      body: JSON.stringify({ label }),
+    }),
+  pollDeviceAuth: (sessionId: string, profileId: string) =>
+    requestJson<DeviceAuthStatusResponse>(
+      `/v1/auth/device/${encodeURIComponent(sessionId)}?profile_id=${encodeURIComponent(profileId)}`,
+    ),
+  listMeta: () => requestJson<MetaListResponse>("/v1/meta"),
+  setMeta: (key: string, value: string) =>
+    requestJson<{ key: string; value: string }>(
+      `/v1/meta/${encodeURIComponent(key)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ value }),
+      },
+    ),
+  deleteMeta: (key: string) =>
+    requestJson<{ deleted: boolean; key: string }>(
+      `/v1/meta/${encodeURIComponent(key)}`,
+      { method: "DELETE" },
+    ),
+  async runPlayground(params: {
+    protocol: "messages" | "responses";
+    model: string;
+    system?: string;
+    prompt: string;
+  }): Promise<{
+    status: number;
+    headers: Record<string, string>;
+    body: unknown;
+  }> {
+    const endpoint = params.protocol === "messages" ? "/v1/messages" : "/v1/responses";
+    const payload =
+      params.protocol === "messages"
+        ? {
+            model: params.model,
+            ...(params.system?.trim() ? { system: params.system.trim() } : {}),
+            messages: [{ role: "user", content: params.prompt }],
+          }
+        : {
+            model: params.model,
+            ...(params.system?.trim() ? { instructions: params.system.trim() } : {}),
+            input: params.prompt,
+          };
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    const hdrs: Record<string, string> = {};
+    for (const key of [
+      "x-vat-route",
+      "x-vat-profile-id",
+      "x-vat-guest-kind",
+      "x-vat-id",
+      "x-vat-session-id",
+    ]) {
+      const val = res.headers.get(key);
+      if (val) hdrs[key] = val;
+    }
+    const text = await res.text();
+    let body: unknown = text;
+    try {
+      body = JSON.parse(text);
+    } catch {
+      // keep raw text
+    }
+    return { status: res.status, headers: hdrs, body };
+  },
+};

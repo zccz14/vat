@@ -23,6 +23,10 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
         .ok()
         .filter(|s| !s.trim().is_empty());
     let mut data_dir = std::env::temp_dir().join("vat-runtime");
+    let mut db_path: Option<PathBuf> = std::env::var("VAT_DB_PATH")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
     let mut oracle_bin = default_oracle_bin();
     let mut guest_kind = GuestKind::Auto;
     let mut guest_program: Option<String> = None;
@@ -60,6 +64,9 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
             }
             "--data-dir" => {
                 data_dir = PathBuf::from(it.next().ok_or("--data-dir requires a path")?);
+            }
+            "--db" => {
+                db_path = Some(PathBuf::from(it.next().ok_or("--db requires a path")?));
             }
             "--oracle-bin" => {
                 oracle_bin = PathBuf::from(it.next().ok_or("--oracle-bin requires a path")?);
@@ -239,6 +246,7 @@ fn parse_cli<I: IntoIterator<Item = String>>(iter: I) -> Result<GatewayCli, Stri
     };
 
     let mut config = VatConfig::new(data_dir, oracle_bin, guest_program);
+    config.db_path = db_path;
     config.guest_kind = guest_kind;
     config.guest_args = guest_args;
     config.driver_mode = driver_mode;
@@ -330,20 +338,22 @@ async fn main() -> ExitCode {
         }
     };
 
-    let guest_kind = manager.effective_guest_kind();
+    let overview = manager.overview().await;
     tracing::info!(
         listen = %cli.listen,
-        guest_kind = guest_kind.as_str(),
+        db_path = %overview.db_path,
+        profiles = overview.profiles.len(),
+        guest_kind = %overview.guest_kind,
         driver = ?manager.effective_driver_mode(),
         isolation = manager.effective_isolation().as_str(),
-        virtual_fs = manager.overview().await.virtual_fs,
+        virtual_fs = overview.virtual_fs,
         model_suffix = manager.model_suffix(),
         egress_proxy = ?manager.egress_proxy_url(),
         otel_endpoint = ?manager.otel_endpoint_url(),
         upstream_proxy = ?manager.egress_stats().and_then(|s| s.upstream_proxy),
         gateway_auth = cli.api_key.is_some(),
-        guest_auth = manager.auth().status_for(guest_kind).configured,
-        "vat gateway ready — Observatory UI at http://{}/",
+        guest_auth = overview.auth.configured,
+        "vat gateway ready — Control Panel at http://{}/",
         cli.listen
     );
 
@@ -407,6 +417,8 @@ mod tests {
             [
                 "--listen",
                 "127.0.0.1:9999",
+                "--db",
+                "/tmp/custom-vat.sqlite3",
                 "--api-key",
                 "vat_sk_test_123",
                 "--idle-ttl-secs",
@@ -438,6 +450,10 @@ mod tests {
         .expect("parse flags");
 
         assert_eq!(cli.listen.to_string(), "127.0.0.1:9999");
+        assert_eq!(
+            cli.config.db_path,
+            Some(PathBuf::from("/tmp/custom-vat.sqlite3"))
+        );
         assert_eq!(cli.api_key.as_deref(), Some("vat_sk_test_123"));
         assert_eq!(cli.config.idle_ttl, Duration::from_secs(120));
         assert_eq!(cli.config.max_vats, 8);

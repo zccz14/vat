@@ -19,4 +19,5 @@ base64.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
+http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

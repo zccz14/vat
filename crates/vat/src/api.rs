@@ -1,23 +1,26 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vat_core::auth::{AuthStatus, AuthUpdate};
 use vat_core::clock::now_unix_ms;
+use vat_core::config_db::{ConfigDbError, GuestProfileInput};
 use vat_core::egress::EgressStats;
-use vat_core::fs_layout::{GuestKind, ToolSpec};
-use vat_core::oauth::{DeviceAuthStartRequest, OAuthCallbackRequest, OAuthStartRequest};
+use vat_core::fs_layout::ToolSpec;
+use vat_core::oauth::{
+    DeviceAuthStartRequest, DeviceAuthState, OAuthCallbackRequest, OAuthStartRequest,
+};
 use vat_core::prefix::{Message, Role, ToolCallSummary};
 use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError, VatManager};
 use vat_core::transcript::TokenUsage;
 
-const OBSERVATORY_HTML: &str = include_str!("ui.html");
+const CONTROL_PANEL_HTML: &str = include_str!(concat!(env!("OUT_DIR"), "/panel.html"));
 pub(crate) static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -41,6 +44,23 @@ pub fn build_app_with_api_key(manager: Arc<VatManager>, api_key: Option<String>)
         .route("/v1/vats", get(list_vats))
         .route("/v1/models", get(list_models))
         .route("/v1/telemetry", get(get_telemetry))
+        .route("/v1/profiles", get(list_profiles).post(create_profile))
+        .route(
+            "/v1/profiles/{id}",
+            get(get_profile).put(update_profile).delete(delete_profile),
+        )
+        .route(
+            "/v1/profiles/{id}/auth",
+            get(get_profile_auth)
+                .put(update_profile_auth)
+                .delete(clear_profile_auth),
+        )
+        .route(
+            "/v1/profiles/{id}/auth/oauth/callback",
+            post(complete_profile_oauth_callback),
+        )
+        .route("/v1/meta", get(list_meta))
+        .route("/v1/meta/{key}", put(set_meta).delete(delete_meta))
         .route(
             "/v1/auth",
             get(get_auth).put(update_auth).delete(clear_auth),
@@ -104,13 +124,16 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 async fn index_ui() -> Html<&'static str> {
-    Html(OBSERVATORY_HTML)
+    Html(CONTROL_PANEL_HTML)
 }
 
 #[derive(Serialize)]
 struct HealthResponse {
     status: &'static str,
     version: &'static str,
+    db_path: String,
+    profiles_count: usize,
+    enabled_profiles_count: usize,
     guest_kind: String,
     isolation_mode: String,
     virtual_fs: bool,
@@ -128,9 +151,18 @@ struct HealthResponse {
 
 async fn healthz(State(state): State<AppState>) -> Json<HealthResponse> {
     let overview = state.manager.overview().await;
+    let profiles_count = overview.profiles.len();
+    let enabled_profiles_count = overview
+        .profiles
+        .iter()
+        .filter(|p| p.profile.enabled)
+        .count();
     Json(HealthResponse {
         status: "ok",
         version: env!("CARGO_PKG_VERSION"),
+        db_path: overview.db_path,
+        profiles_count,
+        enabled_profiles_count,
         guest_kind: overview.guest_kind,
         isolation_mode: overview.isolation_mode,
         virtual_fs: overview.virtual_fs,
@@ -158,30 +190,23 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Respo
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
     }
-    let guest_kind = state.manager.effective_guest_kind();
-    let bases: &[&str] = match guest_kind {
-        GuestKind::Codex => &["gpt-6.3-astra", "gpt-5.4", "gpt-5.3-codex"],
-        GuestKind::Antigravity => &[
-            "gemini-3.1-pro-preview",
-            "gemini-3.8-flash-high",
-            "gemini-4-neon-xhigh",
-        ],
-        GuestKind::Auto | GuestKind::Claude => {
-            &["claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5"]
-        }
-    };
     let created = now_unix_ms() / 1000;
-    let data: Vec<Value> = bases
-        .iter()
-        .map(|base| {
-            let exposed = state.manager.format_exposed_model(base);
+    let data: Vec<Value> = state
+        .manager
+        .list_all_exposed_models()
+        .into_iter()
+        .map(|entry| {
+            let explicit_id = format!("{}/{}", entry.profile_id, entry.id);
             json!({
-                "id": exposed,
+                "id": entry.id,
+                "explicit_id": explicit_id,
                 "object": "model",
                 "created": created,
                 "owned_by": "vat",
-                "upstream_model": base,
-                "guest_kind": guest_kind.as_str(),
+                "upstream_model": entry.upstream_model,
+                "guest_kind": entry.guest_kind.as_str(),
+                "profile_id": entry.profile_id,
+                "is_default": entry.is_default,
             })
         })
         .collect();
@@ -201,12 +226,222 @@ async fn get_telemetry(State(state): State<AppState>, headers: HeaderMap) -> Res
 }
 
 // ---------------------------------------------------------------------------
-// Host Claude Auth Management (/v1/auth)
+// Multi-Guest Profile & SQLite Control Plane (/v1/profiles, /v1/meta)
 // ---------------------------------------------------------------------------
+
+async fn list_profiles(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.list_profiles() {
+        Ok(profiles) => Json(json!({
+            "db_path": state.manager.db().path().display().to_string(),
+            "profiles": profiles,
+        }))
+        .into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn get_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.get_profile_view(&id) {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => config_db_error_response(ConfigDbError::NotFound(id)),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn create_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<GuestProfileInput>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.upsert_profile(input).await {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn update_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(mut input): Json<GuestProfileInput>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    input.id = id;
+    match state.manager.upsert_profile(input).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn delete_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.delete_profile(&id).await {
+        Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(false) => config_db_error_response(ConfigDbError::NotFound(id)),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn get_profile_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.get_profile_auth_status(&id) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn update_profile_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<AuthUpdate>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let _guard = state.manager.auth().lock_refresh().await;
+    match state.manager.update_profile_auth(&id, req) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn clear_profile_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    let _guard = state.manager.auth().lock_refresh().await;
+    match state.manager.clear_profile_auth(&id) {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn complete_profile_oauth_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<OAuthCallbackRequest>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state
+        .manager
+        .oauth()
+        .complete_oauth_callback(req, state.manager.auth())
+        .await
+    {
+        Ok(_) => {
+            if let Err(err) = state.manager.sync_legacy_auth_to_profile(Some(&id)) {
+                return config_db_error_response(err);
+            }
+            match state.manager.get_profile_auth_status(&id) {
+                Ok(status) => Json(status).into_response(),
+                Err(err) => config_db_error_response(err),
+            }
+        }
+        Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MetaValueRequest {
+    value: String,
+}
+
+async fn list_meta(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.db().list_meta() {
+        Ok(entries) => Json(json!({
+            "db_path": state.manager.db().path().display().to_string(),
+            "entries": entries,
+        }))
+        .into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn set_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+    Json(req): Json<MetaValueRequest>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.db().set_meta(&key, &req.value) {
+        Ok(()) => Json(json!({ "key": key, "value": req.value })).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn delete_meta(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    if let Err(resp) = check_gateway_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.db().delete_meta(&key) {
+        Ok(deleted) => Json(json!({ "deleted": deleted, "key": key })).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Default-Profile Auth & OAuth Management (/v1/auth)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct ProfileQuery {
+    #[serde(default)]
+    profile_id: Option<String>,
+}
 
 async fn get_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
+    }
+    if let Some(default_profile) = state.manager.default_profile()
+        && let Ok(status) = state.manager.get_profile_auth_status(&default_profile.id)
+    {
+        return Json(status).into_response();
     }
     let status: AuthStatus = state
         .manager
@@ -224,6 +459,12 @@ async fn update_auth(
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
+    if let Some(default_profile) = state.manager.default_profile() {
+        return match state.manager.update_profile_auth(&default_profile.id, req) {
+            Ok(status) => Json(status).into_response(),
+            Err(err) => config_db_error_response(err),
+        };
+    }
     match state
         .manager
         .auth()
@@ -239,6 +480,12 @@ async fn clear_auth(State(state): State<AppState>, headers: HeaderMap) -> Respon
         return resp;
     }
     let _guard = state.manager.auth().lock_refresh().await;
+    if let Some(default_profile) = state.manager.default_profile() {
+        return match state.manager.clear_profile_auth(&default_profile.id) {
+            Ok(status) => Json(status).into_response(),
+            Err(err) => config_db_error_response(err),
+        };
+    }
     match state
         .manager
         .auth()
@@ -265,6 +512,7 @@ async fn start_oauth_login(
 async fn complete_oauth_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
     Json(req): Json<OAuthCallbackRequest>,
 ) -> Response {
     if let Err(resp) = check_gateway_auth(&state, &headers) {
@@ -276,7 +524,12 @@ async fn complete_oauth_callback(
         .complete_oauth_callback(req, state.manager.auth())
         .await
     {
-        Ok(status) => Json(status).into_response(),
+        Ok(status) => {
+            let _ = state
+                .manager
+                .sync_legacy_auth_to_profile(query.profile_id.as_deref());
+            Json(status).into_response()
+        }
         Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     }
 }
@@ -305,12 +558,20 @@ async fn get_device_login_status(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
+    Query(query): Query<ProfileQuery>,
 ) -> Response {
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
     }
     match state.manager.oauth().device_auth_status(&session_id) {
-        Some(status) => Json(status).into_response(),
+        Some(status) => {
+            if status.status == DeviceAuthState::Completed {
+                let _ = state
+                    .manager
+                    .sync_legacy_auth_to_profile(query.profile_id.as_deref());
+            }
+            Json(status).into_response()
+        }
         None => anthropic_error_response(
             StatusCode::NOT_FOUND,
             "not_found_error",
@@ -325,8 +586,8 @@ async fn get_device_login_status(
 
 #[derive(Debug, Deserialize)]
 struct AnthropicRequest {
-    #[serde(default = "default_model")]
-    model: String,
+    #[serde(default)]
+    model: Option<String>,
     #[serde(default)]
     system: Option<Value>,
     messages: Vec<AnthropicMessage>,
@@ -351,10 +612,6 @@ struct AnthropicTool {
     input_schema: Value,
 }
 
-fn default_model() -> String {
-    "claude-sonnet-4-5".to_string()
-}
-
 fn default_schema() -> Value {
     json!({"type": "object", "properties": {}})
 }
@@ -369,6 +626,17 @@ async fn anthropic_messages(
     }
 
     let wants_stream = req.stream;
+    let model = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            state
+                .manager
+                .format_exposed_model(state.manager.default_model())
+        });
     let system_prompt = req
         .system
         .as_ref()
@@ -479,7 +747,7 @@ async fn anthropic_messages(
         .collect();
 
     let chat_req = ChatRequest {
-        model: req.model,
+        model,
         system_prompt,
         tools,
         messages,
@@ -556,6 +824,12 @@ pub(crate) fn vat_response_headers(resp: &ChatResponse) -> HeaderMap {
     }
     if let Ok(v) = HeaderValue::from_str(&resp.session_id) {
         headers.insert("x-vat-session-id", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&resp.profile_id) {
+        headers.insert("x-vat-profile-id", v);
+    }
+    if let Ok(v) = HeaderValue::from_str(resp.guest_kind.as_str()) {
+        headers.insert("x-vat-guest-kind", v);
     }
     headers
 }
@@ -734,6 +1008,17 @@ fn extract_anthropic_text(v: &Value) -> String {
     }
 }
 
+fn config_db_error_response(err: ConfigDbError) -> Response {
+    let (status, error_type) = match &err {
+        ConfigDbError::InvalidInput(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+        ConfigDbError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
+        ConfigDbError::Sqlite(_) | ConfigDbError::Io(_) => {
+            (StatusCode::INTERNAL_SERVER_ERROR, "api_error")
+        }
+    };
+    anthropic_error_response(status, error_type, err.to_string())
+}
+
 fn runtime_error_response(err: RuntimeError) -> Response {
     let (status, error_type) = match &err {
         RuntimeError::InvalidRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
@@ -743,9 +1028,16 @@ fn runtime_error_response(err: RuntimeError) -> Response {
         RuntimeError::InvalidState(_, _) => (StatusCode::CONFLICT, "invalid_request_error"),
         RuntimeError::TurnTimeout(_) => (StatusCode::GATEWAY_TIMEOUT, "timeout_error"),
         RuntimeError::CapacityExceeded(_) => (StatusCode::SERVICE_UNAVAILABLE, "overloaded_error"),
-        RuntimeError::GuestExited { .. } | RuntimeError::Oracle(_) | RuntimeError::Io(_) => {
-            (StatusCode::INTERNAL_SERVER_ERROR, "api_error")
+        RuntimeError::ConfigDb(ConfigDbError::InvalidInput(_)) => {
+            (StatusCode::BAD_REQUEST, "invalid_request_error")
         }
+        RuntimeError::ConfigDb(ConfigDbError::NotFound(_)) => {
+            (StatusCode::NOT_FOUND, "not_found_error")
+        }
+        RuntimeError::GuestExited { .. }
+        | RuntimeError::Oracle(_)
+        | RuntimeError::Io(_)
+        | RuntimeError::ConfigDb(_) => (StatusCode::INTERNAL_SERVER_ERROR, "api_error"),
     };
     anthropic_error_response(status, error_type, err.to_string())
 }
@@ -762,4 +1054,195 @@ fn anthropic_error_response(status: StatusCode, error_type: &str, message: Strin
         })),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt as _;
+    use tower::ServiceExt as _;
+    use vat_core::runtime::VatConfig;
+
+    use super::*;
+
+    async fn read_json(resp: Response) -> Value {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn profiles_auth_meta_and_models_control_plane_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "vat-api-control-plane-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut cfg = VatConfig::new(dir.clone(), PathBuf::from("vat-oracle"), "claude");
+        cfg.enable_egress_proxy = false;
+        cfg.enable_otel = false;
+        let manager = Arc::new(VatManager::new(cfg).await.unwrap());
+        let app = build_app(manager);
+
+        // Initial seeded profile shows up in /healthz and /v1/profiles
+        let health = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["profiles_count"], 1);
+        assert_eq!(health["enabled_profiles_count"], 1);
+        assert!(
+            health["db_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("default.sqlite3")
+        );
+
+        // Create a Codex profile and an Antigravity profile
+        let create_codex = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "codex-main",
+                            "label": "Codex Main",
+                            "guest_kind": "codex",
+                            "enabled": true,
+                            "is_default": false,
+                            "model_patterns": ["gpt-*", "o3*"],
+                            "exposed_models": ["gpt-6.3-astra"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_codex.status(), StatusCode::CREATED);
+        let codex_view = read_json(create_codex).await;
+        assert_eq!(codex_view["id"], "codex-main");
+        assert_eq!(codex_view["guest_kind"], "codex");
+
+        // Update profile auth in SQLite
+        let put_auth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/profiles/codex-main/auth")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "mode": "api_key",
+                            "secret": "sk-test-codex-12345678",
+                            "label": "Codex Key"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_auth.status(), StatusCode::OK);
+        let auth_body = read_json(put_auth).await;
+        assert_eq!(auth_body["configured"], true);
+        assert_eq!(auth_body["mode"], "api_key");
+
+        // /v1/models lists models from both profiles with profile_id and explicit_id
+        let models = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/models")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let data = models["data"].as_array().unwrap();
+        assert!(
+            data.iter()
+                .any(|m| m["profile_id"] == "claude" && m["guest_kind"] == "claude")
+        );
+        assert!(data.iter().any(|m| {
+            m["profile_id"] == "codex-main"
+                && m["guest_kind"] == "codex"
+                && m["explicit_id"] == "codex-main/gpt-6.3-astra-vat"
+        }));
+
+        // /v1/meta CRUD
+        let put_meta = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/v1/meta/ui.cluster_name")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"value": "macmini-lab"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_meta.status(), StatusCode::OK);
+
+        let meta_list = read_json(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/v1/meta")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(meta_list["entries"]["ui.cluster_name"], "macmini-lab");
+
+        // Delete codex-main succeeds; deleting last remaining profile fails 400
+        let del_codex = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/profiles/codex-main")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_codex.status(), StatusCode::OK);
+
+        let del_last = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/profiles/claude")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_last.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
