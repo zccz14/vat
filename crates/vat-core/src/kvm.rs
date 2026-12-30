@@ -162,6 +162,8 @@ pub enum HostControlCmd {
         cwd: String,
         env: BTreeMap<String, String>,
         persistent: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stdout_path: Option<String>,
     },
     Stdin {
         line: String,
@@ -642,6 +644,7 @@ impl KvmInstance {
         cwd: String,
         env: BTreeMap<String, String>,
         persistent: bool,
+        stdout_path: Option<String>,
     ) -> std::io::Result<()> {
         *self.guest_exit.lock().await = None;
         self.send_cmd(&HostControlCmd::Spawn {
@@ -650,6 +653,7 @@ impl KvmInstance {
             cwd,
             env,
             persistent,
+            stdout_path,
         })
         .await
     }
@@ -838,7 +842,9 @@ fn augment_guest_rootfs_env(env: &mut BTreeMap<String, String>) {
     let rootfs = Path::new("/mnt/rootfs");
     if rootfs.join("usr").exists() || rootfs.join("bin").exists() {
         let standard_linked = Path::new("/usr/local/bin/codex").exists()
-            || Path::new("/usr/local/bin/claude").exists();
+            || Path::new("/usr/local/bin/claude").exists()
+            || Path::new("/usr/local/bin/agy").exists()
+            || Path::new("/usr/local/bin/antigravity").exists();
         if !standard_linked {
             let base_path = env
                 .get("PATH")
@@ -1053,6 +1059,7 @@ pub async fn run_vm_init() -> Result<(), String> {
                 cwd,
                 env,
                 persistent,
+                stdout_path,
             } => {
                 if let Some(tx) = active_kill.take() {
                     let _ = tx.send(());
@@ -1061,6 +1068,28 @@ pub async fn run_vm_init() -> Result<(), String> {
 
                 let mut env = env;
                 augment_guest_rootfs_env(&mut env);
+
+                let stdout_stdio = if let Some(path) = stdout_path.as_deref() {
+                    let p = Path::new(path);
+                    if let Some(parent) = p.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(p)
+                    {
+                        Ok(file) => Stdio::from(file),
+                        Err(err) => {
+                            let _ = ev_tx.send(GuestControlEvent::Error {
+                                message: format!("open guest stdout `{path}` failed: {err}"),
+                            });
+                            continue;
+                        }
+                    }
+                } else {
+                    Stdio::null()
+                };
 
                 let mut c = Command::new(&prog);
                 c.args(&args)
@@ -1073,7 +1102,7 @@ pub async fn run_vm_init() -> Result<(), String> {
                     .env("ALL_PROXY", format!("http://{GUEST_EGRESS_PROXY_ADDR}"))
                     .env("NO_PROXY", "127.0.0.1,localhost")
                     .env("no_proxy", "127.0.0.1,localhost")
-                    .stdout(Stdio::null())
+                    .stdout(stdout_stdio)
                     .stderr(Stdio::piped())
                     .kill_on_drop(true);
 

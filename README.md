@@ -1,6 +1,6 @@
 # vat — 面向未魔改 Agent CLI 的「缸中之脑」隔离运行时
 
-**`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code** 与 **OpenAI Codex CLI**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
+**`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code**、**OpenAI Codex CLI** 与 **Google Antigravity CLI (`agy`)**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
 
 架构不变量与设计原则见 [`SOUL.md`](./SOUL.md)。
 
@@ -44,10 +44,11 @@
 
 ### 核心特性
 
-- **双客机原生支持（Claude Code & OpenAI Codex CLI，`--guest-kind auto|claude|codex`）**：
+- **三客机原生支持（Claude Code / OpenAI Codex CLI / Google Antigravity CLI，`--guest-kind auto|claude|codex|antigravity`）**：
   - **Claude Code（`claude`）**：工作区自动物化 `CLAUDE.md` 与 `.oracle/schemas/*.json`，自动生成 UUID v4 `--session-id`，注入 `--print --dangerously-skip-permissions --output-format stream-json --verbose`（常驻模式自动加 `--input-format stream-json`）与 `--model`，实时 tail `.claude/projects/.../*.jsonl` 提取回复、工具栅栏与精确 `TokenUsage`。
   - **OpenAI Codex CLI（`codex`）**：工作区自动物化 `AGENTS.md` 与 `.oracle/schemas/*.json`，默认切换为 `per-turn` 模式，自动以 `codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --json -m <model>` 与 `codex exec ... resume <thread_id>` 驱动；零拷贝扫描 `$CODEX_HOME/sessions/**/rollout-*.jsonl`，动态绑定真实 `thread_id` 并按 `event_msg:token_count` 增量去重统计 `input_tokens`、`cache_read_input_tokens`（映射 `cached_input_tokens`）、`output_tokens` 与 `reasoning_output_tokens`——**全程无需解码 HTTPS**。
-  - **按客机自动收紧默认出站白名单**：Claude 模式仅放行 Anthropic 域名；Codex 模式仅放行 `api.openai.com:443`、`chatgpt.com:443`、`auth.openai.com:443`、`ab.chatgpt.com:443`。
+  - **Google Antigravity CLI（`antigravity` / `agy`）**：工作区自动物化 `AGENTS.md` 与 `.oracle/schemas/*.json`，默认采用单进程常驻 `persistent` 模式（`--dangerously-skip-permissions --no-server --disable-slash-commands --input-format stream-json --output-format stream-json --model <model>`，并支持 `--driver per-turn` 与 `--conversation <id>` 恢复）；自动注入 `SSH_*` 环境变量强制走文件凭据存储、预置 `~/.gemini/antigravity-cli/settings.json` 与 `cache/onboarding.json`，将 `stream-json` 输出落盘至隔离目录供 `TranscriptCursor` 增量解析（动态绑定 `conversation_id`、增量去重 `usage` 含 `thinking_tokens` / `cache_read_tokens`，并透传 `status: "ERROR"`）。
+  - **按客机自动收紧默认出站白名单**：Claude 模式仅放行 Anthropic 域名；Codex 模式仅放行 OpenAI/ChatGPT 域名；Antigravity 模式仅放行 Google Antigravity/Gemini API 与 OAuth 域名（排除遥测域名 `play.googleapis.com`）。
 - **真 Linux KVM MicroVM 强隔离（`--isolation linux-kvm`）**：
   - 使用 `-enable-kvm -nic none` 启动 QEMU MicroVM——客机内核**没有任何外网/虚拟网卡**（仅有 `lo`），从内核与硬件层杜绝直连公网、宿主机回环或内网绕过（直接 `ENETUNREACH`）。
   - **VirtIO-vsock（`AF_VSOCK`）**：仅在宿主机 CID `2` 与每台 VM 唯一 `guest_cid` 之间建立三条鉴权通道，分别承载控制面、出站代理隧道与阻塞式 `vat-oracle` RPC。
@@ -57,6 +58,7 @@
   - 支持在 Observatory 控制台或 `PUT /v1/auth` 中在线配置（宿主机 `0600` 落盘，GET 永不回显明文），也兼容环境变量：
     - Claude：`CLAUDE_CODE_OAUTH_TOKEN` / `ANTHROPIC_API_KEY` / `~/.claude/.credentials.json`（自动预置 `.claude.json` & `.claude/settings.json`，剥离客机副本 `refreshToken`）。
     - Codex：`OPENAI_API_KEY` / `CODEX_API_KEY` / `~/.codex/auth.json`（自动预置 `$CODEX_HOME/config.toml` 并固定 `cli_auth_credentials_store = "file"`、`approval_policy = "never"`、`sandbox_mode = "danger-full-access"`，剥离客机副本 `tokens.refresh_token` 防并发刷新竞争）。
+    - Antigravity：`GEMINI_API_KEY`（自动在 `settings.json` 写入 `"modelProvider": "gemini"`）、`ANTIGRAVITY_OAUTH_TOKEN` 或 `~/.gemini/antigravity-cli/antigravity-oauth-token`（支持 `antigravity-oauth-token-unified` 打包 JSON，自动注入 `SSH_*` 避免无 D-Bus 环境的 Keyring 失败）。
 - **专用上游 HTTP/HTTPS Proxy 出口（`--upstream-proxy`）**：
   - 支持 `http://[user:pass@]host:port` 与 `https://[user:pass@]host:port`（`VAT_UPSTREAM_PROXY`），纯 Rust `rustls` 建立到上游代理的加密隧道，**零 TLS MITM**，**严格 Fail-Closed 绝不回退直连**。
 - **原生 OpenTelemetry（OTLP/HTTP JSON）Token 与成本账本（零 MITM）**：
@@ -96,6 +98,11 @@ cargo build --workspace --release --locked
 ./scripts/build-codex-rootfs.sh \
   --codex-bin "$(command -v codex)" \
   --output /var/lib/vat/codex-rootfs.ext4
+
+# 2C) 或构建只读 Antigravity ext4 rootfs（免 root；自动打包 agy 及其 glibc 依赖与系统根 CA）
+./scripts/build-antigravity-rootfs.sh \
+  --agy-bin "$(command -v agy)" \
+  --output /var/lib/vat/antigravity-rootfs.ext4
 ```
 
 ### 3. 配置客机账户凭据（任选其一）
@@ -207,7 +214,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 | `--listen <host:port>` | `127.0.0.1:8787` | 网关监听地址 |
 | `--api-key <key>` | `$VAT_API_KEY` | 网关访问密钥（启用后校验 `x-api-key` / `Bearer`） |
 | `--data-dir <path>` | `$TMPDIR/vat-runtime` | 各 Vat 工作区、凭据库、virtiofs 共享目录与快照根路径 |
-| `--guest-kind <kind>` | `auto` | 客机 CLI 家族：`auto` \| `claude` \| `codex`（`codex` 自动默认 `codex` 命令、`per-turn` 模式与 OpenAI 白名单） |
+| `--guest-kind <kind>` | `auto` | 客机 CLI 家族：`auto` \| `claude` \| `codex` \| `antigravity`（按客机自动默认二进制名、驱动模式与出站白名单） |
 | `--guest-cmd <prog>` | 按 `guest-kind` 推导 | 客机内运行的未魔改 Agent CLI 命令（`claude` / `codex` 或自定义路径） |
 | `--guest-arg <arg>` | 无 | 可重复传入，追加给客机 CLI 的额外启动参数 |
 | `--isolation <mode>` | `auto` | 隔离模式：`auto` \| `linux-kvm` \| `linux-userns` \| `process` |

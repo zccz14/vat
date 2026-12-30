@@ -135,6 +135,7 @@ pub(crate) async fn openai_responses(
 fn default_responses_model(guest_kind: GuestKind) -> &'static str {
     match guest_kind {
         GuestKind::Codex => "gpt-6.3-astra",
+        GuestKind::Antigravity => "gemini-3.1-pro-preview",
         GuestKind::Auto | GuestKind::Claude => "claude-sonnet-4-6",
     }
 }

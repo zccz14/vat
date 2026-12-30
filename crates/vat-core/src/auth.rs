@@ -312,6 +312,16 @@ impl ClaudeAuthStore {
                     _ => Vec::new(),
                 },
             },
+            GuestKind::Antigravity => match (stored.mode, stored.secret) {
+                (AuthMode::ApiKey, Some(key)) if !key.is_empty() => {
+                    vec![("GEMINI_API_KEY".to_string(), key)]
+                }
+                (AuthMode::OAuthToken | AuthMode::CredentialsJson, Some(_)) => Vec::new(),
+                _ => match read_env_credential_for(GuestKind::Antigravity) {
+                    Some((AuthMode::ApiKey, key)) => vec![("GEMINI_API_KEY".to_string(), key)],
+                    _ => Vec::new(),
+                },
+            },
             GuestKind::Auto | GuestKind::Claude => match (stored.mode, stored.secret) {
                 (AuthMode::OAuthToken, Some(tok)) if !tok.is_empty() => {
                     vec![("CLAUDE_CODE_OAUTH_TOKEN".to_string(), tok)]
@@ -347,6 +357,7 @@ impl ClaudeAuthStore {
     ) -> std::io::Result<()> {
         match guest_kind {
             GuestKind::Codex => self.seed_codex_home(home_dir),
+            GuestKind::Antigravity => self.seed_antigravity_home(home_dir),
             GuestKind::Auto | GuestKind::Claude => self.seed_claude_home(home_dir, guest_workspace),
         }
     }
@@ -438,6 +449,84 @@ check_for_update_on_startup = false\n";
         Ok(())
     }
 
+    fn seed_antigravity_home(&self, home_dir: &Path) -> std::io::Result<()> {
+        let agy_dir = home_dir.join(".gemini").join("antigravity-cli");
+        let cache_dir = agy_dir.join("cache");
+        std::fs::create_dir_all(&cache_dir)?;
+        std::fs::create_dir_all(agy_dir.join("conversations"))?;
+        std::fs::create_dir_all(agy_dir.join("transcripts"))?;
+
+        let onboarding_path = cache_dir.join("onboarding.json");
+        if !onboarding_path.exists() {
+            let onboarding = json!({
+                "consumerOnboardingComplete": true,
+                "enterpriseOnboardingComplete": true,
+                "onboardingComplete": true,
+            });
+            let onboarding_str =
+                serde_json::to_string_pretty(&onboarding).map_err(std::io::Error::other)?;
+            std::fs::write(&onboarding_path, onboarding_str)?;
+        }
+
+        let stored = self.state.read().map(|g| g.clone()).unwrap_or_default();
+        let env_cred = if stored.mode == AuthMode::None {
+            read_env_credential_for(GuestKind::Antigravity)
+        } else {
+            None
+        };
+        let uses_api_key =
+            stored.mode == AuthMode::ApiKey || matches!(env_cred, Some((AuthMode::ApiKey, _)));
+
+        let settings_path = agy_dir.join("settings.json");
+        if !settings_path.exists() {
+            let mut settings = serde_json::Map::new();
+            settings.insert(
+                "toolPermission".to_string(),
+                Value::String("always-proceed".to_string()),
+            );
+            settings.insert("enableTerminalSandbox".to_string(), Value::Bool(false));
+            settings.insert("notifications".to_string(), Value::Bool(false));
+            settings.insert("showTips".to_string(), Value::Bool(false));
+            settings.insert("showFeedbackSurvey".to_string(), Value::Bool(false));
+            if uses_api_key {
+                settings.insert(
+                    "modelProvider".to_string(),
+                    Value::String("gemini".to_string()),
+                );
+            }
+            let settings_str = serde_json::to_string_pretty(&Value::Object(settings))
+                .map_err(std::io::Error::other)?;
+            std::fs::write(&settings_path, settings_str)?;
+        }
+
+        if stored.mode == AuthMode::CredentialsJson
+            && let Some(raw_json) = stored.secret.as_deref()
+            && !raw_json.is_empty()
+        {
+            seed_antigravity_credentials_json(&agy_dir, raw_json)?;
+        } else if let Some(tok) = match (stored.mode, stored.secret.as_deref()) {
+            (AuthMode::OAuthToken, Some(t)) if !t.is_empty() => Some(t.to_string()),
+            _ => match env_cred {
+                Some((AuthMode::OAuthToken, t)) => Some(t),
+                _ => None,
+            },
+        } {
+            let token_payload = json!({
+                "token": {
+                    "access_token": tok,
+                    "token_type": "Bearer",
+                    "expiry": "2099-01-01T00:00:00Z",
+                },
+                "auth_method": "consumer",
+            });
+            let encoded =
+                serde_json::to_string_pretty(&token_payload).map_err(std::io::Error::other)?;
+            write_secret_file(&agy_dir.join("antigravity-oauth-token"), &encoded)?;
+        }
+
+        Ok(())
+    }
+
     fn write_persisted(&self, data: &PersistedAuth) -> std::io::Result<()> {
         if let Some(parent) = self.store_path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -477,6 +566,36 @@ pub fn configure_codex_otel(
     std::fs::write(&config_path, existing)
 }
 
+fn seed_antigravity_credentials_json(agy_dir: &Path, raw_json: &str) -> std::io::Result<()> {
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw_json)
+        && let Some(unified) = parsed.get("antigravity-oauth-token-unified")
+    {
+        let unified_str = json_value_to_file_text(unified)?;
+        write_secret_file(
+            &agy_dir.join("antigravity-oauth-token-unified"),
+            &unified_str,
+        )?;
+        if let Some(session) = parsed.get("antigravity-oauth-token-unified-session") {
+            let session_str = json_value_to_file_text(session)?;
+            write_secret_file(
+                &agy_dir.join("antigravity-oauth-token-unified-session"),
+                &session_str,
+            )?;
+        }
+        return Ok(());
+    }
+    // Google OAuth refresh tokens are reusable (non-rotating) and required by
+    // `agy` to refresh expired access tokens, so preserve the payload intact.
+    write_secret_file(&agy_dir.join("antigravity-oauth-token"), raw_json)
+}
+
+fn json_value_to_file_text(val: &Value) -> std::io::Result<String> {
+    match val {
+        Value::String(s) => Ok(s.clone()),
+        other => serde_json::to_string_pretty(other).map_err(std::io::Error::other),
+    }
+}
+
 fn read_env_credential_for(guest_kind: GuestKind) -> Option<(AuthMode, String)> {
     match guest_kind {
         GuestKind::Codex => {
@@ -485,6 +604,23 @@ fn read_env_credential_for(guest_kind: GuestKind) -> Option<(AuthMode, String)> 
                     let trimmed = key.trim();
                     if !trimmed.is_empty() {
                         return Some((AuthMode::ApiKey, trimmed.to_string()));
+                    }
+                }
+            }
+            None
+        }
+        GuestKind::Antigravity => {
+            if let Ok(key) = std::env::var("GEMINI_API_KEY") {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() {
+                    return Some((AuthMode::ApiKey, trimmed.to_string()));
+                }
+            }
+            for var in ["ANTIGRAVITY_OAUTH_TOKEN", "AGY_OAUTH_TOKEN"] {
+                if let Ok(tok) = std::env::var(var) {
+                    let trimmed = tok.trim();
+                    if !trimmed.is_empty() {
+                        return Some((AuthMode::OAuthToken, trimmed.to_string()));
                     }
                 }
             }
@@ -572,6 +708,12 @@ fn mask_secret(mode: AuthMode, secret: &str) -> String {
             }
             if let Some(auth_mode) = v.get("auth_mode").and_then(Value::as_str) {
                 return format!("auth.json ({auth_mode})");
+            }
+            if v.get("antigravity-oauth-token-unified").is_some() {
+                return "antigravity-oauth-token (unified)".to_string();
+            }
+            if let Some(method) = v.get("auth_method").and_then(Value::as_str) {
+                return format!("antigravity-oauth-token ({method})");
             }
         }
         return "credentials.json (configured)".to_string();
@@ -766,6 +908,92 @@ mod tests {
             "CODEX_API_KEY".to_string(),
             "sk-proj-testkey9999".to_string()
         )));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn antigravity_auth_seeds_settings_tokens_and_gemini_api_key_provider() {
+        let dir = temp_dir("antigravity-auth");
+        let store = ClaudeAuthStore::open(&dir).unwrap();
+
+        let payload = json!({
+            "token": {
+                "access_token": "ya29.test_access",
+                "token_type": "Bearer",
+                "refresh_token": "1//durable_refresh",
+                "expiry": "2099-01-01T00:00:00Z"
+            },
+            "auth_method": "consumer"
+        });
+        let st = store
+            .update_for(
+                GuestKind::Antigravity,
+                AuthUpdate {
+                    mode: AuthMode::CredentialsJson,
+                    secret: Some(payload.to_string()),
+                    label: Some("google-pro".to_string()),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            st.masked_preview.as_deref(),
+            Some("antigravity-oauth-token (consumer)")
+        );
+
+        let oauth_home = dir.join("agy-oauth-home");
+        store
+            .seed_vat_home_for(GuestKind::Antigravity, &oauth_home, Path::new("/home/user"))
+            .unwrap();
+        let settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(oauth_home.join(".gemini/antigravity-cli/settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["toolPermission"], "always-proceed");
+        assert!(settings.get("modelProvider").is_none());
+
+        let seeded_tok: Value = serde_json::from_str(
+            &std::fs::read_to_string(
+                oauth_home.join(".gemini/antigravity-cli/antigravity-oauth-token"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(seeded_tok["token"]["refresh_token"], "1//durable_refresh");
+        assert!(
+            oauth_home
+                .join(".gemini/antigravity-cli/cache/onboarding.json")
+                .exists()
+        );
+
+        store
+            .update_for(
+                GuestKind::Antigravity,
+                AuthUpdate {
+                    mode: AuthMode::ApiKey,
+                    secret: Some("AIzaSyTestKey123456".to_string()),
+                    label: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.env_overrides_for(GuestKind::Antigravity),
+            vec![(
+                "GEMINI_API_KEY".to_string(),
+                "AIzaSyTestKey123456".to_string()
+            )]
+        );
+        let api_home = dir.join("agy-api-home");
+        store
+            .seed_vat_home_for(GuestKind::Antigravity, &api_home, Path::new("/home/user"))
+            .unwrap();
+        let api_settings: Value = serde_json::from_str(
+            &std::fs::read_to_string(api_home.join(".gemini/antigravity-cli/settings.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(api_settings["modelProvider"], "gemini");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

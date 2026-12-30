@@ -74,12 +74,15 @@ pub enum TranscriptEvent {
     /// giving the host an exact barrier count hint for parallel tool calls.
     OracleCallsDeclared { count: usize, usage: TokenUsage },
     /// Assistant produced a completed response turn (`stop_reason` end_turn/stop/max_tokens,
-    /// Claude `result`, or Codex `task_complete`/`turn.completed`).
+    /// Claude `result`, Codex `task_complete`/`turn.completed`, or Antigravity `result`).
     AssistantFinal { text: String, usage: TokenUsage },
+    /// Guest reported an explicit turn failure in its structured event stream
+    /// (e.g. Antigravity `result.status == "ERROR"`).
+    GuestError { message: String },
 }
 
-/// Incremental byte-offset cursor over a local `.jsonl` session file for either
-/// Claude Code or Codex CLI.
+/// Incremental byte-offset cursor over a local `.jsonl` session file for
+/// Claude Code, Codex CLI, or Antigravity CLI.
 #[derive(Debug, Clone)]
 pub struct TranscriptCursor {
     path: PathBuf,
@@ -90,8 +93,10 @@ pub struct TranscriptCursor {
     offset: u64,
     pending_line: String,
     last_assistant_text: Option<String>,
+    antigravity_text_buf: String,
     turn_usage: TokenUsage,
     codex_cumulative_usage: TokenUsage,
+    antigravity_cumulative_usage: TokenUsage,
 }
 
 impl TranscriptCursor {
@@ -114,8 +119,10 @@ impl TranscriptCursor {
             offset: 0,
             pending_line: String::new(),
             last_assistant_text: None,
+            antigravity_text_buf: String::new(),
             turn_usage: TokenUsage::default(),
             codex_cumulative_usage: TokenUsage::default(),
+            antigravity_cumulative_usage: TokenUsage::default(),
         }
     }
 
@@ -133,12 +140,16 @@ impl TranscriptCursor {
                 self.path = found;
             }
         }
-        if self.guest_kind == GuestKind::Codex
+        if matches!(self.guest_kind, GuestKind::Codex | GuestKind::Antigravity)
             && let Ok(content) = std::fs::read_to_string(&self.path)
         {
             for line in content.lines() {
                 if let Ok(val) = serde_json::from_str::<Value>(line) {
-                    self.inspect_codex_baseline(&val);
+                    match self.guest_kind {
+                        GuestKind::Codex => self.inspect_codex_baseline(&val),
+                        GuestKind::Antigravity => self.inspect_antigravity_baseline(&val),
+                        _ => {}
+                    }
                 }
             }
         }
@@ -147,6 +158,7 @@ impl TranscriptCursor {
         }
         self.pending_line.clear();
         self.last_assistant_text = None;
+        self.antigravity_text_buf.clear();
         self.turn_usage = TokenUsage::default();
     }
 
@@ -205,6 +217,7 @@ impl TranscriptCursor {
             }
             if let Some(ev) = match self.guest_kind {
                 GuestKind::Codex => self.parse_codex_record(&line),
+                GuestKind::Antigravity => self.parse_antigravity_record(&line),
                 GuestKind::Auto | GuestKind::Claude => self.parse_claude_record(&line),
             } {
                 events.push(ev);
@@ -235,6 +248,129 @@ impl TranscriptCursor {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn inspect_antigravity_baseline(&mut self, value: &Value) {
+        let ev = value.get("event").and_then(Value::as_str).unwrap_or("");
+        match ev {
+            "init" => {
+                if let Some(id) = value
+                    .get("conversation_id")
+                    .or_else(|| value.get("init").and_then(|i| i.get("conversation_id")))
+                    .and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+            }
+            "result" => {
+                let res = value.get("result").unwrap_or(value);
+                if let Some(id) = res
+                    .get("conversation_id")
+                    .or_else(|| value.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                if let Some(total) = extract_usage(res.get("usage")) {
+                    self.antigravity_cumulative_usage = total;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn parse_antigravity_record(&mut self, line: &str) -> Option<TranscriptEvent> {
+        let value: Value = serde_json::from_str(line).ok()?;
+        let ev = value.get("event").and_then(Value::as_str).unwrap_or("");
+        match ev {
+            "init" => {
+                if let Some(id) = value
+                    .get("conversation_id")
+                    .or_else(|| value.get("init").and_then(|i| i.get("conversation_id")))
+                    .and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                None
+            }
+            "step_update" => {
+                let step = value.get("step_update")?;
+                if self.discovered_session_id.is_none()
+                    && let Some(id) = step
+                        .get("conversation_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                let step_type = step.get("step_type").and_then(Value::as_str).unwrap_or("");
+                let state = step.get("state").and_then(Value::as_str).unwrap_or("");
+                match step_type {
+                    "agent_response" => {
+                        if let Some(delta) = step.get("text_delta").and_then(Value::as_str)
+                            && !delta.is_empty()
+                        {
+                            self.antigravity_text_buf.push_str(delta);
+                        }
+                        None
+                    }
+                    "tool" if state == "ACTIVE" => {
+                        if antigravity_step_invokes_oracle(step) {
+                            let usage = std::mem::take(&mut self.turn_usage);
+                            return Some(TranscriptEvent::OracleCallsDeclared { count: 1, usage });
+                        }
+                        None
+                    }
+                    _ => None,
+                }
+            }
+            "result" => {
+                let res = value.get("result").unwrap_or(&value);
+                if let Some(id) = res
+                    .get("conversation_id")
+                    .or_else(|| value.get("conversation_id"))
+                    .and_then(Value::as_str)
+                    && !id.is_empty()
+                {
+                    self.discovered_session_id = Some(id.to_string());
+                }
+                if let Some(total) = extract_usage(res.get("usage")) {
+                    let delta = total.saturating_sub(&self.antigravity_cumulative_usage);
+                    if !delta.is_empty() {
+                        self.turn_usage.add_assign(&delta);
+                    }
+                    self.antigravity_cumulative_usage = total;
+                }
+                let usage = std::mem::take(&mut self.turn_usage);
+                let streamed_text = std::mem::take(&mut self.antigravity_text_buf);
+
+                let status = res
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("SUCCESS");
+                if status.eq_ignore_ascii_case("ERROR") {
+                    let message = res
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("antigravity returned status ERROR")
+                        .to_string();
+                    return Some(TranscriptEvent::GuestError { message });
+                }
+
+                let text = res
+                    .get("response")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or(streamed_text);
+                Some(TranscriptEvent::AssistantFinal { text, usage })
+            }
+            _ => None,
         }
     }
 
@@ -468,6 +604,22 @@ fn codex_payload_invokes_oracle(payload: &Value) -> bool {
     false
 }
 
+fn antigravity_step_invokes_oracle(step: &Value) -> bool {
+    if step
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .is_some_and(|n| n.contains("vat-oracle"))
+    {
+        return true;
+    }
+    if let Some(info) = step.get("tool_info")
+        && info.to_string().contains("vat-oracle")
+    {
+        return true;
+    }
+    false
+}
+
 fn extract_usage(val: Option<&Value>) -> Option<TokenUsage> {
     let obj = val?.as_object()?;
     let usage = TokenUsage {
@@ -484,10 +636,12 @@ fn extract_usage(val: Option<&Value>) -> Option<TokenUsage> {
         cache_read_input_tokens: obj
             .get("cache_read_input_tokens")
             .or_else(|| obj.get("cached_input_tokens"))
+            .or_else(|| obj.get("cache_read_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
         reasoning_output_tokens: obj
             .get("reasoning_output_tokens")
+            .or_else(|| obj.get("thinking_tokens"))
             .and_then(Value::as_u64)
             .unwrap_or(0),
     };
@@ -579,6 +733,15 @@ pub fn materialize_session_for_guest(
     match guest_kind {
         GuestKind::Codex => {
             materialize_codex_rollout_jsonl(path, session_id, workspace_dir, history)
+        }
+        GuestKind::Antigravity => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            if !path.exists() {
+                std::fs::write(path, "")?;
+            }
+            Ok(())
         }
         GuestKind::Auto | GuestKind::Claude => {
             materialize_session_jsonl(path, session_id, workspace_dir, history)
@@ -1090,5 +1253,157 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn antigravity_cursor_tracks_conversation_id_cumulative_usage_oracle_and_errors() {
+        let dir = std::env::temp_dir().join(format!("vat-agy-cursor-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("sess.jsonl");
+
+        let mut cursor = TranscriptCursor::new_for_guest(
+            file_path.clone(),
+            GuestKind::Antigravity,
+            None,
+            Some("placeholder".to_string()),
+        );
+        assert!(cursor.poll_events().unwrap().is_empty());
+
+        let mut f = std::fs::File::create(&file_path).unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "init",
+                "conversation_id": "conv-agy-001",
+                "init": { "cwd": "/home/user", "permission_mode": "always-proceed" }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-agy-001",
+                    "step_index": 1,
+                    "state": "ACTIVE",
+                    "step_type": "tool",
+                    "tool_name": "run_command",
+                    "tool_info": { "command": "vat-oracle --tool weather --args '{}'" }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-agy-001",
+                    "step_index": 2,
+                    "state": "ACTIVE",
+                    "step_type": "agent_response",
+                    "text_delta": "Sunny "
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-agy-001",
+                    "status": "SUCCESS",
+                    "response": "Sunny 24C.",
+                    "num_turns": 1,
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 40,
+                        "thinking_tokens": 15,
+                        "cache_read_tokens": 200,
+                        "total_tokens": 555
+                    }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-agy-001",
+                    "status": "SUCCESS",
+                    "response": "Second turn.",
+                    "num_turns": 2,
+                    "usage": {
+                        "input_tokens": 800,
+                        "output_tokens": 70,
+                        "thinking_tokens": 25,
+                        "cache_read_tokens": 450,
+                        "total_tokens": 895
+                    }
+                }
+            })
+        )
+        .unwrap();
+        writeln!(
+            f,
+            "{}",
+            json!({
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-agy-001",
+                    "status": "ERROR",
+                    "response": "",
+                    "error": "API key not valid"
+                }
+            })
+        )
+        .unwrap();
+        f.flush().unwrap();
+
+        let events = cursor.poll_events().unwrap();
+        assert_eq!(cursor.discovered_session_id(), Some("conv-agy-001"));
+        assert_eq!(
+            events,
+            vec![
+                TranscriptEvent::OracleCallsDeclared {
+                    count: 1,
+                    usage: TokenUsage::default(),
+                },
+                TranscriptEvent::AssistantFinal {
+                    text: "Sunny 24C.".to_string(),
+                    usage: TokenUsage {
+                        input_tokens: 500,
+                        output_tokens: 40,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 200,
+                        reasoning_output_tokens: 15,
+                    },
+                },
+                TranscriptEvent::AssistantFinal {
+                    text: "Second turn.".to_string(),
+                    usage: TokenUsage {
+                        input_tokens: 300,
+                        output_tokens: 30,
+                        cache_creation_input_tokens: 0,
+                        cache_read_input_tokens: 250,
+                        reasoning_output_tokens: 10,
+                    },
+                },
+                TranscriptEvent::GuestError {
+                    message: "API key not valid".to_string(),
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

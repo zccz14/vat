@@ -1021,8 +1021,16 @@ impl VatManager {
             .insert(vat_id.clone(), Arc::clone(&vat_arc));
 
         let mut locked = vat_arc.lock().await;
-        let prompt = format_delta_prompt(delta_slice);
-        self.dispatch_prompt(&mut locked, &req.model, &prompt, has_prior_history)
+        let (prompt, should_resume) =
+            if self.effective_guest_kind == GuestKind::Antigravity && has_prior_history {
+                (
+                    format_antigravity_cold_replay_prompt(prior_history, delta_slice),
+                    false,
+                )
+            } else {
+                (format_delta_prompt(delta_slice), has_prior_history)
+            };
+        self.dispatch_prompt(&mut locked, &req.model, &prompt, should_resume)
             .await?;
 
         let outcome = self.await_turn_outcome(&mut locked).await?;
@@ -1144,12 +1152,16 @@ impl VatManager {
             return self.dispatch_prompt_kvm(vat, model, prompt, resume).await;
         }
 
+        let capture_stdout = self.effective_guest_kind == GuestKind::Antigravity
+            && is_antigravity_cli(&self.config.guest_program);
+
         match self.effective_driver_mode {
             DriverMode::Persistent => {
                 if vat.persistent.is_none() {
+                    let stdout_stdio = open_guest_stdout_stdio(capture_stdout, &vat.session_file)?;
                     let mut cmd = self.build_guest_command(vat, model, resume, None);
                     cmd.stdin(Stdio::piped())
-                        .stdout(Stdio::null())
+                        .stdout(stdout_stdio)
                         .stderr(Stdio::piped());
                     let mut child = cmd.spawn()?;
                     let stdin = child.stdin.take().ok_or_else(|| {
@@ -1164,14 +1176,7 @@ impl VatManager {
                 }
 
                 let persistent = vat.persistent.as_mut().expect("persistent guest spawned");
-                let line = json!({
-                    "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": prompt,
-                    }
-                })
-                .to_string();
+                let line = format_persistent_user_line(self.effective_guest_kind, prompt);
                 persistent.stdin.write_all(line.as_bytes()).await?;
                 persistent.stdin.write_all(b"\n").await?;
                 persistent.stdin.flush().await?;
@@ -1182,9 +1187,10 @@ impl VatManager {
                 if let Some(mut prev) = vat.per_turn.take() {
                     let _ = prev.child.kill().await;
                 }
+                let stdout_stdio = open_guest_stdout_stdio(capture_stdout, &vat.session_file)?;
                 let mut cmd = self.build_guest_command(vat, model, resume, Some(prompt));
                 cmd.stdin(Stdio::null())
-                    .stdout(Stdio::null())
+                    .stdout(stdout_stdio)
                     .stderr(Stdio::piped());
                 let mut child = cmd.spawn()?;
                 let stderr_buf = spawn_stderr_collector(child.stderr.take());
@@ -1201,8 +1207,9 @@ impl VatManager {
         prompt: &str,
         resume: bool,
     ) -> Result<(), RuntimeError> {
-        let is_real_cli =
-            is_claude_cli(&self.config.guest_program) || is_codex_cli(&self.config.guest_program);
+        let is_real_cli = is_claude_cli(&self.config.guest_program)
+            || is_codex_cli(&self.config.guest_program)
+            || is_antigravity_cli(&self.config.guest_program);
         let mut guest_env = BTreeMap::new();
         guest_env.insert(
             "HOME".to_string(),
@@ -1266,11 +1273,20 @@ impl VatManager {
         if is_codex_cli(&self.config.guest_program) {
             guest_env.insert("CODEX_DISABLE_UPDATE_CHECK".to_string(), "1".to_string());
         }
+        if is_antigravity_cli(&self.config.guest_program) {
+            guest_env.insert(
+                "SSH_CONNECTION".to_string(),
+                "127.0.0.1 1 127.0.0.1 22".to_string(),
+            );
+            guest_env.insert("SSH_CLIENT".to_string(), "127.0.0.1 1 22".to_string());
+            guest_env.insert("SSH_TTY".to_string(), "/dev/pts/0".to_string());
+            guest_env.insert("DO_NOT_TRACK".to_string(), "1".to_string());
+        }
         if let Some(ep) = self.guest_otel_endpoint() {
             if !is_real_cli {
                 guest_env.insert("VAT_OTEL_ENDPOINT".to_string(), ep.clone());
             }
-            if self.effective_guest_kind != GuestKind::Codex {
+            if self.effective_guest_kind == GuestKind::Claude {
                 guest_env.insert("CLAUDE_CODE_ENABLE_TELEMETRY".to_string(), "1".to_string());
                 guest_env.insert("OTEL_METRICS_EXPORTER".to_string(), "otlp".to_string());
                 guest_env.insert("OTEL_LOGS_EXPORTER".to_string(), "otlp".to_string());
@@ -1313,6 +1329,13 @@ impl VatManager {
         };
 
         let cwd = vat.guest_workspace_dir.to_string_lossy().into_owned();
+        let stdout_path = if self.effective_guest_kind == GuestKind::Antigravity
+            && is_antigravity_cli(&self.config.guest_program)
+        {
+            Some(vat.guest_session_file.to_string_lossy().into_owned())
+        } else {
+            None
+        };
         let kvm = vat.kvm.as_mut().expect("kvm instance present");
 
         match self.effective_driver_mode {
@@ -1324,18 +1347,12 @@ impl VatManager {
                         cwd,
                         guest_env,
                         true,
+                        stdout_path,
                     )
                     .await?;
                     vat.kvm_persistent_started = true;
                 }
-                let line = json!({
-                    "type": "user",
-                    "message": {
-                        "role": "user",
-                        "content": prompt,
-                    }
-                })
-                .to_string();
+                let line = format_persistent_user_line(self.effective_guest_kind, prompt);
                 kvm.write_stdin_line(line).await?;
                 Ok(())
             }
@@ -1346,6 +1363,7 @@ impl VatManager {
                     cwd,
                     guest_env,
                     false,
+                    stdout_path,
                 )
                 .await?;
                 Ok(())
@@ -1399,8 +1417,9 @@ impl VatManager {
             oracle_bin_dir.display()
         );
 
-        let is_real_cli =
-            is_claude_cli(&self.config.guest_program) || is_codex_cli(&self.config.guest_program);
+        let is_real_cli = is_claude_cli(&self.config.guest_program)
+            || is_codex_cli(&self.config.guest_program)
+            || is_antigravity_cli(&self.config.guest_program);
         cmd.env_clear()
             .current_dir(&vat.workspace_dir)
             .env("HOME", &vat.home_dir)
@@ -1441,11 +1460,17 @@ impl VatManager {
         if is_codex_cli(&self.config.guest_program) {
             cmd.env("CODEX_DISABLE_UPDATE_CHECK", "1");
         }
+        if is_antigravity_cli(&self.config.guest_program) {
+            cmd.env("SSH_CONNECTION", "127.0.0.1 1 127.0.0.1 22")
+                .env("SSH_CLIENT", "127.0.0.1 1 22")
+                .env("SSH_TTY", "/dev/pts/0")
+                .env("DO_NOT_TRACK", "1");
+        }
         if let Some(ep) = self.guest_otel_endpoint() {
             if !is_real_cli {
                 cmd.env("VAT_OTEL_ENDPOINT", &ep);
             }
-            if self.effective_guest_kind != GuestKind::Codex {
+            if self.effective_guest_kind == GuestKind::Claude {
                 cmd.env("CLAUDE_CODE_ENABLE_TELEMETRY", "1")
                     .env("OTEL_METRICS_EXPORTER", "otlp")
                     .env("OTEL_LOGS_EXPORTER", "otlp")
@@ -1492,6 +1517,13 @@ impl VatManager {
                             return Ok(TurnOutcome::AssistantFinal { text, usage });
                         }
                     }
+                    TranscriptEvent::GuestError { message } => {
+                        vat.oracle.fail_all_pending(&message).await;
+                        return Err(RuntimeError::GuestExited {
+                            status: "error".to_string(),
+                            stderr: message,
+                        });
+                    }
                 }
             }
 
@@ -1514,9 +1546,23 @@ impl VatManager {
                 let final_polled = vat.cursor.poll_events()?;
                 sync_discovered_session(vat);
                 for ev in final_polled {
-                    if let TranscriptEvent::AssistantFinal { text, mut usage } = ev {
-                        usage.add_assign(&oracle_usage);
-                        return Ok(TurnOutcome::AssistantFinal { text, usage });
+                    match ev {
+                        TranscriptEvent::AssistantFinal { text, mut usage } => {
+                            usage.add_assign(&oracle_usage);
+                            return Ok(TurnOutcome::AssistantFinal { text, usage });
+                        }
+                        TranscriptEvent::GuestError { message } => {
+                            vat.oracle.fail_all_pending(&message).await;
+                            return Err(RuntimeError::GuestExited {
+                                status: exit_status,
+                                stderr: if stderr.trim().is_empty() {
+                                    message
+                                } else {
+                                    format!("{message}\n{stderr}")
+                                },
+                            });
+                        }
+                        TranscriptEvent::OracleCallsDeclared { .. } => {}
                     }
                 }
                 if vat.oracle.has_incoming().await {
@@ -1687,6 +1733,68 @@ fn format_delta_prompt(delta: &[Message]) -> String {
         .join("\n\n")
 }
 
+fn format_antigravity_cold_replay_prompt(prior: &[Message], delta: &[Message]) -> String {
+    let mut out = String::from("Conversation history:\n");
+    for msg in prior {
+        match msg.role {
+            Role::System => continue,
+            Role::User => out.push_str(&format!("User: {}\n", msg.content)),
+            Role::Assistant => {
+                if !msg.content.is_empty() {
+                    out.push_str(&format!("Assistant: {}\n", msg.content));
+                }
+                for tc in &msg.tool_calls {
+                    out.push_str(&format!(
+                        "Assistant tool_call {}({}): {}\n",
+                        tc.name, tc.id, tc.arguments
+                    ));
+                }
+            }
+            Role::Tool => {
+                let id = msg.tool_call_id.as_deref().unwrap_or("");
+                out.push_str(&format!("Tool result ({id}): {}\n", msg.content));
+            }
+        }
+    }
+    out.push_str("\nCurrent user message:\n");
+    out.push_str(&format_delta_prompt(delta));
+    out
+}
+
+fn format_persistent_user_line(guest_kind: GuestKind, prompt: &str) -> String {
+    match guest_kind {
+        GuestKind::Antigravity => json!({
+            "event": "user",
+            "message": {
+                "content": prompt,
+            }
+        })
+        .to_string(),
+        GuestKind::Auto | GuestKind::Claude | GuestKind::Codex => json!({
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": prompt,
+            }
+        })
+        .to_string(),
+    }
+}
+
+fn open_guest_stdout_stdio(capture: bool, session_file: &Path) -> std::io::Result<Stdio> {
+    if !capture {
+        return Ok(Stdio::null());
+    }
+    if let Some(parent) = session_file.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(session_file)?;
+    Ok(Stdio::from(file))
+}
+
 fn install_oracle_bin(workspace_dir: &Path, oracle_bin: &Path) -> std::io::Result<()> {
     let bin_dir = workspace_dir.join(".oracle").join("bin");
     std::fs::create_dir_all(&bin_dir)?;
@@ -1802,6 +1910,16 @@ pub fn is_codex_cli(program: &str) -> bool {
         .is_some_and(|name| name == "codex")
 }
 
+/// Returns `true` when `program` invokes the real Google Antigravity CLI
+/// (`agy`, `antigravity`, or `.../agy` / `.../antigravity`) so vat supplies
+/// headless stream-json, permission bypass, and `--conversation` flags.
+pub fn is_antigravity_cli(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| matches!(name, "agy" | "antigravity"))
+}
+
 /// Builds guest CLI arguments using automatic guest kind detection.
 pub fn build_guest_args(
     program: &str,
@@ -1863,6 +1981,42 @@ pub fn build_guest_args_for(
             args.push(session_id.to_string());
         }
         if let Some(prompt) = per_turn_prompt {
+            args.push(prompt.to_string());
+        }
+        return args;
+    }
+
+    if guest_kind == GuestKind::Antigravity && is_antigravity_cli(program) {
+        let mut args = Vec::new();
+        if !has_flag("--dangerously-skip-permissions") {
+            args.push("--dangerously-skip-permissions".to_string());
+        }
+        if !has_flag("--no-server") && !has_flag("--server") {
+            args.push("--no-server".to_string());
+        }
+        if !has_flag("--disable-slash-commands") {
+            args.push("--disable-slash-commands".to_string());
+        }
+        if !has_flag("--output-format") {
+            args.push("--output-format".to_string());
+            args.push("stream-json".to_string());
+        }
+        if driver_mode == DriverMode::Persistent && !has_flag("--input-format") {
+            args.push("--input-format".to_string());
+            args.push("stream-json".to_string());
+        }
+        let trimmed_model = model.trim();
+        if !trimmed_model.is_empty() && !has_flag("--model") {
+            args.push("--model".to_string());
+            args.push(trimmed_model.to_string());
+        }
+        if resume && !has_flag("--conversation") && !has_flag("--resume") && !has_flag("-r") {
+            args.push("--conversation".to_string());
+            args.push(session_id.to_string());
+        }
+        args.extend(base_args.iter().cloned());
+        if let Some(prompt) = per_turn_prompt {
+            args.push("-p".to_string());
             args.push(prompt.to_string());
         }
         return args;
@@ -2120,6 +2274,66 @@ mod tests {
                 "resume",
                 sid,
                 "continue",
+            ]
+        );
+    }
+
+    #[test]
+    fn builds_real_antigravity_cli_persistent_and_per_turn_args() {
+        assert!(is_antigravity_cli("agy"));
+        assert!(is_antigravity_cli("/usr/local/bin/antigravity"));
+        assert!(!is_antigravity_cli("claude"));
+
+        let sid = "5555e55e-24d3-4ab4-8566-6a5d2ebd7483";
+        let persistent = build_guest_args_for(
+            GuestKind::Antigravity,
+            "agy",
+            &[],
+            DriverMode::Persistent,
+            sid,
+            "gemini-3.1-pro-preview",
+            false,
+            None,
+        );
+        assert_eq!(
+            persistent,
+            vec![
+                "--dangerously-skip-permissions",
+                "--no-server",
+                "--disable-slash-commands",
+                "--output-format",
+                "stream-json",
+                "--input-format",
+                "stream-json",
+                "--model",
+                "gemini-3.1-pro-preview",
+            ]
+        );
+
+        let per_turn_resumed = build_guest_args_for(
+            GuestKind::Antigravity,
+            "/mnt/rootfs/usr/local/bin/antigravity",
+            &[],
+            DriverMode::PerTurn,
+            sid,
+            "gemini-4-neon-xhigh",
+            true,
+            Some("continue task"),
+        );
+        assert_eq!(
+            per_turn_resumed,
+            vec![
+                "--dangerously-skip-permissions",
+                "--no-server",
+                "--disable-slash-commands",
+                "--output-format",
+                "stream-json",
+                "--model",
+                "gemini-4-neon-xhigh",
+                "--conversation",
+                sid,
+                "-p",
+                "continue task",
             ]
         );
     }
