@@ -21,8 +21,9 @@ use crate::auth::{
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::config_db::{
     ConfigDb, ConfigDbError, GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute,
-    default_model_for_guest, resolve_profile_for_model, validate_guest_args,
-    validate_guest_program, validate_kvm_rootfs_path,
+    default_model_for_guest, native_endpoint_for_guest, native_protocol_for_guest,
+    normalize_guest_kind, resolve_profile_for_guest, validate_guest_args, validate_guest_program,
+    validate_kvm_rootfs_path,
 };
 use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats};
 use crate::fs_layout::{
@@ -262,6 +263,7 @@ impl VatConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChatRequest {
+    pub required_guest: GuestKind,
     pub model: String,
     pub system_prompt: String,
     pub tools: Vec<ToolSpec>,
@@ -315,6 +317,8 @@ pub struct ExposedModelEntry {
     pub upstream_model: String,
     pub profile_id: String,
     pub guest_kind: String,
+    pub protocol: String,
+    pub endpoint: String,
     pub is_default: bool,
 }
 
@@ -819,30 +823,37 @@ impl VatManager {
         self.db.default_profile().ok().flatten()
     }
 
-    pub fn default_model(&self) -> &'static str {
-        let kind = self
-            .default_profile()
-            .map(|p| p.guest_kind)
-            .unwrap_or(self.effective_guest_kind);
-        default_model_for_guest(kind)
+    pub fn default_model_for(&self, required_guest: GuestKind) -> &'static str {
+        default_model_for_guest(normalize_guest_kind(required_guest))
     }
 
     pub fn list_all_exposed_models(&self) -> Vec<ExposedModelEntry> {
         let profiles = self.db.list_profiles().unwrap_or_default();
         let mut out = Vec::new();
         for p in profiles.into_iter().filter(|p| p.enabled) {
+            let kind = normalize_guest_kind(p.guest_kind);
             for upstream in p.effective_exposed_models() {
                 let (_, exposed) = resolve_proxy_model(&upstream, &self.config.model_suffix);
                 out.push(ExposedModelEntry {
                     id: exposed,
                     upstream_model: upstream,
                     profile_id: p.id.clone(),
-                    guest_kind: p.guest_kind.as_str().to_string(),
+                    guest_kind: kind.as_str().to_string(),
+                    protocol: native_protocol_for_guest(kind).to_string(),
+                    endpoint: native_endpoint_for_guest(kind).to_string(),
                     is_default: p.is_default,
                 });
             }
         }
         out
+    }
+
+    pub fn list_exposed_models_for_guest(&self, guest_kind: GuestKind) -> Vec<ExposedModelEntry> {
+        let target = normalize_guest_kind(guest_kind).as_str();
+        self.list_all_exposed_models()
+            .into_iter()
+            .filter(|m| m.guest_kind == target)
+            .collect()
     }
 
     pub fn get_profile_auth_status(&self, profile_id: &str) -> Result<AuthStatus, ConfigDbError> {
@@ -900,11 +911,16 @@ impl VatManager {
     pub fn resolve_model_route(
         &self,
         requested_model: &str,
+        required_guest: GuestKind,
     ) -> Result<ResolvedProfileRoute, RuntimeError> {
         let profiles = self.db.list_profiles()?;
-        resolve_profile_for_model(&profiles, requested_model, &self.config.model_suffix).ok_or_else(
-            || RuntimeError::InvalidRequest("no enabled guest profile is configured".to_string()),
+        resolve_profile_for_guest(
+            &profiles,
+            requested_model,
+            &self.config.model_suffix,
+            required_guest,
         )
+        .map_err(|err| RuntimeError::InvalidRequest(err.to_string()))
     }
 
     fn effective_stored_auth(&self, profile: &GuestProfile) -> PersistedAuth {
@@ -1267,7 +1283,7 @@ impl VatManager {
             ));
         }
 
-        let resolved = self.resolve_model_route(&req.model)?;
+        let resolved = self.resolve_model_route(&req.model, req.required_guest)?;
         let scoped_sys = scoped_system_prompt(
             &resolved.profile.id,
             &resolved.upstream_model,

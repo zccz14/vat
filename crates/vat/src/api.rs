@@ -12,7 +12,7 @@ use vat_core::auth::{AuthStatus, AuthUpdate};
 use vat_core::clock::now_unix_ms;
 use vat_core::config_db::{ConfigDbError, GuestProfileInput};
 use vat_core::egress::EgressStats;
-use vat_core::fs_layout::ToolSpec;
+use vat_core::fs_layout::{GuestKind, ToolSpec};
 use vat_core::oauth::{
     DeviceAuthStartRequest, DeviceAuthState, OAuthCallbackRequest, OAuthStartRequest,
 };
@@ -103,6 +103,11 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
         .route("/v1/auth/device/{session_id}", get(get_device_login_status))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/responses", post(crate::responses::openai_responses))
+        .route("/v1beta/models", get(crate::gemini::gemini_list_models))
+        .route(
+            "/v1beta/models/{*model_action}",
+            post(crate::gemini::gemini_generate_content),
+        )
         .with_state(state)
 }
 
@@ -230,13 +235,7 @@ pub(crate) fn check_browser_origin_and_host(
     Ok(())
 }
 
-pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> bool {
-    if state.api_key.is_none() && state.admin_key.is_none() {
-        return true;
-    }
-    let Some(provided) = extract_presented_key(headers) else {
-        return false;
-    };
+pub(crate) fn verify_gateway_key_str(state: &AppState, provided: &str) -> bool {
     let matches_api = state
         .api_key
         .as_deref()
@@ -246,6 +245,16 @@ pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> 
         .as_deref()
         .is_some_and(|expected| constant_time_eq(provided.as_bytes(), expected.as_bytes()));
     matches_api || matches_admin
+}
+
+pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> bool {
+    if state.api_key.is_none() && state.admin_key.is_none() {
+        return true;
+    }
+    let Some(provided) = extract_presented_key(headers) else {
+        return false;
+    };
+    verify_gateway_key_str(state, provided)
 }
 
 fn check_admin_key_only(
@@ -451,6 +460,8 @@ async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Respo
                 "owned_by": "vat",
                 "upstream_model": entry.upstream_model,
                 "guest_kind": entry.guest_kind.as_str(),
+                "protocol": entry.protocol.as_str(),
+                "endpoint": entry.endpoint.as_str(),
                 "profile_id": entry.profile_id,
                 "is_default": entry.is_default,
             })
@@ -914,7 +925,7 @@ async fn anthropic_messages(
         .unwrap_or_else(|| {
             state
                 .manager
-                .format_exposed_model(state.manager.default_model())
+                .format_exposed_model(state.manager.default_model_for(GuestKind::Claude))
         });
     let system_prompt = req
         .system
@@ -1026,6 +1037,7 @@ async fn anthropic_messages(
         .collect();
 
     let chat_req = ChatRequest {
+        required_guest: GuestKind::Claude,
         model,
         system_prompt,
         tools,
@@ -1822,6 +1834,192 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_args.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn strict_native_protocols_reject_cross_guest_and_serve_gemini_models_with_goog_key() {
+        let dir = std::env::temp_dir().join(format!(
+            "vat-proto-strict-{}-{}",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let mut cfg = VatConfig::new(dir.clone(), PathBuf::from("vat-oracle"), "claude");
+        cfg.allow_custom_guest_programs = false;
+        let manager = Arc::new(VatManager::new(cfg).await.unwrap());
+        let app = build_app_with_auth(
+            manager,
+            GatewayAuthConfig {
+                api_key: Some("gw-key-123".to_string()),
+                admin_key: Some("adm-key-456".to_string()),
+                enforce_loopback_host: true,
+            },
+        );
+
+        // Add Codex and Antigravity profiles alongside default Claude.
+        for (id, kind, prog) in [
+            ("codex-team", "codex", "codex"),
+            ("agy-flash", "antigravity", "agy"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/v1/profiles")
+                        .header("host", "127.0.0.1:8787")
+                        .header("x-admin-key", "adm-key-456")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "id": id,
+                                "guest_kind": kind,
+                                "guest_program": prog,
+                                "enabled": true,
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::CREATED);
+        }
+
+        // 1. /v1/models advertises native protocol and endpoint for every guest family.
+        let models_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-api-key", "gw-key-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(models_res.status(), StatusCode::OK);
+        let models_json = read_json(models_res).await;
+        let data = models_json["data"].as_array().unwrap();
+        assert!(data.iter().any(|m| {
+            m["guest_kind"] == "claude"
+                && m["protocol"] == "anthropic-messages"
+                && m["endpoint"] == "/v1/messages"
+        }));
+        assert!(data.iter().any(|m| {
+            m["guest_kind"] == "codex"
+                && m["protocol"] == "openai-responses"
+                && m["endpoint"] == "/v1/responses"
+        }));
+        assert!(data.iter().any(|m| {
+            m["guest_kind"] == "antigravity"
+                && m["protocol"] == "google-gemini"
+                && m["endpoint"] == "/v1beta/models/{model}:generateContent"
+        }));
+
+        // 2. GET /v1beta/models requires auth, accepts x-goog-api-key, and returns only Antigravity models.
+        let unauth_gemini = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1beta/models")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_gemini.status(), StatusCode::UNAUTHORIZED);
+
+        let gem_models_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1beta/models")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-goog-api-key", "gw-key-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gem_models_res.status(), StatusCode::OK);
+        let gem_models = read_json(gem_models_res).await;
+        let gem_arr = gem_models["models"].as_array().unwrap();
+        assert!(!gem_arr.is_empty());
+        assert!(gem_arr.iter().all(|m| {
+            m["guestKind"] == "antigravity" && m["name"].as_str().unwrap().starts_with("models/")
+        }));
+
+        // 3. Cross-protocol requests are strictly rejected with 400 on every endpoint.
+        let cross_cases: Vec<(&str, &str, &str, Value)> = vec![
+            (
+                "/v1/messages",
+                "x-api-key",
+                "gw-key-123",
+                json!({"model": "gpt-5.4-vat", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/messages",
+                "x-api-key",
+                "gw-key-123",
+                json!({"model": "agy-flash/gemini-3.8-flash-high-vat", "messages": [{"role": "user", "content": "hi"}]}),
+            ),
+            (
+                "/v1/responses",
+                "authorization",
+                "Bearer gw-key-123",
+                json!({"model": "claude-sonnet-4-6-vat", "input": "hi"}),
+            ),
+            (
+                "/v1/responses",
+                "authorization",
+                "Bearer gw-key-123",
+                json!({"model": "gemini-3.1-pro-preview-vat", "input": "hi"}),
+            ),
+            (
+                "/v1beta/models/claude-sonnet-4-6-vat:generateContent",
+                "x-goog-api-key",
+                "gw-key-123",
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            ),
+            (
+                "/v1beta/models/codex-team%2Fgpt-5.4-vat:generateContent",
+                "x-goog-api-key",
+                "gw-key-123",
+                json!({"contents": [{"role": "user", "parts": [{"text": "hi"}]}]}),
+            ),
+        ];
+
+        for (uri, hdr_k, hdr_v, body) in cross_cases {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .header(hdr_k, hdr_v)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                res.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 protocol mismatch for {uri}"
+            );
+            let err_body = read_json(res).await;
+            let text = err_body.to_string();
+            assert!(
+                text.contains("protocol mismatch"),
+                "expected protocol mismatch message for {uri}, got: {text}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

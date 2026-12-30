@@ -215,11 +215,21 @@ export interface HealthResponse {
   otel_enabled?: boolean;
 }
 
+export type PlaygroundProtocol = "messages" | "responses" | "gemini";
+
+export function nativeProtocolForGuest(guestKind: string): PlaygroundProtocol {
+  if (guestKind === "codex") return "responses";
+  if (guestKind === "antigravity") return "gemini";
+  return "messages";
+}
+
 export interface ModelItem {
   id: string;
   explicit_id: string;
   upstream_model: string;
   guest_kind: string;
+  protocol?: string;
+  endpoint?: string;
   profile_id: string;
   is_default: boolean;
 }
@@ -330,11 +340,20 @@ function adminHeaders(extra?: Record<string, string>): Record<string, string> {
   return headers;
 }
 
-function inferenceHeaders(extra?: Record<string, string>): Record<string, string> {
+function inferenceHeaders(
+  protocol: PlaygroundProtocol,
+  extra?: Record<string, string>,
+): Record<string, string> {
   const headers: Record<string, string> = { ...extra };
   const key = getStoredApiKey() || getStoredAdminKey();
   if (key) {
-    headers["x-api-key"] = key;
+    if (protocol === "gemini") {
+      headers["x-goog-api-key"] = key;
+    } else if (protocol === "responses") {
+      headers["Authorization"] = `Bearer ${key}`;
+    } else {
+      headers["x-api-key"] = key;
+    }
   }
   return headers;
 }
@@ -438,7 +457,7 @@ export const vatApi = {
       { method: "DELETE" },
     ),
   async runPlayground(params: {
-    protocol: "messages" | "responses";
+    protocol: PlaygroundProtocol;
     model: string;
     system?: string;
     prompt: string;
@@ -447,22 +466,35 @@ export const vatApi = {
     headers: Record<string, string>;
     body: unknown;
   }> {
-    const endpoint = params.protocol === "messages" ? "/v1/messages" : "/v1/responses";
+    const trimmedModel = params.model.trim();
+    const endpoint =
+      params.protocol === "messages"
+        ? "/v1/messages"
+        : params.protocol === "responses"
+          ? "/v1/responses"
+          : `/v1beta/models/${encodeURIComponent(trimmedModel)}:generateContent`;
     const payload =
       params.protocol === "messages"
         ? {
-            model: params.model,
+            model: trimmedModel,
             ...(params.system?.trim() ? { system: params.system.trim() } : {}),
             messages: [{ role: "user", content: params.prompt }],
           }
-        : {
-            model: params.model,
-            ...(params.system?.trim() ? { instructions: params.system.trim() } : {}),
-            input: params.prompt,
-          };
+        : params.protocol === "responses"
+          ? {
+              model: trimmedModel,
+              ...(params.system?.trim() ? { instructions: params.system.trim() } : {}),
+              input: params.prompt,
+            }
+          : {
+              ...(params.system?.trim()
+                ? { systemInstruction: { parts: [{ text: params.system.trim() }] } }
+                : {}),
+              contents: [{ role: "user", parts: [{ text: params.prompt }] }],
+            };
     const res = await fetch(endpoint, {
       method: "POST",
-      headers: inferenceHeaders({ "Content-Type": "application/json" }),
+      headers: inferenceHeaders(params.protocol, { "Content-Type": "application/json" }),
       body: JSON.stringify(payload),
     });
     const hdrs: Record<string, string> = {};

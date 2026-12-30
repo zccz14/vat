@@ -1,6 +1,6 @@
 # vat — 面向未魔改 Agent CLI 的「缸中之脑」隔离运行时
 
-**`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code**、**OpenAI Codex CLI** 与 **Google Antigravity CLI (`agy`)**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为无状态的 **Anthropic Messages API（`POST /v1/messages`，含 SSE 流式输出）** 服务。
+**`vat`** 将未魔改的有状态 Agent CLI（现已原生支持 **Claude Code**、**OpenAI Codex CLI** 与 **Google Antigravity CLI (`agy`)**）关进硬件隔离的 **Linux KVM MicroVM** 中，由宿主机全面介导文件系统、出站网络、时间、账户凭据与外部工具，并将其控制反转为**各自厂商原生无状态 API** 服务（Claude Code → **Anthropic Messages `POST /v1/messages`**、OpenAI Codex → **OpenAI Responses `POST /v1/responses`**、Google Antigravity → **Google Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse`**）。`vat` 严格不做跨协议转换，任何跨客机协议混用或不支持的特性均直接拒绝，协议转换交由上层网关（如 `Norm`）承担。
 
 架构不变量与设计原则见 [`SOUL.md`](./SOUL.md)。
 
@@ -32,8 +32,10 @@
 ## 整体架构
 
 ```
-下游调用方（Anthropic Messages API / SDK，支持 stream:true SSE 与 x-api-key）
-        │  POST /v1/messages
+下游调用方 / 上层协议网关（如 Norm）
+        │  Claude      -> POST /v1/messages (x-api-key)
+        │  Codex       -> POST /v1/responses (Authorization: Bearer)
+        │  Antigravity -> POST /v1beta/models/{model}:(stream)generateContent (x-goog-api-key)
         ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │ 宿主机：vat 网关 + Observatory 控制台 (GET /) + 前缀树路由 + 凭据托管      │
@@ -90,9 +92,12 @@
   - 宿主机默认内置轻量 OTLP/HTTP JSON 接收端（在 KVM 模式下经第 4 条按 `peer_cid` 硬件归属的 `AF_VSOCK` 通道映射至客机 `127.0.0.1:18082`，无需向客机注入任何自定义根 CA，不修改官方 `BASE_URL`）。
   - Claude 模式自动注入 `CLAUDE_CODE_ENABLE_TELEMETRY=1`、`OTEL_EXPORTER_OTLP_PROTOCOL=http/json`；Codex 模式自动在 `$CODEX_HOME/config.toml` 写入 `[otel]` `otlp-http`（`protocol = "json"`、`log_user_prompt = false`）。
   - 与本地 `.jsonl` / `rollout-*.jsonl` 账本互补，实时回收后台小模型调用、subagent、重试/错误与分模型消耗，通过 `GET /v1/telemetry` 与 Observatory 控制台实时展示（可传 `--no-otel` 关闭）。
-- **完整 Anthropic Messages 接口与网关鉴权**：
-  - `POST /v1/messages`：完整支持非流式 JSON 与 **`stream: true` 标准 Anthropic SSE 流式事件**，返回 `usage`（含缓存读写与推理 token）及 `x-vat-route` / `x-vat-id` / `x-vat-session-id` 响应头。
-  - `--api-key` / `VAT_API_KEY`：对 `/v1/messages`、`/v1/vats`、`/v1/auth` 强制常量时间 `x-api-key` / `Authorization: Bearer` 校验。
+- **三客机 1:1 原生 API 前端（零协议转换，跨协议直接拒绝）与网关鉴权**：
+  - **Claude Code → `POST /v1/messages`**（Anthropic Messages）：支持非流式 JSON 与 `stream: true` 标准 Anthropic SSE，仅允许路由至 `claude` 客机档案。
+  - **OpenAI Codex → `POST /v1/responses`**（OpenAI Responses）：支持非流式 JSON 与 `stream: true` 标准 Responses SSE（`output` / `output_text` / `function_call`），仅允许路由至 `codex` 客机档案。
+  - **Google Antigravity → `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent?alt=sse` 与 `GET /v1beta/models`**（Google Gemini）：支持 `systemInstruction`、`contents`、`functionDeclarations` / `functionCall` / `functionResponse` 与 `usageMetadata`，仅允许路由至 `antigravity` 客机档案（不支持的多模态或内置工具直接返回 `400 INVALID_ARGUMENT`）。
+  - 三个端点均返回 `x-vat-route` / `x-vat-id` / `x-vat-session-id` / `x-vat-profile-id` / `x-vat-guest-kind` 响应头，且任何跨协议调用均返回 `400` 明确拒绝（`vat` 不承担协议转换职责）。
+  - `--api-key` / `VAT_API_KEY`：对推理端点强制常量时间 `x-api-key` / `Authorization: Bearer` / `x-goog-api-key` 校验；`--admin-key` / `VAT_ADMIN_KEY` 与管理面分离。
 
 ## Linux（KVM）快速开始
 
@@ -178,7 +183,23 @@ export OPENAI_API_KEY="sk-proj-..."
   --guest-kind codex
 ```
 
-流式调用 `POST /v1/messages` 示例：
+三家客机原生协议流式调用示例（Claude → `/v1/messages`、Codex → `/v1/responses`、Antigravity → `/v1beta/models/{model}:streamGenerateContent?alt=sse`）：
+
+```bash
+# Codex (OpenAI Responses)
+curl -N -sS http://127.0.0.1:8787/v1/responses \
+  -H 'content-type: application/json' \
+  -H "authorization: Bearer $VAT_API_KEY" \
+  -d '{"model":"gpt-5.4-vat","stream":true,"instructions":"请简明回答。","input":"你好"}'
+
+# Antigravity (Google Gemini)
+curl -N -sS 'http://127.0.0.1:8787/v1beta/models/gemini-3.1-pro-preview-vat:streamGenerateContent?alt=sse' \
+  -H 'content-type: application/json' \
+  -H "x-goog-api-key: $VAT_API_KEY" \
+  -d '{"systemInstruction":{"parts":[{"text":"请简明回答。"}]},"contents":[{"role":"user","parts":[{"text":"你好"}]}]}'
+```
+
+Claude（Anthropic Messages）流式调用示例：
 
 ```bash
 curl -N -sS http://127.0.0.1:8787/v1/messages \
@@ -262,7 +283,7 @@ VAT_TEST_KVM_ROOTFS=/tmp/vat-test-rootfs.ext4 \
 
 单个 `vat` 实例可在宿主机 SQLite 数据库（WAL 模式，默认 `<data-dir>/default.sqlite3`，可用 `--db` 覆盖）中持久化管理多组异构客机档案（同时混跑 Claude Code、OpenAI Codex CLI、Google Antigravity CLI 或多账号配置）：
 
-- **四级模型路由**：① `<profile_id>/<model>` 显式定向路由 → ② 精确匹配 `exposed_models` → ③ 最长通配前缀匹配 `model_patterns`（如 `claude-*` / `gpt-*` / `gemini-*`）→ ④ 默认已启用档案回落；响应头携带 `x-vat-profile-id` 与 `x-vat-guest-kind`。
+- **严格原生客机家族路由（零跨协议转换）**：在对应协议所绑定的客机家族内执行 ① `<profile_id>/<model>` 显式定向路由 → ② 精确匹配 `exposed_models` → ③ 最长通配前缀匹配 `model_patterns` → ④ 同客机家族默认已启用档案回落；任何命中其他客机家族或跨厂商默认模型模式的请求直接返回 `400` 拒绝。`/v1/models` 同时标注每个暴露模型的 `protocol` 与 `endpoint`，响应头携带 `x-vat-profile-id` 与 `x-vat-guest-kind`。
 - **按档案硬隔离**：每组档案各自绑定独立的 `guest_auth` 凭据行、独立的 Fail-Closed L3/L4 出站代理（绝不合并三家白名单）、按 `profile_id` 隔离的前缀树命名空间，以及可选的独立 KVM ext4 `kvm_rootfs_path`。
 - **控制面 API**：提供 `GET/POST /v1/profiles`、`GET/PUT/DELETE /v1/profiles/{id}`、`GET/PUT/DELETE /v1/profiles/{id}/auth`、`GET /v1/meta`、`PUT/DELETE /v1/meta/{key}` 与聚合多档案模型的 `GET /v1/models`。
 - **对外访问与阻塞监控**：提供 `GET /v1/monitor` 与 `DELETE /v1/monitor/events`，统一实时追踪网络出站隧道（放行/流量与 Fail-Closed 拦截）、文件边界与外部工具调用，并在控制面板「访问监控」页及顶栏高亮呈现「正在阻塞中」与「时间暂停中」（含实时冻结计时、时钟漂移与阻塞调用明细）。

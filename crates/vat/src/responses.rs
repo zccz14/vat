@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use vat_core::clock::now_unix_ms;
-use vat_core::fs_layout::ToolSpec;
+use vat_core::fs_layout::{GuestKind, ToolSpec};
 use vat_core::prefix::{Message, Role, ToolCallSummary};
 use vat_core::runtime::{ChatRequest, ChatResponse, FinishReason, RuntimeError};
 use vat_core::transcript::TokenUsage;
@@ -57,7 +57,7 @@ pub(crate) async fn openai_responses(
         .unwrap_or_else(|| {
             state
                 .manager
-                .format_exposed_model(state.manager.default_model())
+                .format_exposed_model(state.manager.default_model_for(GuestKind::Codex))
         });
 
     let (system_prompt, messages) =
@@ -88,6 +88,7 @@ pub(crate) async fn openai_responses(
     };
 
     let chat_req = ChatRequest {
+        required_guest: GuestKind::Codex,
         model,
         system_prompt,
         tools,

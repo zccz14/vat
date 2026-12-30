@@ -194,6 +194,30 @@ pub fn default_model_patterns(kind: GuestKind) -> Vec<String> {
     }
 }
 
+pub fn normalize_guest_kind(kind: GuestKind) -> GuestKind {
+    match kind {
+        GuestKind::Codex => GuestKind::Codex,
+        GuestKind::Antigravity => GuestKind::Antigravity,
+        GuestKind::Auto | GuestKind::Claude => GuestKind::Claude,
+    }
+}
+
+pub fn native_protocol_for_guest(kind: GuestKind) -> &'static str {
+    match normalize_guest_kind(kind) {
+        GuestKind::Codex => "openai-responses",
+        GuestKind::Antigravity => "google-gemini",
+        GuestKind::Auto | GuestKind::Claude => "anthropic-messages",
+    }
+}
+
+pub fn native_endpoint_for_guest(kind: GuestKind) -> &'static str {
+    match normalize_guest_kind(kind) {
+        GuestKind::Codex => "/v1/responses",
+        GuestKind::Antigravity => "/v1beta/models/{model}:generateContent",
+        GuestKind::Auto | GuestKind::Claude => "/v1/messages",
+    }
+}
+
 pub fn default_exposed_models(kind: GuestKind) -> Vec<String> {
     match kind {
         GuestKind::Codex => vec![
@@ -215,22 +239,58 @@ pub fn default_exposed_models(kind: GuestKind) -> Vec<String> {
     }
 }
 
-/// Resolves an inbound requested model string to an enabled `GuestProfile`,
-/// returning `(profile, upstream_model, exposed_model)`.
+/// Reason why a request failed strict native-protocol profile routing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProfileRouteError {
+    #[error("no enabled guest profile is configured")]
+    NoEnabledProfiles,
+    #[error(
+        "no enabled {guest} profile is configured for native endpoint `{endpoint}` (protocol `{protocol}`); vat does not translate protocols across guests",
+        guest = required_guest.as_str(),
+        endpoint = native_endpoint_for_guest(*required_guest),
+        protocol = native_protocol_for_guest(*required_guest)
+    )]
+    NoEnabledProfileForGuest { required_guest: GuestKind },
+    #[error(
+        "protocol mismatch: model `{requested_model}` targets {matched} guest{profile_hint} (native endpoint `{target_endpoint}`, protocol `{target_protocol}`), which is rejected on {required} endpoint `{required_endpoint}`; vat does not perform protocol translation",
+        matched = matched_guest.as_str(),
+        profile_hint = matched_profile_id
+            .as_deref()
+            .map(|id| format!(" profile `{id}`"))
+            .unwrap_or_default(),
+        target_endpoint = native_endpoint_for_guest(*matched_guest),
+        target_protocol = native_protocol_for_guest(*matched_guest),
+        required = required_guest.as_str(),
+        required_endpoint = native_endpoint_for_guest(*required_guest)
+    )]
+    ProtocolMismatch {
+        requested_model: String,
+        required_guest: GuestKind,
+        matched_guest: GuestKind,
+        matched_profile_id: Option<String>,
+    },
+}
+
+/// Resolves an inbound requested model string strictly to an enabled `GuestProfile`
+/// belonging to `required_guest`. Cross-guest / cross-protocol requests are rejected
+/// with `ProfileRouteError::ProtocolMismatch` because Vat does not translate protocols.
 ///
 /// Precedence:
-/// 1. Explicit `<profile_id>/<model>` prefix targeting an enabled profile.
+/// 1. Explicit `<profile_id>/<model>` prefix targeting an enabled profile (rejected if guest kind differs).
 /// 2. Exact match against a profile's effective `exposed_models` (with or without `model_suffix`).
 /// 3. Longest prefix/wildcard match against `model_patterns` (e.g. `claude-*`, `gpt-*`, `gemini-*`).
-/// 4. Fallback to the enabled `is_default` profile (or first enabled profile).
-pub fn resolve_profile_for_model(
+/// 4. Built-in default pattern check for other guest families (rejects obvious cross-vendor models).
+/// 5. Fallback to the enabled `is_default` profile (or first enabled profile) within `required_guest`.
+pub fn resolve_profile_for_guest(
     profiles: &[GuestProfile],
     requested_model: &str,
     model_suffix: &str,
-) -> Option<ResolvedProfileRoute> {
+    required_guest: GuestKind,
+) -> Result<ResolvedProfileRoute, ProfileRouteError> {
+    let required = normalize_guest_kind(required_guest);
     let enabled: Vec<&GuestProfile> = profiles.iter().filter(|p| p.enabled).collect();
     if enabled.is_empty() {
-        return None;
+        return Err(ProfileRouteError::NoEnabledProfiles);
     }
 
     let trimmed = requested_model.trim();
@@ -239,8 +299,17 @@ pub fn resolve_profile_for_model(
         && !rest.is_empty()
         && let Some(profile) = enabled.iter().copied().find(|p| p.id == prefix_id)
     {
+        let matched = normalize_guest_kind(profile.guest_kind);
+        if matched != required {
+            return Err(ProfileRouteError::ProtocolMismatch {
+                requested_model: trimmed.to_string(),
+                required_guest: required,
+                matched_guest: matched,
+                matched_profile_id: Some(profile.id.clone()),
+            });
+        }
         let (upstream, exposed) = resolve_proxy_model(rest, model_suffix);
-        return Some(ResolvedProfileRoute {
+        return Ok(ResolvedProfileRoute {
             profile: profile.clone(),
             upstream_model: upstream,
             exposed_model: exposed,
@@ -249,52 +318,104 @@ pub fn resolve_profile_for_model(
 
     let (upstream, exposed) = resolve_proxy_model(trimmed, model_suffix);
     if !upstream.is_empty() {
-        // 2. Exact match against exposed_models.
+        // 2. Exact match against exposed_models (prefer same guest, reject if only another guest matches).
         if let Some(profile) = enabled.iter().copied().find(|p| {
-            p.effective_exposed_models()
-                .iter()
-                .any(|m| m.eq_ignore_ascii_case(&upstream) || m.eq_ignore_ascii_case(trimmed))
+            normalize_guest_kind(p.guest_kind) == required
+                && p.effective_exposed_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&upstream) || m.eq_ignore_ascii_case(trimmed))
         }) {
-            return Some(ResolvedProfileRoute {
+            return Ok(ResolvedProfileRoute {
                 profile: profile.clone(),
                 upstream_model: upstream,
                 exposed_model: exposed,
             });
         }
+        if let Some(other) = enabled.iter().copied().find(|p| {
+            normalize_guest_kind(p.guest_kind) != required
+                && p.effective_exposed_models()
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&upstream) || m.eq_ignore_ascii_case(trimmed))
+        }) {
+            return Err(ProfileRouteError::ProtocolMismatch {
+                requested_model: trimmed.to_string(),
+                required_guest: required,
+                matched_guest: normalize_guest_kind(other.guest_kind),
+                matched_profile_id: Some(other.id.clone()),
+            });
+        }
 
-        // 3. Longest matching pattern across enabled profiles.
-        let mut best: Option<(usize, &GuestProfile)> = None;
+        // 3. Longest matching pattern across enabled profiles (ties favor required_guest).
+        let mut best: Option<(usize, bool, &GuestProfile)> = None;
         for profile in &enabled {
+            let same_guest = normalize_guest_kind(profile.guest_kind) == required;
             for pat in profile.effective_model_patterns() {
                 if let Some(score) = pattern_match_score(&pat, &upstream)
-                    && best.is_none_or(|(best_score, _)| score > best_score)
+                    && best.is_none_or(|(best_score, best_same, _)| {
+                        score > best_score || (score == best_score && same_guest && !best_same)
+                    })
                 {
-                    best = Some((score, *profile));
+                    best = Some((score, same_guest, *profile));
                 }
             }
         }
-        if let Some((_, profile)) = best {
-            return Some(ResolvedProfileRoute {
+        if let Some((_, same_guest, profile)) = best {
+            if !same_guest {
+                return Err(ProfileRouteError::ProtocolMismatch {
+                    requested_model: trimmed.to_string(),
+                    required_guest: required,
+                    matched_guest: normalize_guest_kind(profile.guest_kind),
+                    matched_profile_id: Some(profile.id.clone()),
+                });
+            }
+            return Ok(ResolvedProfileRoute {
                 profile: profile.clone(),
                 upstream_model: upstream,
                 exposed_model: exposed,
             });
         }
+
+        // 4. Reject obvious cross-vendor models even when that vendor has no profile yet.
+        for other_kind in [GuestKind::Claude, GuestKind::Codex, GuestKind::Antigravity] {
+            if other_kind == required {
+                continue;
+            }
+            if default_model_patterns(other_kind)
+                .iter()
+                .any(|pat| pattern_match_score(pat, &upstream).is_some())
+            {
+                return Err(ProfileRouteError::ProtocolMismatch {
+                    requested_model: trimmed.to_string(),
+                    required_guest: required,
+                    matched_guest: other_kind,
+                    matched_profile_id: None,
+                });
+            }
+        }
     }
 
-    // 4. Default enabled profile fallback.
-    let fallback = enabled
+    // 5. Default enabled profile fallback strictly within `required_guest`.
+    let same_guest_profiles: Vec<&GuestProfile> = enabled
+        .into_iter()
+        .filter(|p| normalize_guest_kind(p.guest_kind) == required)
+        .collect();
+    if same_guest_profiles.is_empty() {
+        return Err(ProfileRouteError::NoEnabledProfileForGuest {
+            required_guest: required,
+        });
+    }
+    let fallback = same_guest_profiles
         .iter()
         .copied()
         .find(|p| p.is_default)
-        .unwrap_or(enabled[0]);
+        .unwrap_or(same_guest_profiles[0]);
     let target_model = if upstream.is_empty() {
         default_model_for_guest(fallback.guest_kind).to_string()
     } else {
         upstream
     };
     let (final_upstream, final_exposed) = resolve_proxy_model(&target_model, model_suffix);
-    Some(ResolvedProfileRoute {
+    Ok(ResolvedProfileRoute {
         profile: fallback.clone(),
         upstream_model: final_upstream,
         exposed_model: final_exposed,
@@ -1140,27 +1261,93 @@ mod tests {
 
         let profiles = vec![claude, codex, agy];
 
-        let r1 = resolve_profile_for_model(&profiles, "gpt-5.4-vat", "-vat").unwrap();
+        let r1 =
+            resolve_profile_for_guest(&profiles, "gpt-5.4-vat", "-vat", GuestKind::Codex).unwrap();
         assert_eq!(r1.profile.id, "codex-work");
         assert_eq!(r1.upstream_model, "gpt-5.4");
         assert_eq!(r1.exposed_model, "gpt-5.4-vat");
 
-        let r2 =
-            resolve_profile_for_model(&profiles, "gemini-3.1-pro-preview-vat", "-vat").unwrap();
+        let r2 = resolve_profile_for_guest(
+            &profiles,
+            "gemini-3.1-pro-preview-vat",
+            "-vat",
+            GuestKind::Antigravity,
+        )
+        .unwrap();
         assert_eq!(r2.profile.id, "agy");
         assert_eq!(r2.upstream_model, "gemini-3.1-pro-preview");
 
-        let r3 = resolve_profile_for_model(&profiles, "claude-opus-4-6", "-vat").unwrap();
+        let r3 = resolve_profile_for_guest(&profiles, "claude-opus-4-6", "-vat", GuestKind::Claude)
+            .unwrap();
         assert_eq!(r3.profile.id, "claude");
 
-        let r4 =
-            resolve_profile_for_model(&profiles, "codex-work/custom-model-vat", "-vat").unwrap();
+        let r4 = resolve_profile_for_guest(
+            &profiles,
+            "codex-work/custom-model-vat",
+            "-vat",
+            GuestKind::Codex,
+        )
+        .unwrap();
         assert_eq!(r4.profile.id, "codex-work");
         assert_eq!(r4.upstream_model, "custom-model");
         assert_eq!(r4.exposed_model, "custom-model-vat");
 
-        let r5 = resolve_profile_for_model(&profiles, "unknown-model", "-vat").unwrap();
+        let r5 = resolve_profile_for_guest(&profiles, "unknown-model", "-vat", GuestKind::Claude)
+            .unwrap();
         assert_eq!(r5.profile.id, "claude");
+
+        // Cross-protocol / cross-guest routing MUST be rejected (no protocol translation).
+        assert!(matches!(
+            resolve_profile_for_guest(&profiles, "gpt-5.4-vat", "-vat", GuestKind::Claude),
+            Err(ProfileRouteError::ProtocolMismatch {
+                required_guest: GuestKind::Claude,
+                matched_guest: GuestKind::Codex,
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_profile_for_guest(
+                &profiles,
+                "gemini-3.1-pro-preview-vat",
+                "-vat",
+                GuestKind::Codex
+            ),
+            Err(ProfileRouteError::ProtocolMismatch {
+                required_guest: GuestKind::Codex,
+                matched_guest: GuestKind::Antigravity,
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_profile_for_guest(
+                &profiles,
+                "claude/claude-opus-4-6",
+                "-vat",
+                GuestKind::Antigravity
+            ),
+            Err(ProfileRouteError::ProtocolMismatch {
+                required_guest: GuestKind::Antigravity,
+                matched_guest: GuestKind::Claude,
+                ..
+            })
+        ));
+        // Even if only Claude is configured, requesting Codex/Antigravity endpoints or models fails.
+        let claude_only = vec![profiles[0].clone()];
+        assert!(matches!(
+            resolve_profile_for_guest(&claude_only, "gpt-5.4", "-vat", GuestKind::Claude),
+            Err(ProfileRouteError::ProtocolMismatch {
+                required_guest: GuestKind::Claude,
+                matched_guest: GuestKind::Codex,
+                matched_profile_id: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_profile_for_guest(&claude_only, "", "-vat", GuestKind::Codex),
+            Err(ProfileRouteError::NoEnabledProfileForGuest {
+                required_guest: GuestKind::Codex
+            })
+        ));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
