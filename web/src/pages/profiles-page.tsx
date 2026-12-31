@@ -1,4 +1,5 @@
 import { useMemo, useState } from "react";
+import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ColumnDef } from "@tanstack/react-table";
 import { Fingerprint, Globe, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Star, Trash2 } from "lucide-react";
@@ -52,6 +53,7 @@ interface ProfileFormState {
   exposed_models: string;
   kvm_rootfs_path: string;
   egress_allow: string;
+  egress_proxy_id: string;
   upstream_proxy_url: string;
   egress_preflight_required: boolean;
   auto_align_timezone: boolean;
@@ -76,6 +78,7 @@ function defaultFormForKind(kind: GuestKind): ProfileFormState {
     exposed_models: "",
     kvm_rootfs_path: "",
     egress_allow: "",
+    egress_proxy_id: "",
     upstream_proxy_url: "",
     egress_preflight_required: false,
     auto_align_timezone: true,
@@ -98,6 +101,7 @@ function profileToForm(p: ProfileView): ProfileFormState {
     exposed_models: formatLines(p.exposed_models),
     kvm_rootfs_path: p.kvm_rootfs_path ?? "",
     egress_allow: formatLines(p.egress_allow),
+    egress_proxy_id: p.egress_proxy_id ?? "",
     upstream_proxy_url: p.upstream_proxy_url ?? "",
     egress_preflight_required: Boolean(p.egress_preflight_required),
     auto_align_timezone: p.auto_align_timezone ?? true,
@@ -120,7 +124,8 @@ function formToPayload(form: ProfileFormState): GuestProfileInput {
     exposed_models: parseListInput(form.exposed_models),
     kvm_rootfs_path: form.kvm_rootfs_path.trim() || null,
     egress_allow: parseListInput(form.egress_allow),
-    upstream_proxy_url: form.upstream_proxy_url.trim() || null,
+    egress_proxy_id: form.egress_proxy_id.trim() || null,
+    upstream_proxy_url: form.egress_proxy_id.trim() ? null : (form.upstream_proxy_url.trim() || null),
     egress_preflight_required: form.egress_preflight_required,
     auto_align_timezone: form.auto_align_timezone,
     guest_timezone: form.guest_timezone.trim() || null,
@@ -171,6 +176,12 @@ export function ProfilesPage() {
     queryFn: vatApi.listProfiles,
     refetchInterval: 8_000,
   });
+
+  const proxiesQuery = useQuery({
+    queryKey: ["egress-proxies"],
+    queryFn: vatApi.listEgressProxies,
+  });
+  const managedProxies = proxiesQuery.data?.proxies ?? [];
 
   const invalidateAll = () => {
     queryClient.invalidateQueries({ queryKey: ["profiles"] });
@@ -330,36 +341,32 @@ export function ProfilesPage() {
         cell: ({ row }) => {
           const p = row.original;
           return (
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-1.5">
+            <div className="space-y-0.5 min-w-[120px]">
+              <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-mono text-xs font-semibold">{p.id}</span>
                 {p.is_default && (
-                  <Badge variant="default" className="text-[10px]">
+                  <Badge variant="default" className="text-[10px] whitespace-nowrap shrink-0">
                     {t("statusDefault")}
                   </Badge>
                 )}
               </div>
-              <div className="text-xs text-muted-foreground">{p.label}</div>
+              <div className="text-xs text-muted-foreground truncate max-w-[160px]">{p.label}</div>
             </div>
           );
         },
       },
       {
-        accessorKey: "guest_kind",
-        header: t("profilesColKind"),
-        cell: ({ row }) => (
-          <Badge variant="secondary" className="font-mono text-xs">
-            {row.original.guest_kind}
-          </Badge>
-        ),
-      },
-      {
         id: "program",
         header: t("profilesColProgram"),
         cell: ({ row }) => (
-          <div className="space-y-0.5 font-mono text-xs">
-            <div>{row.original.guest_program}</div>
-            <div className="text-[11px] text-muted-foreground">
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5">
+              <Badge variant="secondary" className="font-mono text-[11px] whitespace-nowrap">
+                {row.original.guest_kind}
+              </Badge>
+              <span className="font-mono text-xs">{row.original.guest_program}</span>
+            </div>
+            <div className="font-mono text-[11px] text-muted-foreground">
               {row.original.driver_mode}
             </div>
           </div>
@@ -369,12 +376,12 @@ export function ProfilesPage() {
         id: "routing",
         header: t("profilesColRouting"),
         cell: ({ row }) => (
-          <div className="flex flex-wrap gap-1 max-w-xs">
+          <div className="flex flex-wrap gap-1 max-w-[175px]">
             {row.original.effective_model_patterns.map((pat) => (
               <Badge
                 key={pat}
                 variant="outline"
-                className="font-mono text-[11px]"
+                className="font-mono text-[11px] whitespace-nowrap"
               >
                 {pat}
               </Badge>
@@ -389,7 +396,10 @@ export function ProfilesPage() {
           const a = row.original.auth;
           return (
             <div className="space-y-0.5">
-              <Badge variant={a.configured ? "default" : "muted"} className="text-[11px]">
+              <Badge
+                variant={a.configured ? "default" : "muted"}
+                className="text-[11px] whitespace-nowrap"
+              >
                 {a.configured
                   ? a.expired
                     ? t("statusExpired")
@@ -397,28 +407,11 @@ export function ProfilesPage() {
                   : t("statusUnconfigured")}
               </Badge>
               {a.masked_preview && (
-                <div className="font-mono text-[11px] text-muted-foreground">
+                <div className="font-mono text-[11px] text-muted-foreground truncate max-w-[110px]">
                   {a.masked_preview}
                 </div>
               )}
             </div>
-          );
-        },
-      },
-      {
-        id: "identity",
-        header: t("profilesColIdentity"),
-        cell: ({ row }) => {
-          const id = row.original.guest_identity;
-          return id ? (
-            <div className="space-y-0.5">
-              <div className="font-mono text-xs font-medium">{id.hostname}</div>
-              <div className="text-[11px] text-muted-foreground truncate max-w-[170px]">
-                {id.manufacturer} · {id.product_name}
-              </div>
-            </div>
-          ) : (
-            <span className="text-xs text-muted-foreground">—</span>
           );
         },
       },
@@ -429,23 +422,28 @@ export function ProfilesPage() {
           const p = row.original;
           const pf = p.egress_preflight_status;
           return (
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-1">
+            <div className="space-y-0.5 min-w-[130px]">
+              <div className="flex items-center gap-1 flex-wrap">
                 <Badge
                   variant={p.egress_gate_open ? "secondary" : "default"}
-                  className="text-[10px]"
+                  className="text-[10px] whitespace-nowrap"
                 >
                   {p.egress_gate_open
                     ? t("egressGateOpen")
                     : t("egressGateClosed")}
                 </Badge>
                 {pf?.country_code && (
-                  <Badge variant="outline" className="font-mono text-[10px]">
+                  <Badge variant="outline" className="font-mono text-[10px] whitespace-nowrap">
                     {pf.country_code}
                   </Badge>
                 )}
               </div>
-              <div className="font-mono text-[11px] text-muted-foreground truncate max-w-[180px]">
+              {p.egress_proxy && (
+                <div className="text-[11px] font-medium truncate max-w-[170px]" title={p.egress_proxy.proxy_hint}>
+                  {p.egress_proxy.label}
+                </div>
+              )}
+              <div className="font-mono text-[11px] text-muted-foreground truncate max-w-[170px]">
                 {pf?.exit_ip ?? p.effective_timezone ?? "—"}
                 {pf?.exit_ip && p.effective_timezone
                   ? ` · ${p.effective_timezone}`
@@ -461,7 +459,7 @@ export function ProfilesPage() {
         cell: ({ row }) => {
           const p = row.original;
           return (
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1.5 whitespace-nowrap">
               <Switch
                 checked={p.enabled}
                 onCheckedChange={(checked) =>
@@ -469,9 +467,6 @@ export function ProfilesPage() {
                 }
                 aria-label={t("fieldEnabled")}
               />
-              <span className="text-xs text-muted-foreground">
-                {p.enabled ? t("statusEnabled") : t("statusDisabled")}
-              </span>
             </div>
           );
         },
@@ -482,10 +477,10 @@ export function ProfilesPage() {
         cell: ({ row }) => {
           const p = row.original;
           return (
-            <div className="flex items-center gap-1">
+            <div className="flex items-center gap-1 whitespace-nowrap">
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon"
                 disabled={p.is_default}
                 title={p.is_default ? t("statusDefault") : t("profilesSetDefault")}
                 onClick={() =>
@@ -507,28 +502,31 @@ export function ProfilesPage() {
                 <span>{t("profilesAuth")}</span>
               </Button>
               <Button
-                variant="outline"
-                size="sm"
+                variant="ghost"
+                size="icon"
+                title={t("identityInspect")}
+                aria-label={t("identityInspect")}
                 onClick={() => {
                   setInspectError(null);
                   setInspectProfile(p);
                 }}
               >
                 <Fingerprint className="h-3.5 w-3.5" />
-                <span>{t("identityInspect")}</span>
-              </Button>
-              <Button
-                variant="outline"
-                size="sm"
-                onClick={() => openEdit(p)}
-              >
-                <Pencil className="h-3.5 w-3.5" />
-                <span>{t("profilesEdit")}</span>
               </Button>
               <Button
                 variant="ghost"
-                size="sm"
+                size="icon"
+                title={t("profilesEdit")}
+                aria-label={t("profilesEdit")}
+                onClick={() => openEdit(p)}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
                 title={t("profilesDelete")}
+                aria-label={t("profilesDelete")}
                 onClick={() => setDeletingProfile(p)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
@@ -550,7 +548,7 @@ export function ProfilesPage() {
           </h2>
           <p className="text-sm text-muted-foreground">{t("profilesDesc")}</p>
         </div>
-        <Button onClick={openCreate}>
+        <Button onClick={openCreate} className="w-full sm:w-auto shrink-0">
           <Plus className="h-4 w-4" />
           <span>{t("profilesAdd")}</span>
         </Button>
@@ -564,18 +562,161 @@ export function ProfilesPage() {
 
       <div className="flex items-center gap-3">
         <Input
-          className="max-w-sm"
+          className="sm:max-w-sm"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           placeholder={t("profilesSearchPlaceholder")}
         />
       </div>
 
-      <DataTable
-        columns={columns}
-        data={filteredProfiles}
-        emptyMessage={t("loading")}
-      />
+      {/* Desktop table */}
+      <div className="hidden md:block">
+        <DataTable
+          columns={columns}
+          data={filteredProfiles}
+          emptyMessage={t("loading")}
+        />
+      </div>
+
+      {/* Mobile card list */}
+      <div className="space-y-3 md:hidden">
+        {filteredProfiles.length === 0 ? (
+          <div className="rounded-xl border border-border bg-background px-4 py-8 text-center text-sm text-muted-foreground">
+            {t("loading")}
+          </div>
+        ) : (
+          filteredProfiles.map((p) => {
+            const pf = p.egress_preflight_status;
+            return (
+              <div
+                key={p.id}
+                className="rounded-xl border border-border bg-background p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 space-y-0.5">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="font-mono text-sm font-semibold">{p.id}</span>
+                      {p.is_default && (
+                        <Badge variant="default" className="text-[10px] whitespace-nowrap">
+                          {t("statusDefault")}
+                        </Badge>
+                      )}
+                      <Badge variant="secondary" className="font-mono text-[11px] whitespace-nowrap">
+                        {p.guest_kind}
+                      </Badge>
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      {p.label} · <span className="font-mono">{p.guest_program}</span> ({p.driver_mode})
+                    </div>
+                  </div>
+                  <Switch
+                    checked={p.enabled}
+                    onCheckedChange={(checked) =>
+                      quickUpdateMutation.mutate({ ...p, enabled: checked })
+                    }
+                    aria-label={t("fieldEnabled")}
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <Badge
+                    variant={p.auth.configured ? "default" : "muted"}
+                    className="text-[11px] whitespace-nowrap"
+                  >
+                    {p.auth.configured
+                      ? p.auth.expired
+                        ? t("statusExpired")
+                        : t("statusConfigured")
+                      : t("statusUnconfigured")}
+                  </Badge>
+                  <Badge
+                    variant={p.egress_gate_open ? "secondary" : "default"}
+                    className="text-[11px] whitespace-nowrap"
+                  >
+                    {p.egress_gate_open ? t("egressGateOpen") : t("egressGateClosed")}
+                  </Badge>
+                  {p.egress_proxy && (
+                    <Badge variant="outline" className="text-[11px] max-w-full truncate">
+                      {p.egress_proxy.label}
+                    </Badge>
+                  )}
+                  {pf?.country_code && (
+                    <Badge variant="outline" className="font-mono text-[11px] whitespace-nowrap">
+                      {pf.country_code}
+                    </Badge>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap gap-1">
+                  {p.effective_model_patterns.map((pat) => (
+                    <Badge
+                      key={pat}
+                      variant="outline"
+                      className="font-mono text-[11px] whitespace-nowrap"
+                    >
+                      {pat}
+                    </Badge>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openAuth(p)}
+                  >
+                    <KeyRound className="h-3.5 w-3.5" />
+                    <span>{t("profilesAuth")}</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => {
+                      setInspectError(null);
+                      setInspectProfile(p);
+                    }}
+                  >
+                    <Fingerprint className="h-3.5 w-3.5" />
+                    <span>{t("identityInspect")}</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openEdit(p)}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>{t("profilesEdit")}</span>
+                  </Button>
+                  {!p.is_default && (
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      title={t("profilesSetDefault")}
+                      onClick={() =>
+                        quickUpdateMutation.mutate({
+                          ...p,
+                          is_default: true,
+                          enabled: true,
+                        })
+                      }
+                    >
+                      <Star className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    title={t("profilesDelete")}
+                    onClick={() => setDeletingProfile(p)}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
 
       {/* Create / Edit Guest Profile Dialog */}
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
@@ -747,16 +888,59 @@ export function ProfilesPage() {
             </div>
 
             <div className="space-y-1.5 sm:col-span-2">
-              <label className="text-xs font-medium">
-                {t("fieldUpstreamProxy")}
-              </label>
-              <Input
-                value={form.upstream_proxy_url}
-                onChange={(e) =>
-                  setForm({ ...form, upstream_proxy_url: e.target.value })
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="text-xs font-medium">
+                  {t("profilesFieldEgressProxy")}
+                </label>
+                <Link
+                  to="/proxies"
+                  onClick={() => setEditorOpen(false)}
+                  className="text-xs underline text-muted-foreground hover:text-foreground"
+                >
+                  {t("profilesManageProxiesLink")}
+                </Link>
+              </div>
+              <Select
+                value={form.egress_proxy_id || "__none__"}
+                onValueChange={(val) =>
+                  setForm({
+                    ...form,
+                    egress_proxy_id: val === "__none__" ? "" : val,
+                  })
                 }
-                placeholder="http://127.0.0.1:7890"
-              />
+              >
+                <SelectTrigger>
+                  <SelectValue placeholder={t("profilesNoEgressProxy")} />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="__none__">
+                    {t("profilesNoEgressProxy")}
+                  </SelectItem>
+                  {managedProxies.map((px) => {
+                    const st = px.probe_status;
+                    const suffix =
+                      st?.state === "passed" && st.exit_ip
+                        ? ` · ${st.exit_ip}${st.country_code ? ` (${st.country_code})` : ""}`
+                        : "";
+                    return (
+                      <SelectItem key={px.id} value={px.id}>
+                        {px.label} ({px.proxy_hint}){suffix}
+                      </SelectItem>
+                    );
+                  })}
+                </SelectContent>
+              </Select>
+              {!form.egress_proxy_id && form.upstream_proxy_url && (
+                <div className="pt-1">
+                  <Input
+                    value={form.upstream_proxy_url}
+                    onChange={(e) =>
+                      setForm({ ...form, upstream_proxy_url: e.target.value })
+                    }
+                    placeholder="http://127.0.0.1:7890"
+                  />
+                </div>
+              )}
             </div>
 
             <div className="space-y-1.5">
@@ -864,20 +1048,80 @@ export function ProfilesPage() {
           {authError && <Alert variant="error">{authError}</Alert>}
 
           {authProfile && (
-            <div className="flex items-center justify-between rounded-md border bg-muted/40 px-3 py-2 text-xs">
-              <span>{t("authCurrentStatus")}</span>
-              <div className="flex items-center gap-2 font-mono">
-                <Badge
-                  variant={authProfile.auth.configured ? "default" : "muted"}
-                >
-                  {authProfile.auth.configured
-                    ? authProfile.auth.mode
-                    : t("statusUnconfigured")}
-                </Badge>
-                {authProfile.auth.masked_preview && (
-                  <span>{authProfile.auth.masked_preview}</span>
-                )}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2 text-xs">
+                <span>{t("authCurrentStatus")}</span>
+                <div className="flex items-center gap-2 font-mono">
+                  <Badge
+                    variant={authProfile.auth.configured ? "default" : "muted"}
+                  >
+                    {authProfile.auth.configured
+                      ? authProfile.auth.mode
+                      : t("statusUnconfigured")}
+                  </Badge>
+                  {authProfile.auth.masked_preview && (
+                    <span>{authProfile.auth.masked_preview}</span>
+                  )}
+                </div>
               </div>
+
+              {authProfile.egress_proxy ? (
+                <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span>
+                      {t("authProxyBannerBound")}{" "}
+                      <span className="font-medium">{authProfile.egress_proxy.label}</span>{" "}
+                      <span className="font-mono text-muted-foreground">
+                        ({authProfile.egress_proxy.proxy_hint})
+                      </span>
+                    </span>
+                    {authProfile.egress_proxy.probe_status?.state === "passed" ? (
+                      <Badge variant="default" className="font-mono text-[10px]">
+                        {authProfile.egress_proxy.probe_status.exit_ip}
+                        {authProfile.egress_proxy.probe_status.country_code
+                          ? ` (${authProfile.egress_proxy.probe_status.country_code})`
+                          : ""}
+                      </Badge>
+                    ) : (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={preflightMutation.isPending}
+                        onClick={async () => {
+                          try {
+                            setAuthError(null);
+                            const updated = await vatApi.runProfilePreflight(authProfile.id);
+                            setAuthProfile(updated);
+                            invalidateAll();
+                          } catch (err) {
+                            setAuthError((err as Error).message);
+                          }
+                        }}
+                      >
+                        {t("authProxyProbeNow")}
+                      </Button>
+                    )}
+                  </div>
+                  {authProfile.egress_proxy.probe_status?.state !== "passed" && (
+                    <div className="text-[11px] text-muted-foreground">
+                      {t("authProxyBannerUnverified")}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <Alert variant="error" className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                  <span className="text-xs leading-relaxed">{t("authProxyBannerUnbound")}</span>
+                  <Button
+                    asChild
+                    size="sm"
+                    variant="outline"
+                    className="shrink-0"
+                    onClick={() => setAuthProfile(null)}
+                  >
+                    <Link to="/proxies">{t("authProxyGoBind")}</Link>
+                  </Button>
+                </Alert>
+              )}
             </div>
           )}
 
@@ -985,8 +1229,10 @@ export function ProfilesPage() {
                   onClick={async () => {
                     try {
                       setAuthError(null);
-                      const started = await vatApi.startDeviceAuth(
-                        authLabel || authProfile?.label,
+                      if (!authProfile) return;
+                      const started = await vatApi.startProfileDeviceAuth(
+                        authProfile.id,
+                        authLabel || authProfile.label,
                       );
                       setDeviceStart(started);
                       setDeviceStatus(null);

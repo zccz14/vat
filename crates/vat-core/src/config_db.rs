@@ -60,6 +60,8 @@ pub struct GuestProfile {
     #[serde(default)]
     pub egress_allow: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guest_identity: Option<GuestIdentity>,
@@ -187,6 +189,8 @@ pub struct GuestProfileInput {
     #[serde(default)]
     pub egress_allow: Vec<String>,
     #[serde(default)]
+    pub egress_proxy_id: Option<String>,
+    #[serde(default)]
     pub upstream_proxy_url: Option<String>,
     #[serde(default)]
     pub egress_preflight_required: bool,
@@ -203,6 +207,76 @@ fn default_true() -> bool {
 }
 
 /// API-safe view combining a `GuestProfile` with its redacted credential status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EgressProxyRecord {
+    pub id: String,
+    pub label: String,
+    pub proxy_url: String,
+    pub insecure_skip_verify: bool,
+    pub probe_status: Option<EgressPreflightStatus>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl EgressProxyRecord {
+    pub fn to_upstream_config(&self) -> Result<UpstreamProxyConfig, ConfigDbError> {
+        let mut cfg = UpstreamProxyConfig::parse(&self.proxy_url)
+            .map_err(|e| ConfigDbError::InvalidInput(format!("proxy_url: {e}")))?;
+        cfg.insecure_skip_verify = self.insecure_skip_verify;
+        Ok(cfg)
+    }
+
+    pub fn to_view(&self, profiles_count: usize) -> EgressProxyView {
+        let proxy_hint = UpstreamProxyConfig::parse(&self.proxy_url)
+            .map(|c| c.redacted_url())
+            .unwrap_or_else(|_| "<invalid-proxy>".to_string());
+        EgressProxyView {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            proxy_hint,
+            insecure_skip_verify: self.insecure_skip_verify,
+            probe_status: self.probe_status.clone(),
+            profiles_count,
+            created_at_ms: self.created_at_ms,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EgressProxyView {
+    pub id: String,
+    pub label: String,
+    pub proxy_hint: String,
+    pub insecure_skip_verify: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_status: Option<EgressPreflightStatus>,
+    pub profiles_count: usize,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EgressProxyInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    pub proxy_url: String,
+    #[serde(default)]
+    pub insecure_skip_verify: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EgressProxyUpdateInput {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub insecure_skip_verify: Option<bool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileView {
     #[serde(flatten)]
@@ -214,6 +288,8 @@ pub struct ProfileView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_locale: Option<String>,
     pub egress_gate_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy: Option<EgressProxyView>,
     pub auth: AuthStatus,
 }
 
@@ -547,6 +623,15 @@ impl ConfigDb {
                 value TEXT NOT NULL,
                 updated_at_ms INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS egress_proxies (
+                id TEXT PRIMARY KEY,
+                label TEXT NOT NULL,
+                proxy_url TEXT NOT NULL,
+                insecure_skip_verify INTEGER NOT NULL DEFAULT 0,
+                probe_status_json TEXT,
+                created_at_ms INTEGER NOT NULL,
+                updated_at_ms INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS guest_profiles (
                 id TEXT PRIMARY KEY,
                 label TEXT NOT NULL,
@@ -560,6 +645,7 @@ impl ConfigDb {
                 exposed_models_json TEXT NOT NULL DEFAULT '[]',
                 kvm_rootfs_path TEXT,
                 egress_allow_json TEXT NOT NULL DEFAULT '[]',
+                egress_proxy_id TEXT REFERENCES egress_proxies(id) ON DELETE SET NULL,
                 upstream_proxy_url TEXT,
                 guest_identity_json TEXT,
                 egress_preflight_required INTEGER NOT NULL DEFAULT 0,
@@ -586,7 +672,7 @@ impl ConfigDb {
             conn: Mutex::new(conn),
         };
         db.backfill_missing_identities()?;
-        db.set_meta("schema_version", "2")?;
+        db.set_meta("schema_version", "3")?;
         harden_sqlite_file_modes(path);
         Ok(db)
     }
@@ -650,7 +736,7 @@ impl ConfigDb {
         let mut stmt = conn.prepare(
             "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                     driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                    egress_allow_json, upstream_proxy_url, guest_identity_json,
+                    egress_allow_json, egress_proxy_id, upstream_proxy_url, guest_identity_json,
                     egress_preflight_required, auto_align_timezone, guest_timezone,
                     guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
              FROM guest_profiles
@@ -670,7 +756,7 @@ impl ConfigDb {
             .query_row(
                 "SELECT id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                         driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                        egress_allow_json, upstream_proxy_url, guest_identity_json,
+                        egress_allow_json, egress_proxy_id, upstream_proxy_url, guest_identity_json,
                         egress_preflight_required, auto_align_timezone, guest_timezone,
                         guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
                  FROM guest_profiles WHERE id = ?1",
@@ -724,6 +810,12 @@ impl ConfigDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let egress_proxy_id = input
+            .egress_proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase());
         let upstream_proxy_url = input
             .upstream_proxy_url
             .as_deref()
@@ -772,15 +864,42 @@ impl ConfigDb {
         let mut conn = self.conn.lock().expect("config_db mutex poisoned");
         let tx = conn.transaction()?;
 
+        let bound_proxy_probe_json: Option<String> = if let Some(pid) = egress_proxy_id.as_deref() {
+            let row: Option<Option<String>> = tx
+                .query_row(
+                    "SELECT probe_status_json FROM egress_proxies WHERE id = ?1",
+                    [pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match row {
+                Some(probe_json) => probe_json,
+                None => {
+                    return Err(ConfigDbError::InvalidInput(format!(
+                        "egress_proxy_id `{pid}` does not exist"
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
         let existing_count: i64 =
             tx.query_row("SELECT COUNT(*) FROM guest_profiles", [], |r| r.get(0))?;
-        type ExistingRow = (i64, i64, Option<String>, Option<String>, Option<String>);
+        type ExistingRow = (
+            i64,
+            i64,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
         let existing_row: Option<ExistingRow> = tx
             .query_row(
-                "SELECT created_at_ms, is_default, guest_identity_json, upstream_proxy_url, egress_preflight_json
+                "SELECT created_at_ms, is_default, guest_identity_json, egress_proxy_id, upstream_proxy_url, egress_preflight_json
                  FROM guest_profiles WHERE id = ?1",
                 [&id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .optional()?;
 
@@ -789,7 +908,7 @@ impl ConfigDb {
         } else {
             existing_row
                 .as_ref()
-                .is_some_and(|(_, was_def, _, _, _)| *was_def != 0)
+                .is_some_and(|(_, was_def, _, _, _, _)| *was_def != 0)
         };
         if is_default {
             tx.execute(
@@ -800,32 +919,32 @@ impl ConfigDb {
 
         let created_at_ms = existing_row
             .as_ref()
-            .map(|(c, _, _, _, _)| *c)
+            .map(|(c, _, _, _, _, _)| *c)
             .unwrap_or(now);
         let guest_identity_json = existing_row
             .as_ref()
-            .and_then(|(_, _, id_json, _, _)| id_json.clone())
+            .and_then(|(_, _, id_json, _, _, _)| id_json.clone())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
                 serde_json::to_string(&GuestIdentity::generate())
                     .expect("GuestIdentity serializes cleanly")
             });
-        // Reset persisted egress preflight status whenever upstream_proxy_url changes
-        // so the fail-closed gate must be re-verified against the new proxy.
         let egress_preflight_json = match existing_row.as_ref() {
-            Some((_, _, _, old_proxy, old_preflight)) if *old_proxy == upstream_proxy_url => {
-                old_preflight.clone()
+            Some((_, _, _, old_pid, old_url, old_pf))
+                if *old_pid == egress_proxy_id && *old_url == upstream_proxy_url =>
+            {
+                old_pf.clone().or(bound_proxy_probe_json)
             }
-            _ => None,
+            _ => bound_proxy_probe_json,
         };
         tx.execute(
             "INSERT INTO guest_profiles (
                 id, label, guest_kind, enabled, is_default, guest_program, guest_args_json,
                 driver_mode, model_patterns_json, exposed_models_json, kvm_rootfs_path,
-                egress_allow_json, upstream_proxy_url, guest_identity_json,
+                egress_allow_json, egress_proxy_id, upstream_proxy_url, guest_identity_json,
                 egress_preflight_required, auto_align_timezone, guest_timezone,
                 guest_locale, egress_preflight_json, created_at_ms, updated_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
             ON CONFLICT(id) DO UPDATE SET
                 label = excluded.label,
                 guest_kind = excluded.guest_kind,
@@ -838,6 +957,7 @@ impl ConfigDb {
                 exposed_models_json = excluded.exposed_models_json,
                 kvm_rootfs_path = excluded.kvm_rootfs_path,
                 egress_allow_json = excluded.egress_allow_json,
+                egress_proxy_id = excluded.egress_proxy_id,
                 upstream_proxy_url = excluded.upstream_proxy_url,
                 guest_identity_json = excluded.guest_identity_json,
                 egress_preflight_required = excluded.egress_preflight_required,
@@ -859,6 +979,7 @@ impl ConfigDb {
                 exposed_models_json,
                 kvm_rootfs_path,
                 egress_allow_json,
+                egress_proxy_id,
                 upstream_proxy_url,
                 guest_identity_json,
                 if input.egress_preflight_required { 1_i64 } else { 0_i64 },
@@ -1065,8 +1186,288 @@ impl ConfigDb {
         Ok(())
     }
 
+    pub fn list_egress_proxies(&self) -> Result<Vec<EgressProxyView>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.label, p.proxy_url, p.insecure_skip_verify, p.probe_status_json,
+                    p.created_at_ms, p.updated_at_ms,
+                    (SELECT COUNT(*) FROM guest_profiles g WHERE g.egress_proxy_id = p.id) AS profiles_count
+             FROM egress_proxies p
+             ORDER BY p.created_at_ms ASC, p.id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let rec = row_to_egress_proxy(r)?;
+            let count: i64 = r.get(7)?;
+            Ok(rec.to_view(count.max(0) as usize))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_egress_proxy(&self, id: &str) -> Result<Option<EgressProxyRecord>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let rec = conn
+            .query_row(
+                "SELECT id, label, proxy_url, insecure_skip_verify, probe_status_json,
+                        created_at_ms, updated_at_ms
+                 FROM egress_proxies WHERE id = ?1",
+                [id],
+                row_to_egress_proxy,
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn get_egress_proxy_view(
+        &self,
+        id: &str,
+    ) -> Result<Option<EgressProxyView>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let view = conn
+            .query_row(
+                "SELECT p.id, p.label, p.proxy_url, p.insecure_skip_verify, p.probe_status_json,
+                        p.created_at_ms, p.updated_at_ms,
+                        (SELECT COUNT(*) FROM guest_profiles g WHERE g.egress_proxy_id = p.id) AS profiles_count
+                 FROM egress_proxies p WHERE p.id = ?1",
+                [id],
+                |r| {
+                    let rec = row_to_egress_proxy(r)?;
+                    let count: i64 = r.get(7)?;
+                    Ok(rec.to_view(count.max(0) as usize))
+                },
+            )
+            .optional()?;
+        Ok(view)
+    }
+
+    pub fn create_egress_proxy(
+        &self,
+        input: EgressProxyInput,
+    ) -> Result<EgressProxyView, ConfigDbError> {
+        let proxy_url = input.proxy_url.trim().to_string();
+        let parsed = UpstreamProxyConfig::parse(&proxy_url)
+            .map_err(|e| ConfigDbError::InvalidInput(format!("proxy_url: {e}")))?;
+        let id = match input.id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => validate_profile_id(raw)?,
+            None => format!("px-{}", &uuid::Uuid::new_v4().simple().to_string()[..10]),
+        };
+        let label = input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| parsed.redacted_url());
+        let now = now_unix_ms();
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let exists: bool = conn
+            .query_row("SELECT 1 FROM egress_proxies WHERE id = ?1", [&id], |_| {
+                Ok(true)
+            })
+            .optional()?
+            .unwrap_or(false);
+        if exists {
+            return Err(ConfigDbError::InvalidInput(format!(
+                "egress proxy `{id}` already exists"
+            )));
+        }
+        conn.execute(
+            "INSERT INTO egress_proxies (
+                id, label, proxy_url, insecure_skip_verify, probe_status_json, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
+            params![id, label, proxy_url, if input.insecure_skip_verify { 1_i64 } else { 0_i64 }, now, now],
+        )?;
+        drop(conn);
+        self.get_egress_proxy_view(&id)?
+            .ok_or_else(|| ConfigDbError::NotFound(id))
+    }
+
+    pub fn update_egress_proxy(
+        &self,
+        id: &str,
+        input: EgressProxyUpdateInput,
+    ) -> Result<(EgressProxyView, Vec<String>), ConfigDbError> {
+        let now = now_unix_ms();
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let tx = conn.transaction()?;
+        let existing: Option<EgressProxyRecord> = tx
+            .query_row(
+                "SELECT id, label, proxy_url, insecure_skip_verify, probe_status_json,
+                        created_at_ms, updated_at_ms
+                 FROM egress_proxies WHERE id = ?1",
+                [id],
+                row_to_egress_proxy,
+            )
+            .optional()?;
+        let Some(existing) = existing else {
+            return Err(ConfigDbError::NotFound(id.to_string()));
+        };
+        let next_url = match input
+            .proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => {
+                UpstreamProxyConfig::parse(raw)
+                    .map_err(|e| ConfigDbError::InvalidInput(format!("proxy_url: {e}")))?;
+                raw.to_string()
+            }
+            None => existing.proxy_url.clone(),
+        };
+        let next_insecure = input
+            .insecure_skip_verify
+            .unwrap_or(existing.insecure_skip_verify);
+        let next_label = match input.label.as_deref().map(str::trim) {
+            Some(s) if !s.is_empty() => s.to_string(),
+            _ => existing.label.clone(),
+        };
+        let endpoint_changed =
+            next_url != existing.proxy_url || next_insecure != existing.insecure_skip_verify;
+        let next_probe_json = if endpoint_changed {
+            None
+        } else {
+            existing
+                .probe_status
+                .as_ref()
+                .and_then(|s| serde_json::to_string(s).ok())
+        };
+        tx.execute(
+            "UPDATE egress_proxies
+             SET label = ?1, proxy_url = ?2, insecure_skip_verify = ?3,
+                 probe_status_json = ?4, updated_at_ms = ?5
+             WHERE id = ?6",
+            params![
+                next_label,
+                next_url,
+                if next_insecure { 1_i64 } else { 0_i64 },
+                next_probe_json,
+                now,
+                id
+            ],
+        )?;
+        let affected_profiles: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM guest_profiles WHERE egress_proxy_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if endpoint_changed && !affected_profiles.is_empty() {
+            tx.execute(
+                "UPDATE guest_profiles SET egress_preflight_json = NULL, updated_at_ms = ?1
+                 WHERE egress_proxy_id = ?2",
+                params![now, id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        let view = self
+            .get_egress_proxy_view(id)?
+            .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?;
+        Ok((view, affected_profiles))
+    }
+
+    pub fn delete_egress_proxy(&self, id: &str) -> Result<(bool, Vec<String>), ConfigDbError> {
+        let now = now_unix_ms();
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let tx = conn.transaction()?;
+        let affected_profiles: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM guest_profiles WHERE egress_proxy_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !affected_profiles.is_empty() {
+            tx.execute(
+                "UPDATE guest_profiles
+                 SET egress_proxy_id = NULL, egress_preflight_json = NULL, updated_at_ms = ?1
+                 WHERE egress_proxy_id = ?2",
+                params![now, id],
+            )?;
+        }
+        let rows = tx.execute("DELETE FROM egress_proxies WHERE id = ?1", [id])?;
+        tx.commit()?;
+        Ok((rows > 0, affected_profiles))
+    }
+
+    pub fn set_egress_proxy_probe_status(
+        &self,
+        id: &str,
+        status: &EgressPreflightStatus,
+    ) -> Result<(EgressProxyView, Vec<String>), ConfigDbError> {
+        if self.get_egress_proxy(id)?.is_none() {
+            return Err(ConfigDbError::NotFound(id.to_string()));
+        }
+        let status_json = serde_json::to_string(status)
+            .map_err(|e| ConfigDbError::InvalidInput(e.to_string()))?;
+        let now = now_unix_ms();
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE egress_proxies SET probe_status_json = ?1, updated_at_ms = ?2 WHERE id = ?3",
+            params![status_json, now, id],
+        )?;
+        let affected_profiles: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT id FROM guest_profiles WHERE egress_proxy_id = ?1")?;
+            let rows = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        if !affected_profiles.is_empty() {
+            tx.execute(
+                "UPDATE guest_profiles SET egress_preflight_json = ?1, updated_at_ms = ?2
+                 WHERE egress_proxy_id = ?3",
+                params![status_json, now, id],
+            )?;
+        }
+        tx.commit()?;
+        drop(conn);
+        let view = self
+            .get_egress_proxy_view(id)?
+            .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?;
+        Ok((view, affected_profiles))
+    }
+
+    pub fn resolve_profile_upstream_proxy(
+        &self,
+        profile: &GuestProfile,
+        fallback: Option<UpstreamProxyConfig>,
+    ) -> Result<(Option<UpstreamProxyConfig>, Option<EgressProxyView>), ConfigDbError> {
+        if let Some(pid) = profile
+            .egress_proxy_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rec = self.get_egress_proxy(pid)?.ok_or_else(|| {
+                ConfigDbError::InvalidInput(format!("bound egress proxy `{pid}` does not exist"))
+            })?;
+            let cfg = rec.to_upstream_config()?;
+            let view = self.get_egress_proxy_view(pid)?;
+            return Ok((Some(cfg), view));
+        }
+        if let Some(url) = profile
+            .upstream_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let cfg = UpstreamProxyConfig::parse(url)
+                .map_err(|e| ConfigDbError::InvalidInput(format!("upstream_proxy_url: {e}")))?;
+            return Ok((Some(cfg), None));
+        }
+        Ok((fallback, None))
+    }
+
     pub fn profile_view(&self, profile: GuestProfile) -> Result<ProfileView, ConfigDbError> {
         let auth = self.profile_auth_status(&profile)?;
+        let egress_proxy = match profile.egress_proxy_id.as_deref() {
+            Some(pid) if !pid.trim().is_empty() => self.get_egress_proxy_view(pid)?,
+            _ => None,
+        };
         let effective_model_patterns = profile.effective_model_patterns();
         let effective_exposed_models = profile.effective_exposed_models();
         let effective_timezone = profile.effective_timezone();
@@ -1079,6 +1480,7 @@ impl ConfigDb {
             effective_timezone,
             effective_locale,
             egress_gate_open,
+            egress_proxy,
             auth,
         })
     }
@@ -1123,6 +1525,10 @@ fn migrate_guest_profiles_schema(conn: &Connection) -> Result<(), ConfigDbError>
         (
             "egress_preflight_json",
             "ALTER TABLE guest_profiles ADD COLUMN egress_preflight_json TEXT",
+        ),
+        (
+            "egress_proxy_id",
+            "ALTER TABLE guest_profiles ADD COLUMN egress_proxy_id TEXT REFERENCES egress_proxies(id) ON DELETE SET NULL",
         ),
     ];
     for (col, sql) in migrations {
@@ -1176,6 +1582,22 @@ fn parse_guest_kind(raw: &str) -> GuestKind {
     }
 }
 
+fn row_to_egress_proxy(r: &rusqlite::Row<'_>) -> rusqlite::Result<EgressProxyRecord> {
+    let insecure_int: i64 = r.get(3)?;
+    let probe_json: Option<String> = r.get(4)?;
+    Ok(EgressProxyRecord {
+        id: r.get(0)?,
+        label: r.get(1)?,
+        proxy_url: r.get(2)?,
+        insecure_skip_verify: insecure_int != 0,
+        probe_status: probe_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok()),
+        created_at_ms: r.get(5)?,
+        updated_at_ms: r.get(6)?,
+    })
+}
+
 fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
     let guest_kind_str: String = r.get(2)?;
     let enabled_int: i64 = r.get(3)?;
@@ -1185,10 +1607,10 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
     let patterns_json: String = r.get(8)?;
     let models_json: String = r.get(9)?;
     let egress_json: String = r.get(11)?;
-    let identity_json: Option<String> = r.get(13)?;
-    let preflight_req_int: i64 = r.get(14)?;
-    let auto_tz_int: i64 = r.get(15)?;
-    let preflight_json: Option<String> = r.get(18)?;
+    let identity_json: Option<String> = r.get(14)?;
+    let preflight_req_int: i64 = r.get(15)?;
+    let auto_tz_int: i64 = r.get(16)?;
+    let preflight_json: Option<String> = r.get(19)?;
 
     Ok(GuestProfile {
         id: r.get(0)?,
@@ -1203,19 +1625,20 @@ fn row_to_profile(r: &rusqlite::Row<'_>) -> rusqlite::Result<GuestProfile> {
         exposed_models: serde_json::from_str(&models_json).unwrap_or_default(),
         kvm_rootfs_path: r.get(10)?,
         egress_allow: serde_json::from_str(&egress_json).unwrap_or_default(),
-        upstream_proxy_url: r.get(12)?,
+        egress_proxy_id: r.get(12)?,
+        upstream_proxy_url: r.get(13)?,
         guest_identity: identity_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
         egress_preflight_required: preflight_req_int != 0,
         auto_align_timezone: auto_tz_int != 0,
-        guest_timezone: r.get(16)?,
-        guest_locale: r.get(17)?,
+        guest_timezone: r.get(17)?,
+        guest_locale: r.get(18)?,
         egress_preflight_status: preflight_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
-        created_at_ms: r.get(19)?,
-        updated_at_ms: r.get(20)?,
+        created_at_ms: r.get(20)?,
+        updated_at_ms: r.get(21)?,
     })
 }
 
@@ -1379,7 +1802,7 @@ mod tests {
         let (dir, path) = temp_db_path("crud");
         let db = ConfigDb::open(&path).unwrap();
         assert_eq!(db.journal_mode().unwrap().to_ascii_lowercase(), "wal");
-        assert_eq!(db.get_meta("schema_version").unwrap().as_deref(), Some("2"));
+        assert_eq!(db.get_meta("schema_version").unwrap().as_deref(), Some("3"));
 
         db.set_meta("site_name", "vat-prod").unwrap();
         assert_eq!(
@@ -1402,6 +1825,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: Some("/srv/vat/claude-rootfs.ext4".to_string()),
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
@@ -1426,6 +1850,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: Some("/srv/vat/codex-rootfs.ext4".to_string()),
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
@@ -1478,6 +1903,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: None,
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
@@ -1499,6 +1925,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: None,
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
@@ -1520,6 +1947,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: None,
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
@@ -1705,6 +2133,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: None,
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: Some("http://127.0.0.1:7890".to_string()),
                 egress_preflight_required: true,
@@ -1765,6 +2194,7 @@ mod tests {
                 model_patterns: vec![],
                 exposed_models: vec![],
                 kvm_rootfs_path: None,
+                egress_proxy_id: None,
                 egress_allow: vec![],
                 upstream_proxy_url: Some("http://127.0.0.1:7891".to_string()),
                 egress_preflight_required: true,

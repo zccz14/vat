@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use vat_core::auth::{AuthStatus, AuthUpdate};
 use vat_core::clock::now_unix_ms;
-use vat_core::config_db::{ConfigDbError, GuestProfileInput};
+use vat_core::config_db::{
+    ConfigDbError, EgressProxyInput, EgressProxyUpdateInput, GuestProfileInput,
+};
 use vat_core::egress::EgressStats;
 use vat_core::fs_layout::{GuestKind, ToolSpec};
 use vat_core::oauth::{
@@ -76,6 +78,18 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
         .route("/v1/telemetry", get(get_telemetry))
         .route("/v1/monitor", get(get_monitor))
         .route("/v1/monitor/events", delete(clear_monitor_events))
+        .route(
+            "/v1/egress-proxies",
+            get(list_egress_proxies).post(create_egress_proxy),
+        )
+        .route("/v1/egress-proxies/probe", post(probe_egress_proxy_url))
+        .route(
+            "/v1/egress-proxies/{id}",
+            get(get_egress_proxy)
+                .put(update_egress_proxy)
+                .delete(delete_egress_proxy),
+        )
+        .route("/v1/egress-proxies/{id}/probe", post(probe_egress_proxy))
         .route("/v1/profiles", get(list_profiles).post(create_profile))
         .route(
             "/v1/profiles/{id}",
@@ -90,6 +104,10 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
         .route(
             "/v1/profiles/{id}/auth/oauth/callback",
             post(complete_profile_oauth_callback),
+        )
+        .route(
+            "/v1/profiles/{id}/auth/device/start",
+            post(start_profile_device_login),
         )
         .route(
             "/v1/profiles/{id}/identity/rotate",
@@ -407,7 +425,7 @@ async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Response 
     }
     let auth_configured = state.api_key.is_some() || state.admin_key.is_some();
     if auth_configured && check_admin_key_only(&state, &headers).is_err() {
-        return Json(json!({ "status": "ok" })).into_response();
+        return Json(json!({ "status": "ok", "auth_required": true })).into_response();
     }
     let overview = state.manager.overview().await;
     let profiles_count = overview.profiles.len();
@@ -681,6 +699,149 @@ async fn clear_profile_auth(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ProxyProbeUrlRequest {
+    proxy_url: String,
+    #[serde(default)]
+    insecure_skip_verify: bool,
+    #[serde(default)]
+    probe_urls: Option<Vec<String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ProxyProbeSavedRequest {
+    #[serde(default)]
+    probe_urls: Option<Vec<String>>,
+}
+
+async fn list_egress_proxies(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.list_egress_proxies() {
+        Ok(items) => Json(json!({
+            "db_path": state.manager.db().path().display().to_string(),
+            "proxies": items,
+        }))
+        .into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn get_egress_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.get_egress_proxy(&id) {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => config_db_error_response(ConfigDbError::NotFound(id)),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn create_egress_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(input): Json<EgressProxyInput>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.create_egress_proxy(input) {
+        Ok(view) => (StatusCode::CREATED, Json(view)).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn update_egress_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(input): Json<EgressProxyUpdateInput>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.update_egress_proxy(&id, input).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn delete_egress_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state.manager.delete_egress_proxy(&id).await {
+        Ok(true) => Json(json!({ "deleted": true, "id": id })).into_response(),
+        Ok(false) => config_db_error_response(ConfigDbError::NotFound(id)),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn probe_egress_proxy_url(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ProxyProbeUrlRequest>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    match state
+        .manager
+        .probe_egress_proxy_url(&req.proxy_url, req.insecure_skip_verify, req.probe_urls)
+        .await
+    {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+async fn probe_egress_proxy(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Option<Json<ProxyProbeSavedRequest>>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    let probe_urls = payload.and_then(|Json(p)| p.probe_urls);
+    match state.manager.probe_egress_proxy(&id, probe_urls).await {
+        Ok(view) => Json(view).into_response(),
+        Err(err) => config_db_error_response(err),
+    }
+}
+
+fn resolve_login_proxy_for_profile(
+    state: &AppState,
+    profile_id: &str,
+) -> Result<Option<vat_core::egress::UpstreamProxyConfig>, Response> {
+    let (upstream, _proxy_view, profile) =
+        match state.manager.resolve_profile_upstream_proxy(profile_id) {
+            Ok(v) => v,
+            Err(err) => return Err(config_db_error_response(err)),
+        };
+    if profile.egress_preflight_required && !profile.egress_gate_open() {
+        return Err(anthropic_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            format!(
+                "profile `{profile_id}` requires a passed egress proxy probe before login; verify its bound egress proxy first"
+            ),
+        ));
+    }
+    Ok(upstream)
+}
+
 async fn complete_profile_oauth_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -690,12 +851,46 @@ async fn complete_profile_oauth_callback(
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    match state.manager.oauth().exchange_oauth_callback(req).await {
+    let upstream = match resolve_login_proxy_for_profile(&state, &id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    match state
+        .manager
+        .oauth()
+        .exchange_oauth_callback_with_proxy(req, Some(upstream))
+        .await
+    {
         Ok(update) => match state.manager.update_profile_auth(&id, update) {
             Ok(status) => Json(status).into_response(),
             Err(err) => config_db_error_response(err),
         },
         Err(msg) => anthropic_error_response(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
+    }
+}
+
+async fn start_profile_device_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    payload: Option<Json<DeviceAuthStartRequest>>,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    let upstream = match resolve_login_proxy_for_profile(&state, &id) {
+        Ok(u) => u,
+        Err(resp) => return resp,
+    };
+    let label = payload.and_then(|Json(req)| req.label);
+    match state
+        .manager
+        .oauth()
+        .start_device_auth_isolated_with_proxy(label, Some(upstream))
+        .await
+    {
+        Ok(started) => Json(started).into_response(),
+        Err(msg) => anthropic_error_response(StatusCode::BAD_GATEWAY, "api_error", msg),
     }
 }
 
@@ -848,7 +1043,19 @@ async fn complete_oauth_callback(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| state.manager.default_profile().map(|p| p.id));
-    match state.manager.oauth().exchange_oauth_callback(req).await {
+    let upstream_override = match target_profile.as_deref() {
+        Some(pid) => match resolve_login_proxy_for_profile(&state, pid) {
+            Ok(u) => Some(u),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+    match state
+        .manager
+        .oauth()
+        .exchange_oauth_callback_with_proxy(req, upstream_override)
+        .await
+    {
         Ok(update) => {
             if let Some(pid) = target_profile {
                 match state.manager.update_profile_auth(&pid, update) {
@@ -877,16 +1084,34 @@ async fn complete_oauth_callback(
 async fn start_device_login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<ProfileQuery>,
     payload: Option<Json<DeviceAuthStartRequest>>,
 ) -> Response {
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    let label = payload.and_then(|Json(req)| req.label);
+    let (label, body_profile_id) = match payload {
+        Some(Json(req)) => (req.label, req.profile_id),
+        None => (None, None),
+    };
+    let target_profile = body_profile_id
+        .or(query.profile_id)
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| state.manager.default_profile().map(|p| p.id));
+    let upstream_override = match target_profile.as_deref() {
+        Some(pid) => match resolve_login_proxy_for_profile(&state, pid) {
+            Ok(u) => Some(u),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
     match state
         .manager
         .oauth()
-        .start_device_auth_isolated(label)
+        .start_device_auth_isolated_with_proxy(label, upstream_override)
         .await
     {
         Ok(started) => Json(started).into_response(),
@@ -1640,11 +1865,20 @@ mod tests {
             .unwrap();
         assert_eq!(hz_unauth.status(), StatusCode::OK);
         let hz_unauth_json = read_json(hz_unauth).await;
-        assert_eq!(hz_unauth_json, json!({"status": "ok"}));
+        assert_eq!(
+            hz_unauth_json,
+            json!({"status": "ok", "auth_required": true})
+        );
 
         // 2. Inference key cannot access control-plane routes (403 Forbidden),
         //    but CAN access /v1/models (200 OK).
-        for uri in ["/v1/profiles", "/v1/vats", "/v1/meta", "/v1/monitor"] {
+        for uri in [
+            "/v1/egress-proxies",
+            "/v1/profiles",
+            "/v1/vats",
+            "/v1/meta",
+            "/v1/monitor",
+        ] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -2081,6 +2315,143 @@ mod tests {
                 "expected protocol mismatch message for {uri}, got: {text}"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn managed_egress_proxies_crud_binding_and_login_gate() {
+        let dir = std::env::temp_dir().join(format!("vat-egress-proxies-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = VatConfig::new(dir.clone(), PathBuf::from("vat-oracle"), "true");
+        cfg.enable_egress_proxy = false;
+        cfg.enable_otel = false;
+        let manager = Arc::new(VatManager::new(cfg).await.unwrap());
+        let app = build_app_with_auth(
+            Arc::clone(&manager),
+            GatewayAuthConfig {
+                api_key: Some("sk_test".to_string()),
+                admin_key: Some("adm_test".to_string()),
+                enforce_loopback_host: true,
+            },
+        );
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/egress-proxies")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "adm_test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "us-home",
+                            "label": "US Residential",
+                            "proxy_url": "https://secretuser:supersecret@us.example.com:8443",
+                            "insecure_skip_verify": false
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created = read_json(res).await;
+        assert_eq!(created["id"], "us-home");
+        assert_eq!(created["label"], "US Residential");
+        assert_eq!(created["profiles_count"], 0);
+        let hint = created["proxy_hint"].as_str().unwrap();
+        assert!(
+            !hint.contains("supersecret"),
+            "plaintext password must be redacted: {hint}"
+        );
+        assert!(hint.contains("us.example.com:8443"));
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "adm_test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "codex-us",
+                            "label": "Codex US",
+                            "guest_kind": "codex",
+                            "enabled": true,
+                            "egress_proxy_id": "us-home",
+                            "egress_preflight_required": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let prof = read_json(res).await;
+        assert_eq!(prof["egress_proxy_id"], "us-home");
+        assert_eq!(prof["egress_proxy"]["id"], "us-home");
+        assert_eq!(prof["egress_proxy"]["profiles_count"], 1);
+        assert_eq!(prof["egress_gate_open"], false);
+
+        // Device login must fail closed (400) while preflight is required & unprobed
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/profiles/codex-us/auth/device/start")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "adm_test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({"label": "us-acct"}).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+        // Delete proxy unbinds referencing profile
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/v1/egress-proxies/us-home")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "adm_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/v1/profiles/codex-us")
+                    .header("host", "127.0.0.1:8787")
+                    .header("x-admin-key", "adm_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let prof_after = read_json(res).await;
+        assert!(
+            prof_after.get("egress_proxy_id").is_none() || prof_after["egress_proxy_id"].is_null()
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
