@@ -5,7 +5,7 @@ import {
   Activity,
   Box,
   Cpu,
-  Database,
+  KeyRound,
   Globe,
   Languages,
   Lock,
@@ -53,7 +53,7 @@ const navGroups: { labelKey: I18nKey; items: NavItem[] }[] = [
   },
   {
     labelKey: "navGroupConfig",
-    items: [{ to: "/settings", labelKey: "navSettings", icon: Database }],
+    items: [{ to: "/settings", labelKey: "navSettings", icon: KeyRound }],
   },
 ];
 

@@ -40,6 +40,45 @@ import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 
+const AGENT_OPTIONS: { kind: GuestKind; title: string; subtitle: string }[] = [
+  { kind: "claude", title: "Claude Code", subtitle: "Anthropic" },
+  { kind: "codex", title: "Codex", subtitle: "OpenAI" },
+  { kind: "antigravity", title: "Antigravity", subtitle: "Google" },
+];
+
+function agentTitle(kind: GuestKind): string {
+  return AGENT_OPTIONS.find((o) => o.kind === kind)?.title ?? kind;
+}
+
+function generateProfileId(kind: GuestKind, label: string): string {
+  const slug = label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 20);
+  const rand = Math.random().toString(36).slice(2, 6);
+  return slug ? `${kind}-${slug}-${rand}` : `${kind}-${rand}`;
+}
+
+function detectAuthMode(guestKind: GuestKind, raw: string): AuthMode {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      if ("claudeAiOauth" in obj) return "credentials_json";
+      if ("tokens" in obj || "OPENAI_API_KEY" in obj || "auth_mode" in obj) {
+        return "codex_auth_json";
+      }
+    } catch {
+      // fall through
+    }
+    return guestKind === "codex" ? "codex_auth_json" : "credentials_json";
+  }
+  if (trimmed.startsWith("sk-ant-oat")) return "oauth_token";
+  return "api_key";
+}
+
 interface ProfileFormState {
   id: string;
   label: string;
@@ -111,9 +150,11 @@ function profileToForm(p: ProfileView): ProfileFormState {
 }
 
 function formToPayload(form: ProfileFormState): GuestProfileInput {
+  const proxyId = form.egress_proxy_id.trim() || null;
+  const id = form.id.trim() || generateProfileId(form.guest_kind, form.label);
   return {
-    id: form.id.trim(),
-    label: form.label.trim() || null,
+    id,
+    label: form.label.trim() || agentTitle(form.guest_kind),
     guest_kind: form.guest_kind,
     enabled: form.enabled,
     is_default: form.is_default,
@@ -124,10 +165,10 @@ function formToPayload(form: ProfileFormState): GuestProfileInput {
     exposed_models: parseListInput(form.exposed_models),
     kvm_rootfs_path: form.kvm_rootfs_path.trim() || null,
     egress_allow: parseListInput(form.egress_allow),
-    egress_proxy_id: form.egress_proxy_id.trim() || null,
-    upstream_proxy_url: form.egress_proxy_id.trim() ? null : (form.upstream_proxy_url.trim() || null),
-    egress_preflight_required: form.egress_preflight_required,
-    auto_align_timezone: form.auto_align_timezone,
+    egress_proxy_id: proxyId,
+    upstream_proxy_url: proxyId ? null : (form.upstream_proxy_url.trim() || null),
+    egress_preflight_required: Boolean(proxyId),
+    auto_align_timezone: true,
     guest_timezone: form.guest_timezone.trim() || null,
     guest_locale: form.guest_locale.trim() || null,
   };
@@ -149,9 +190,7 @@ export function ProfilesPage() {
 
   // Auth dialog state
   const [authProfile, setAuthProfile] = useState<ProfileView | null>(null);
-  const [authMode, setAuthMode] = useState<AuthMode>("api_key");
   const [authSecret, setAuthSecret] = useState("");
-  const [authLabel, setAuthLabel] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
   const [oauthStart, setOauthStart] = useState<OAuthStartResponse | null>(null);
   const [oauthCallback, setOauthCallback] = useState("");
@@ -303,7 +342,11 @@ export function ProfilesPage() {
 
   const openCreate = () => {
     setEditingId(null);
-    setForm(defaultFormForKind("claude"));
+    const defaultProxyId =
+      managedProxies.find((px) => px.probe_status?.state === "passed")?.id ??
+      managedProxies[0]?.id ??
+      "";
+    setForm({ ...defaultFormForKind("claude"), egress_proxy_id: defaultProxyId });
     setEditorError(null);
     setEditorOpen(true);
   };
@@ -317,15 +360,7 @@ export function ProfilesPage() {
 
   const openAuth = (p: ProfileView) => {
     setAuthProfile(p);
-    setAuthMode(
-      p.guest_kind === "codex"
-        ? "codex_auth_json"
-        : p.auth.mode !== "none"
-          ? p.auth.mode
-          : "api_key",
-    );
     setAuthSecret("");
-    setAuthLabel(p.auth.label ?? "");
     setAuthError(null);
     setOauthStart(null);
     setOauthCallback("");
@@ -356,37 +391,12 @@ export function ProfilesPage() {
         },
       },
       {
-        id: "program",
-        header: t("profilesColProgram"),
+        accessorKey: "guest_kind",
+        header: t("profilesTypeLabel"),
         cell: ({ row }) => (
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5">
-              <Badge variant="secondary" className="font-mono text-[11px] whitespace-nowrap">
-                {row.original.guest_kind}
-              </Badge>
-              <span className="font-mono text-xs">{row.original.guest_program}</span>
-            </div>
-            <div className="font-mono text-[11px] text-muted-foreground">
-              {row.original.driver_mode}
-            </div>
-          </div>
-        ),
-      },
-      {
-        id: "routing",
-        header: t("profilesColRouting"),
-        cell: ({ row }) => (
-          <div className="flex flex-wrap gap-1 max-w-[175px]">
-            {row.original.effective_model_patterns.map((pat) => (
-              <Badge
-                key={pat}
-                variant="outline"
-                className="font-mono text-[11px] whitespace-nowrap"
-              >
-                {pat}
-              </Badge>
-            ))}
-          </div>
+          <Badge variant="secondary" className="text-xs whitespace-nowrap">
+            {agentTitle(row.original.guest_kind)}
+          </Badge>
         ),
       },
       {
@@ -647,18 +657,6 @@ export function ProfilesPage() {
                   )}
                 </div>
 
-                <div className="flex flex-wrap gap-1">
-                  {p.effective_model_patterns.map((pat) => (
-                    <Badge
-                      key={pat}
-                      variant="outline"
-                      className="font-mono text-[11px] whitespace-nowrap"
-                    >
-                      {pat}
-                    </Badge>
-                  ))}
-                </div>
-
                 <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-border">
                   <Button
                     variant="outline"
@@ -720,174 +718,87 @@ export function ProfilesPage() {
 
       {/* Create / Edit Guest Profile Dialog */}
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
-        <DialogContent>
+        <DialogContent className="max-w-md">
           <DialogHeader>
             <DialogTitle>
               {editingId ? t("profilesDialogEdit") : t("profilesDialogCreate")}
             </DialogTitle>
-            <DialogDescription>{t("profilesDesc")}</DialogDescription>
+            <DialogDescription>{t("profilesAutoDefaultsHint")}</DialogDescription>
           </DialogHeader>
 
           {editorError && <Alert variant="error">{editorError}</Alert>}
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">{t("fieldId")}</label>
-              <Input
-                value={form.id}
-                disabled={Boolean(editingId)}
-                onChange={(e) => setForm({ ...form, id: e.target.value })}
-                placeholder="codex-prod"
-              />
-              <p className="text-[11px] text-muted-foreground">
-                {t("fieldIdHint")}
-              </p>
-            </div>
+          <div className="space-y-4">
+            {!editingId ? (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">
+                  {t("profilesTypeLabel")}
+                </label>
+                <div className="grid grid-cols-3 gap-2">
+                  {AGENT_OPTIONS.map((opt) => {
+                    const selected = form.guest_kind === opt.kind;
+                    const defaultProg =
+                      opt.kind === "codex"
+                        ? "codex"
+                        : opt.kind === "antigravity"
+                          ? "agy"
+                          : "claude";
+                    const defaultDrv: DriverMode =
+                      opt.kind === "codex" ? "per-turn" : "persistent";
+                    return (
+                      <button
+                        key={opt.kind}
+                        type="button"
+                        onClick={() =>
+                          setForm({
+                            ...form,
+                            guest_kind: opt.kind,
+                            guest_program: defaultProg,
+                            driver_mode: defaultDrv,
+                          })
+                        }
+                        className={`rounded-lg border px-3 py-2.5 text-left transition-colors cursor-pointer ${
+                          selected
+                            ? "border-primary bg-primary text-primary-foreground"
+                            : "border-border bg-background hover:bg-muted"
+                        }`}
+                      >
+                        <div className="text-xs font-semibold leading-tight">
+                          {opt.title}
+                        </div>
+                        <div
+                          className={`mt-0.5 text-[11px] ${
+                            selected
+                              ? "text-primary-foreground/75"
+                              : "text-muted-foreground"
+                          }`}
+                        >
+                          {opt.subtitle}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="flex items-center justify-between rounded-md border bg-muted/30 px-3 py-2 text-xs">
+                <span className="text-muted-foreground">
+                  {t("profilesTypeLabel")}
+                </span>
+                <Badge variant="secondary">{agentTitle(form.guest_kind)}</Badge>
+              </div>
+            )}
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium">{t("fieldLabel")}</label>
               <Input
                 value={form.label}
                 onChange={(e) => setForm({ ...form, label: e.target.value })}
-                placeholder="OpenAI Codex Production"
+                placeholder={t("profilesNamePlaceholder")}
               />
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldGuestKind")}
-              </label>
-              <Select
-                value={form.guest_kind}
-                onValueChange={(val: GuestKind) => {
-                  const defaultProg =
-                    val === "codex"
-                      ? "codex"
-                      : val === "antigravity"
-                        ? "agy"
-                        : "claude";
-                  const defaultDrv: DriverMode =
-                    val === "codex" ? "per-turn" : "persistent";
-                  setForm({
-                    ...form,
-                    guest_kind: val,
-                    guest_program: editingId ? form.guest_program : defaultProg,
-                    driver_mode: editingId ? form.driver_mode : defaultDrv,
-                  });
-                }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="claude">claude (Claude Code)</SelectItem>
-                  <SelectItem value="codex">codex (OpenAI Codex CLI)</SelectItem>
-                  <SelectItem value="antigravity">
-                    antigravity (Google Antigravity CLI)
-                  </SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldDriverMode")}
-              </label>
-              <Select
-                value={form.driver_mode}
-                onValueChange={(val: DriverMode) =>
-                  setForm({ ...form, driver_mode: val })
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="persistent">persistent</SelectItem>
-                  <SelectItem value="per-turn">per-turn</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldGuestProgram")}
-              </label>
-              <Input
-                value={form.guest_program}
-                onChange={(e) =>
-                  setForm({ ...form, guest_program: e.target.value })
-                }
-                placeholder="claude / codex / agy"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldKvmRootfs")}
-              </label>
-              <Input
-                value={form.kvm_rootfs_path}
-                onChange={(e) =>
-                  setForm({ ...form, kvm_rootfs_path: e.target.value })
-                }
-                placeholder="/var/lib/vat/rootfs-codex.ext4"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldModelPatterns")}
-              </label>
-              <Textarea
-                value={form.model_patterns}
-                onChange={(e) =>
-                  setForm({ ...form, model_patterns: e.target.value })
-                }
-                placeholder="gpt-*, o3*"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldExposedModels")}
-              </label>
-              <Textarea
-                value={form.exposed_models}
-                onChange={(e) =>
-                  setForm({ ...form, exposed_models: e.target.value })
-                }
-                placeholder="gpt-6.3-astra, gpt-5.4"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldEgressAllow")}
-              </label>
-              <Textarea
-                value={form.egress_allow}
-                onChange={(e) =>
-                  setForm({ ...form, egress_allow: e.target.value })
-                }
-                placeholder="api.openai.com:443"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldGuestArgs")}
-              </label>
-              <Textarea
-                value={form.guest_args}
-                onChange={(e) =>
-                  setForm({ ...form, guest_args: e.target.value })
-                }
-                placeholder="--verbose"
-              />
-            </div>
-
-            <div className="space-y-1.5 sm:col-span-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="text-xs font-medium">
                   {t("profilesFieldEgressProxy")}
@@ -924,89 +835,13 @@ export function ProfilesPage() {
                         : "";
                     return (
                       <SelectItem key={px.id} value={px.id}>
-                        {px.label} ({px.proxy_hint}){suffix}
+                        {px.label}
+                        {suffix}
                       </SelectItem>
                     );
                   })}
                 </SelectContent>
               </Select>
-              {!form.egress_proxy_id && form.upstream_proxy_url && (
-                <div className="pt-1">
-                  <Input
-                    value={form.upstream_proxy_url}
-                    onChange={(e) =>
-                      setForm({ ...form, upstream_proxy_url: e.target.value })
-                    }
-                    placeholder="http://127.0.0.1:7890"
-                  />
-                </div>
-              )}
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldGuestTimezone")}
-              </label>
-              <Input
-                value={form.guest_timezone}
-                onChange={(e) =>
-                  setForm({ ...form, guest_timezone: e.target.value })
-                }
-                placeholder="America/Los_Angeles"
-              />
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium">
-                {t("fieldGuestLocale")}
-              </label>
-              <Input
-                value={form.guest_locale}
-                onChange={(e) =>
-                  setForm({ ...form, guest_locale: e.target.value })
-                }
-                placeholder="en_US.UTF-8"
-              />
-            </div>
-
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 sm:col-span-2">
-              <span className="text-xs font-medium">
-                {t("fieldEgressPreflightRequired")}
-              </span>
-              <Switch
-                checked={form.egress_preflight_required}
-                onCheckedChange={(v) =>
-                  setForm({ ...form, egress_preflight_required: v })
-                }
-              />
-            </div>
-
-            <div className="flex items-center justify-between rounded-md border px-3 py-2 sm:col-span-2">
-              <span className="text-xs font-medium">
-                {t("fieldAutoAlignTimezone")}
-              </span>
-              <Switch
-                checked={form.auto_align_timezone}
-                onCheckedChange={(v) =>
-                  setForm({ ...form, auto_align_timezone: v })
-                }
-              />
-            </div>
-
-            <div className="flex items-center justify-between rounded-md border px-3 py-2">
-              <span className="text-xs font-medium">{t("fieldEnabled")}</span>
-              <Switch
-                checked={form.enabled}
-                onCheckedChange={(v) => setForm({ ...form, enabled: v })}
-              />
-            </div>
-
-            <div className="flex items-center justify-between rounded-md border px-3 py-2">
-              <span className="text-xs font-medium">{t("fieldIsDefault")}</span>
-              <Switch
-                checked={form.is_default}
-                onCheckedChange={(v) => setForm({ ...form, is_default: v })}
-              />
             </div>
           </div>
 
@@ -1125,214 +960,219 @@ export function ProfilesPage() {
             </div>
           )}
 
-          <Tabs defaultValue="manual">
-            <TabsList>
-              <TabsTrigger value="manual">{t("authOAuthTab")}</TabsTrigger>
-              {authProfile?.guest_kind === "codex" && (
+          {authProfile?.guest_kind === "codex" ? (
+            <Tabs defaultValue="codex_oauth">
+              <TabsList>
                 <TabsTrigger value="codex_oauth">
-                  {t("authCodexOAuthTab")}
+                  {t("authOneClickTab")}
                 </TabsTrigger>
-              )}
-            </TabsList>
+                <TabsTrigger value="manual">
+                  {t("authManualPasteTab")}
+                </TabsTrigger>
+              </TabsList>
 
-            <TabsContent value="manual" className="space-y-4">
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium">{t("authMode")}</label>
-                <Select
-                  value={authMode}
-                  onValueChange={(v: AuthMode) => setAuthMode(v)}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="api_key">api_key</SelectItem>
-                    <SelectItem value="oauth_token">oauth_token</SelectItem>
-                    <SelectItem value="credentials_json">
-                      credentials_json
-                    </SelectItem>
-                    <SelectItem value="codex_auth_json">
-                      codex_auth_json
-                    </SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium">{t("authSecret")}</label>
-                <Textarea
-                  className="font-mono text-xs min-h-[110px]"
-                  value={authSecret}
-                  onChange={(e) => setAuthSecret(e.target.value)}
-                  placeholder={t("authSecretPlaceholder")}
-                />
-              </div>
-
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium">{t("authLabel")}</label>
-                <Input
-                  value={authLabel}
-                  onChange={(e) => setAuthLabel(e.target.value)}
-                  placeholder="Account label"
-                />
-              </div>
-
-              <DialogFooter>
-                {authProfile?.auth.configured && (
+              <TabsContent value="codex_oauth" className="space-y-4">
+                <div className="flex flex-wrap gap-2">
                   <Button
-                    variant="destructive"
-                    disabled={clearAuthMutation.isPending}
-                    onClick={() =>
-                      authProfile && clearAuthMutation.mutate(authProfile.id)
-                    }
-                  >
-                    {t("authClear")}
-                  </Button>
-                )}
-                <Button
-                  disabled={saveAuthMutation.isPending || !authProfile}
-                  onClick={() =>
-                    authProfile &&
-                    saveAuthMutation.mutate({
-                      id: authProfile.id,
-                      mode: authMode,
-                      secret: authSecret,
-                      label: authLabel,
-                    })
-                  }
-                >
-                  {t("authSave")}
-                </Button>
-              </DialogFooter>
-            </TabsContent>
-
-            <TabsContent value="codex_oauth" className="space-y-4">
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  variant="outline"
-                  onClick={async () => {
-                    try {
-                      setAuthError(null);
-                      const started = await vatApi.startOAuth(
-                        authLabel || authProfile?.label,
-                      );
-                      setOauthStart(started);
-                    } catch (err) {
-                      setAuthError((err as Error).message);
-                    }
-                  }}
-                >
-                  {t("authOAuthStart")}
-                </Button>
-                <Button
-                  variant="outline"
-                  onClick={async () => {
-                    try {
-                      setAuthError(null);
-                      if (!authProfile) return;
-                      const started = await vatApi.startProfileDeviceAuth(
-                        authProfile.id,
-                        authLabel || authProfile.label,
-                      );
-                      setDeviceStart(started);
-                      setDeviceStatus(null);
-                    } catch (err) {
-                      setAuthError((err as Error).message);
-                    }
-                  }}
-                >
-                  {t("authDeviceStart")}
-                </Button>
-              </div>
-
-              {oauthStart && (
-                <div className="space-y-3 rounded-md border p-3 text-xs">
-                  <a
-                    href={oauthStart.authorize_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block break-all font-mono underline"
-                  >
-                    {oauthStart.authorize_url}
-                  </a>
-                  <Input
-                    value={oauthCallback}
-                    onChange={(e) => setOauthCallback(e.target.value)}
-                    placeholder={t("authOAuthCallbackUrl")}
-                  />
-                  <Button
-                    size="sm"
                     onClick={async () => {
-                      if (!authProfile) return;
                       try {
                         setAuthError(null);
-                        await vatApi.completeProfileOAuth(authProfile.id, {
-                          session_id: oauthStart.session_id,
-                          callback_url: oauthCallback.trim(),
-                          label: authLabel || authProfile.label,
-                        });
-                        setAuthProfile(null);
-                        invalidateAll();
+                        const started = await vatApi.startProfileDeviceAuth(
+                          authProfile.id,
+                          authProfile.label,
+                        );
+                        setDeviceStart(started);
+                        setDeviceStatus(null);
                       } catch (err) {
                         setAuthError((err as Error).message);
                       }
                     }}
                   >
-                    {t("authOAuthComplete")}
+                    {t("authDeviceStart")}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    onClick={async () => {
+                      try {
+                        setAuthError(null);
+                        const started = await vatApi.startOAuth(
+                          authProfile.label,
+                        );
+                        setOauthStart(started);
+                      } catch (err) {
+                        setAuthError((err as Error).message);
+                      }
+                    }}
+                  >
+                    {t("authOAuthStart")}
                   </Button>
                 </div>
-              )}
 
-              {deviceStart && (
-                <div className="space-y-2 rounded-md border p-3 text-xs">
-                  <div>
-                    <span className="text-muted-foreground">
-                      {t("authDeviceCode")}:{" "}
-                    </span>
-                    <span className="font-mono text-sm font-bold">
-                      {deviceStart.user_code}
-                    </span>
+                {deviceStart && (
+                  <div className="space-y-2 rounded-md border p-3 text-xs">
+                    <div>
+                      <span className="text-muted-foreground">
+                        {t("authDeviceCode")}:{" "}
+                      </span>
+                      <span className="font-mono text-sm font-bold">
+                        {deviceStart.user_code}
+                      </span>
+                    </div>
+                    <a
+                      href={deviceStart.verification_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block break-all font-mono underline"
+                    >
+                      {deviceStart.verification_url}
+                    </a>
+                    <div className="flex items-center gap-2 pt-1">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={async () => {
+                          try {
+                            const st = await vatApi.pollDeviceAuth(
+                              deviceStart.session_id,
+                              authProfile.id,
+                            );
+                            setDeviceStatus(st);
+                            if (st.status === "completed") {
+                              invalidateAll();
+                            }
+                          } catch (err) {
+                            setAuthError((err as Error).message);
+                          }
+                        }}
+                      >
+                        {t("refresh")}
+                      </Button>
+                      {deviceStatus && (
+                        <Badge variant="outline" className="font-mono">
+                          {deviceStatus.status}
+                        </Badge>
+                      )}
+                    </div>
                   </div>
-                  <a
-                    href={deviceStart.verification_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="block break-all font-mono underline"
-                  >
-                    {deviceStart.verification_url}
-                  </a>
-                  <div className="flex items-center gap-2 pt-1">
+                )}
+
+                {oauthStart && (
+                  <div className="space-y-3 rounded-md border p-3 text-xs">
+                    <a
+                      href={oauthStart.authorize_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="block break-all font-mono underline"
+                    >
+                      {oauthStart.authorize_url}
+                    </a>
+                    <Input
+                      value={oauthCallback}
+                      onChange={(e) => setOauthCallback(e.target.value)}
+                      placeholder={t("authOAuthCallbackUrl")}
+                    />
                     <Button
                       size="sm"
-                      variant="outline"
                       onClick={async () => {
-                        if (!authProfile) return;
                         try {
-                          const st = await vatApi.pollDeviceAuth(
-                            deviceStart.session_id,
-                            authProfile.id,
-                          );
-                          setDeviceStatus(st);
-                          if (st.status === "completed") {
-                            invalidateAll();
-                          }
+                          setAuthError(null);
+                          await vatApi.completeProfileOAuth(authProfile.id, {
+                            session_id: oauthStart.session_id,
+                            callback_url: oauthCallback.trim(),
+                            label: authProfile.label,
+                          });
+                          setAuthProfile(null);
+                          invalidateAll();
                         } catch (err) {
                           setAuthError((err as Error).message);
                         }
                       }}
                     >
-                      {t("refresh")}
+                      {t("authOAuthComplete")}
                     </Button>
-                    {deviceStatus && (
-                      <Badge variant="outline" className="font-mono">
-                        {deviceStatus.status}
-                      </Badge>
-                    )}
                   </div>
+                )}
+              </TabsContent>
+
+              <TabsContent value="manual" className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium">
+                    {t("authAutoPasteLabel")}
+                  </label>
+                  <Textarea
+                    className="font-mono text-xs min-h-[110px]"
+                    value={authSecret}
+                    onChange={(e) => setAuthSecret(e.target.value)}
+                    placeholder={t("authAutoPastePlaceholder")}
+                  />
                 </div>
-              )}
-            </TabsContent>
-          </Tabs>
+                <DialogFooter>
+                  {authProfile.auth.configured && (
+                    <Button
+                      variant="destructive"
+                      disabled={clearAuthMutation.isPending}
+                      onClick={() => clearAuthMutation.mutate(authProfile.id)}
+                    >
+                      {t("authClear")}
+                    </Button>
+                  )}
+                  <Button
+                    disabled={saveAuthMutation.isPending || !authSecret.trim()}
+                    onClick={() =>
+                      saveAuthMutation.mutate({
+                        id: authProfile.id,
+                        mode: detectAuthMode(authProfile.guest_kind, authSecret),
+                        secret: authSecret,
+                        label: authProfile.label,
+                      })
+                    }
+                  >
+                    {t("authSave")}
+                  </Button>
+                </DialogFooter>
+              </TabsContent>
+            </Tabs>
+          ) : (
+            authProfile && (
+              <div className="space-y-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium">
+                    {t("authAutoPasteLabel")}
+                  </label>
+                  <Textarea
+                    className="font-mono text-xs min-h-[110px]"
+                    value={authSecret}
+                    onChange={(e) => setAuthSecret(e.target.value)}
+                    placeholder={t("authAutoPastePlaceholder")}
+                  />
+                </div>
+                <DialogFooter>
+                  {authProfile.auth.configured && (
+                    <Button
+                      variant="destructive"
+                      disabled={clearAuthMutation.isPending}
+                      onClick={() => clearAuthMutation.mutate(authProfile.id)}
+                    >
+                      {t("authClear")}
+                    </Button>
+                  )}
+                  <Button
+                    disabled={saveAuthMutation.isPending || !authSecret.trim()}
+                    onClick={() =>
+                      saveAuthMutation.mutate({
+                        id: authProfile.id,
+                        mode: detectAuthMode(authProfile.guest_kind, authSecret),
+                        secret: authSecret,
+                        label: authProfile.label,
+                      })
+                    }
+                  >
+                    {t("authSave")}
+                  </Button>
+                </DialogFooter>
+              </div>
+            )
+          )}
         </DialogContent>
       </Dialog>
 
