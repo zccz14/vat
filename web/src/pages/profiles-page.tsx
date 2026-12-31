@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ColumnDef } from "@tanstack/react-table";
-import { Fingerprint, Globe, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Star, Trash2 } from "lucide-react";
+import { Fingerprint, Globe, KeyRound, Pencil, Plus, RefreshCw, ShieldCheck, Trash2 } from "lucide-react";
 import {
   vatApi,
   type AuthMode,
@@ -379,11 +379,6 @@ export function ProfilesPage() {
             <div className="space-y-0.5 min-w-[120px]">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <span className="font-mono text-xs font-semibold">{p.id}</span>
-                {p.is_default && (
-                  <Badge variant="default" className="text-[10px] whitespace-nowrap shrink-0">
-                    {t("statusDefault")}
-                  </Badge>
-                )}
               </div>
               <div className="text-xs text-muted-foreground truncate max-w-[160px]">{p.label}</div>
             </div>
@@ -489,21 +484,6 @@ export function ProfilesPage() {
           return (
             <div className="flex items-center gap-1 whitespace-nowrap">
               <Button
-                variant="ghost"
-                size="icon"
-                disabled={p.is_default}
-                title={p.is_default ? t("statusDefault") : t("profilesSetDefault")}
-                onClick={() =>
-                  quickUpdateMutation.mutate({
-                    ...p,
-                    is_default: true,
-                    enabled: true,
-                  })
-                }
-              >
-                <Star className={p.is_default ? "h-3.5 w-3.5 fill-current" : "h-3.5 w-3.5"} />
-              </Button>
-              <Button
                 variant="outline"
                 size="sm"
                 onClick={() => openAuth(p)}
@@ -606,11 +586,6 @@ export function ProfilesPage() {
                   <div className="min-w-0 space-y-0.5">
                     <div className="flex items-center gap-1.5 flex-wrap">
                       <span className="font-mono text-sm font-semibold">{p.id}</span>
-                      {p.is_default && (
-                        <Badge variant="default" className="text-[10px] whitespace-nowrap">
-                          {t("statusDefault")}
-                        </Badge>
-                      )}
                       <Badge variant="secondary" className="font-mono text-[11px] whitespace-nowrap">
                         {p.guest_kind}
                       </Badge>
@@ -685,22 +660,6 @@ export function ProfilesPage() {
                     <Pencil className="h-3.5 w-3.5" />
                     <span>{t("profilesEdit")}</span>
                   </Button>
-                  {!p.is_default && (
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      title={t("profilesSetDefault")}
-                      onClick={() =>
-                        quickUpdateMutation.mutate({
-                          ...p,
-                          is_default: true,
-                          enabled: true,
-                        })
-                      }
-                    >
-                      <Star className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
                   <Button
                     variant="ghost"
                     size="icon"

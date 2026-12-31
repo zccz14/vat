@@ -182,11 +182,6 @@ export function RuntimePage() {
             <Badge variant="secondary" className="font-mono text-[11px]">
               {row.original.guest_kind}
             </Badge>
-            {row.original.is_default && (
-              <Badge variant="default" className="text-[10px]">
-                {t("statusDefault")}
-              </Badge>
-            )}
           </div>
         ),
       },

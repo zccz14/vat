@@ -223,11 +223,6 @@ export function OverviewPage() {
                     <Badge variant="secondary" className="font-mono text-[11px]">
                       {p.guest_kind}
                     </Badge>
-                    {p.is_default && (
-                      <Badge variant="default" className="text-[10px]">
-                        {t("statusDefault")}
-                      </Badge>
-                    )}
                     <Badge
                       variant={p.auth.configured ? "outline" : "muted"}
                       className="text-[10px]"
