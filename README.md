@@ -114,6 +114,25 @@
   - 三个端点均返回 `x-vat-route` / `x-vat-id` / `x-vat-session-id` / `x-vat-profile-id` / `x-vat-guest-kind` 响应头，且任何跨协议调用均返回 `400` 明确拒绝（`vat` 不承担协议转换职责）。
   - SQLite `app_meta`（`gateway.api_key` / `gateway.admin_key`）或 `--api-key` / `--admin-key`：对推理端点强制常量时间 `x-api-key` / `Authorization: Bearer` / `x-goog-api-key` 校验，与控制面管理密钥分离。
 
+## 客机驱动模式：为什么同时存在 `persistent` 与 `per-turn`？
+
+`vat` 内部通过两种进程驱动模式（`driver_mode`）操纵隔离容器内的官方 Agent CLI。该参数属于**运行时内部实现细节**：控制面板刻意不向普通用户暴露此概念，而是按 Agent 类型自动选择最优默认模式。
+
+### 1. 两种模式分别是什么
+
+| 驱动模式 | 进程生命周期 | 通信方式 | 默认适用的客机 |
+| :--- | :--- | :--- | :--- |
+| **`persistent`（常驻进程）** | 每个会话在 MicroVM 内只拉起**一次** CLI 进程，跨多轮对话持续驻留 | 通过 `stdin` / `stdout` 双向 `stream-json` 长连接持续投递新消息、接收增量事件 | Claude Code（`claude`）、Google Antigravity（`agy`） |
+| **`per-turn`（按轮拉起）** | 每收到一轮新的推理请求，启动一次短命 CLI 子进程，本轮结束即退出 | 首轮执行单次命令（如 `codex exec --json`），后续轮次自动附加会话恢复参数（如 `codex exec resume <thread_id>`）续接历史状态 | OpenAI Codex CLI（`codex`） |
+
+### 2. 为什么必须同时存在这两种模式
+
+根本原因在于 `vat` 的核心设计原则——**绝不魔改官方 CLI，也绝不对上游 HTTPS 流量做 MITM**。宿主机只能顺应各家官方 CLI 自身原生提供的非交互接口：
+
+- **支持双向流式协议的 CLI 走 `persistent`**：Claude Code 与 Antigravity CLI 原生提供 `--input-format stream-json --output-format stream-json`，进程常驻可省去每轮重复启动 Node/运行时、重新解析配置与重新加载会话历史的冷启动延迟。
+- **仅提供单轮批处理命令的 CLI 走 `per-turn`**：OpenAI Codex CLI 的官方非交互模式是面向单轮执行的 `codex exec` / `codex exec resume`，并不暴露稳定的双向常驻 JSON 输入流。强行用伪终端（PTY）去模拟人工敲键盘不仅脆弱、容易在提示符与换行边界失同步，还会破坏确定性状态机；采用原生 `per-turn` 按轮恢复，反而最干净、最稳定。
+- **对外语义完全统一**：无论底层采用 `persistent` 还是 `per-turn`，`vat` 在宿主机层都将两者抽象为完全一致的会话语义——工具调用阻塞（`vat-oracle`）、时间暂停、空闲快照分叉（`fork`）以及冷回放（`cold replay`）对下游调用方完全透明。仅在高级 CLI 调试场景下保留 `--driver persistent|per-turn` 覆盖参数。
+
 ## 架构权衡：为什么刻意只将 Linux KVM 作为一等虚拟化方案？
 
 `vat` **刻意不为 macOS 或 Windows 维护一等虚拟化后端**，而是将 **Linux KVM（`--isolation linux-kvm`）** 定为唯一的生产级强隔离运行时（`linux-userns` 与 `process` 仅作无 KVM 环境下的降级、本地开发与测试用途）。这是一项基于底层边界能力与产品形态的主动工程取舍：
