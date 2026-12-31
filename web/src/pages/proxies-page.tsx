@@ -30,7 +30,6 @@ import {
 } from "@/components/ui/dialog";
 import { DataTable } from "@/components/ui/data-table";
 import { Input } from "@/components/ui/input";
-import { Switch } from "@/components/ui/switch";
 
 interface ProxyFormState {
   id: string;
@@ -73,7 +72,7 @@ export function ProxiesPage() {
     mutationFn: () =>
       vatApi.probeEgressProxyUrl({
         proxy_url: form.proxy_url.trim(),
-        insecure_skip_verify: form.insecure_skip_verify,
+        insecure_skip_verify: false,
       }),
     onSuccess: (status) => {
       setProbePreview(status);
@@ -91,14 +90,12 @@ export function ProxiesPage() {
         return vatApi.updateEgressProxy(editingProxy.id, {
           label: form.label.trim() || undefined,
           proxy_url: form.proxy_url.trim() || undefined,
-          insecure_skip_verify: form.insecure_skip_verify,
         });
       }
       return vatApi.createEgressProxy({
-        id: form.id.trim() || undefined,
         label: form.label.trim() || undefined,
         proxy_url: form.proxy_url.trim(),
-        insecure_skip_verify: form.insecure_skip_verify,
+        insecure_skip_verify: false,
       });
     },
     onSuccess: () => {
@@ -469,18 +466,6 @@ export function ProxiesPage() {
           </DialogHeader>
 
           <div className="space-y-4">
-            {!editingProxy && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium">{t("proxiesFieldId")}</label>
-                <Input
-                  className="font-mono text-xs"
-                  value={form.id}
-                  onChange={(e) => setForm({ ...form, id: e.target.value })}
-                  placeholder="us-home"
-                />
-              </div>
-            )}
-
             <div className="space-y-1.5">
               <label className="text-xs font-medium">{t("proxiesFieldLabel")}</label>
               <Input
@@ -508,18 +493,6 @@ export function ProxiesPage() {
                   {editingProxy.proxy_hint}
                 </div>
               )}
-            </div>
-
-            <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
-              <span className="text-xs font-medium">
-                {t("proxiesFieldInsecure")}
-              </span>
-              <Switch
-                checked={form.insecure_skip_verify}
-                onCheckedChange={(v) =>
-                  setForm({ ...form, insecure_skip_verify: v })
-                }
-              />
             </div>
 
             {form.proxy_url.trim() && (

@@ -2052,9 +2052,11 @@ impl VatManager {
             let run_dir = root_dir.join("run");
             let share_dir = root_dir.join("share");
             let mut kvm_cfg = self.config.kvm.clone();
-            if let Some(rootfs) = &profile.kvm_rootfs_path {
-                kvm_cfg.rootfs_path = Some(PathBuf::from(rootfs));
-            }
+            kvm_cfg.rootfs_path = resolve_kvm_rootfs_for_profile(
+                profile,
+                self.config.kvm_rootfs_dir.as_deref(),
+                kvm_cfg.rootfs_path.as_deref(),
+            );
             kvm_cfg.identity = profile.guest_identity.clone();
             let vm = KvmInstance::boot(
                 &vat_id,
@@ -3313,6 +3315,57 @@ async fn reclaim_idle_vat_by_id(inner: &ManagerInner, vat_id: &str) -> bool {
     true
 }
 
+/// Resolves the KVM rootfs image for `profile`, preferring an explicit
+/// `profile.kvm_rootfs_path`, then auto-discovering `<kind>-rootfs.{ext4,img}`
+/// or `rootfs-<kind>.{ext4,img}` inside `kvm_rootfs_dir` (or the default
+/// rootfs parent directory), and finally falling back to `default_rootfs`.
+fn resolve_kvm_rootfs_for_profile(
+    profile: &GuestProfile,
+    kvm_rootfs_dir: Option<&Path>,
+    default_rootfs: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(explicit) = profile
+        .kvm_rootfs_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(PathBuf::from(explicit));
+    }
+    let search_dir = kvm_rootfs_dir.or_else(|| default_rootfs.and_then(Path::parent));
+    if let Some(dir) = search_dir {
+        let candidates: &[&str] = match normalize_guest_kind(profile.guest_kind) {
+            GuestKind::Claude | GuestKind::Auto => &[
+                "claude-rootfs.ext4",
+                "rootfs-claude.ext4",
+                "claude-rootfs.img",
+                "rootfs-claude.img",
+            ],
+            GuestKind::Codex => &[
+                "codex-rootfs.ext4",
+                "rootfs-codex.ext4",
+                "codex-rootfs.img",
+                "rootfs-codex.img",
+            ],
+            GuestKind::Antigravity => &[
+                "antigravity-rootfs.ext4",
+                "rootfs-antigravity.ext4",
+                "agy-rootfs.ext4",
+                "rootfs-agy.ext4",
+                "antigravity-rootfs.img",
+                "rootfs-antigravity.img",
+            ],
+        };
+        for name in candidates {
+            let cand = dir.join(name);
+            if std::fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_file()) {
+                return Some(cand);
+            }
+        }
+    }
+    default_rootfs.map(Path::to_path_buf)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3503,5 +3556,67 @@ mod tests {
                 "continue task",
             ]
         );
+    }
+
+    #[test]
+    fn resolves_kvm_rootfs_automatically_by_guest_kind() {
+        let dir = std::env::temp_dir().join(format!("vat-rootfs-auto-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let claude_img = dir.join("claude-rootfs.ext4");
+        let codex_img = dir.join("codex-rootfs.ext4");
+        std::fs::write(&claude_img, b"claude").unwrap();
+        std::fs::write(&codex_img, b"codex").unwrap();
+
+        let make_prof = |kind: GuestKind, explicit: Option<String>| GuestProfile {
+            id: "p".to_string(),
+            label: "P".to_string(),
+            guest_kind: kind,
+            guest_program: String::new(),
+            guest_args: vec![],
+            driver_mode: DriverMode::Persistent,
+            model_patterns: vec![],
+            exposed_models: vec![],
+            kvm_rootfs_path: explicit,
+            egress_allow: vec![],
+            egress_proxy_id: None,
+            upstream_proxy_url: None,
+            guest_identity: None,
+            guest_timezone: None,
+            guest_locale: None,
+            auto_align_timezone: true,
+            egress_preflight_required: false,
+            egress_preflight_status: None,
+            enabled: true,
+            is_default: false,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+        };
+
+        // Codex profile without explicit path automatically picks codex-rootfs.ext4
+        // even when server default --kvm-rootfs points to claude-rootfs.ext4.
+        let codex_resolved = resolve_kvm_rootfs_for_profile(
+            &make_prof(GuestKind::Codex, None),
+            None,
+            Some(&claude_img),
+        );
+        assert_eq!(codex_resolved.as_deref(), Some(codex_img.as_path()));
+
+        // Antigravity without a dedicated file falls back to server default.
+        let agy_resolved = resolve_kvm_rootfs_for_profile(
+            &make_prof(GuestKind::Antigravity, None),
+            Some(&dir),
+            Some(&claude_img),
+        );
+        assert_eq!(agy_resolved.as_deref(), Some(claude_img.as_path()));
+
+        // Explicit kvm_rootfs_path still wins.
+        let explicit_resolved = resolve_kvm_rootfs_for_profile(
+            &make_prof(GuestKind::Codex, Some("/custom/my.ext4".to_string())),
+            Some(&dir),
+            Some(&claude_img),
+        );
+        assert_eq!(explicit_resolved, Some(PathBuf::from("/custom/my.ext4")));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
