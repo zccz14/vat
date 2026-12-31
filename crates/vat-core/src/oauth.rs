@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthMode, AuthStatus, AuthUpdate, ClaudeAuthStore};
 use crate::clock::now_unix_ms;
-use crate::egress::{UpstreamProxyConfig, UpstreamProxyScheme};
+use crate::egress::{UpstreamProxyConfig, UpstreamProxyScheme, build_upstream_proxy_tls_config};
 use crate::fs_layout::GuestKind;
 
 pub const CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
@@ -56,6 +56,8 @@ impl OAuthConfig {
 pub struct OAuthStartRequest {
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ pub struct OAuthCallbackRequest {
 pub struct DeviceAuthStartRequest {
     #[serde(default)]
     pub label: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -271,6 +275,14 @@ impl OAuthManager {
         &self,
         req: OAuthCallbackRequest,
     ) -> Result<AuthUpdate, String> {
+        self.exchange_oauth_callback_with_proxy(req, None).await
+    }
+
+    pub async fn exchange_oauth_callback_with_proxy(
+        &self,
+        req: OAuthCallbackRequest,
+        upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
+    ) -> Result<AuthUpdate, String> {
         let (code, state_opt) = extract_callback_code_and_state(&req)?;
         let now = now_unix_ms();
 
@@ -320,11 +332,15 @@ impl OAuthManager {
             sess
         };
 
+        let mut effective_cfg = self.config.clone();
+        if let Some(proxy_override) = upstream_proxy_override {
+            effective_cfg.upstream_proxy = proxy_override;
+        }
         let token_payload = exchange_authorization_code(
-            &self.config,
+            &effective_cfg,
             &code,
             &pending.code_verifier,
-            &self.config.redirect_uri,
+            &effective_cfg.redirect_uri,
         )
         .await?;
 
@@ -343,7 +359,16 @@ impl OAuthManager {
         &self,
         label: Option<String>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        self.start_device_auth_inner(label, None).await
+        self.start_device_auth_inner(label, None, None).await
+    }
+
+    pub async fn start_device_auth_isolated_with_proxy(
+        &self,
+        label: Option<String>,
+        upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
+    ) -> Result<DeviceAuthStartResponse, String> {
+        self.start_device_auth_inner(label, None, upstream_proxy_override)
+            .await
     }
 
     pub async fn start_device_auth(
@@ -351,20 +376,26 @@ impl OAuthManager {
         label: Option<String>,
         auth_store: Arc<ClaudeAuthStore>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        self.start_device_auth_inner(label, Some(auth_store)).await
+        self.start_device_auth_inner(label, Some(auth_store), None)
+            .await
     }
 
     async fn start_device_auth_inner(
         &self,
         label: Option<String>,
         auth_store: Option<Arc<ClaudeAuthStore>>,
+        upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
     ) -> Result<DeviceAuthStartResponse, String> {
+        let mut effective_cfg = self.config.clone();
+        if let Some(proxy_override) = upstream_proxy_override {
+            effective_cfg.upstream_proxy = proxy_override;
+        }
         let usercode_url = format!(
             "{}/api/accounts/deviceauth/usercode",
-            self.config.issuer_base.trim_end_matches('/')
+            effective_cfg.issuer_base.trim_end_matches('/')
         );
         let req_body = serde_json::to_string(&json!({
-            "client_id": self.config.client_id,
+            "client_id": effective_cfg.client_id,
         }))
         .map_err(|e| format!("serialize deviceauth usercode request: {e}"))?;
 
@@ -372,7 +403,7 @@ impl OAuthManager {
             &usercode_url,
             "application/json",
             req_body.as_bytes(),
-            self.config.upstream_proxy.as_ref(),
+            effective_cfg.upstream_proxy.as_ref(),
         )
         .await?;
         if status != 200 {
@@ -423,7 +454,7 @@ impl OAuthManager {
             );
         }
 
-        let cfg = self.config.clone();
+        let cfg = effective_cfg;
         let sessions = Arc::clone(&self.device_sessions);
         let bg_session_id = session_id.clone();
         let bg_user_code = user_code.clone();
@@ -965,7 +996,8 @@ async fn post_http(
                     let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
                         .await
                         .map_err(|e| format!("connect upstream HTTPS proxy: {e}"))?;
-                    let proxy_tls = wrap_standard_tls(tcp, &proxy.host).await?;
+                    let proxy_tls =
+                        wrap_proxy_tls(tcp, &proxy.host, proxy.insecure_skip_verify).await?;
                     let tunneled = establish_connect_tunnel(proxy_tls, proxy, &host, port).await?;
                     let tls = wrap_standard_tls(tunneled, &host).await?;
                     return exchange_http_post(tls, req_head.as_bytes(), body).await;
@@ -1066,6 +1098,24 @@ where
         }
     }
     Ok(buf.into_inner())
+}
+
+async fn wrap_proxy_tls<S>(
+    stream: S,
+    host: &str,
+    insecure_skip_verify: bool,
+) -> Result<tokio_rustls::client::TlsStream<S>, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let tls_cfg = build_upstream_proxy_tls_config(insecure_skip_verify)
+        .map_err(|e| format!("upstream proxy TLS config: {e}"))?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
+    TlsConnector::from(Arc::new(tls_cfg))
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| format!("TLS handshake with upstream proxy `{host}` failed: {e}"))
 }
 
 async fn wrap_standard_tls<S>(

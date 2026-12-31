@@ -103,6 +103,35 @@ export interface EgressPreflightStatus {
   error?: string | null;
 }
 
+export interface EgressProxyView {
+  id: string;
+  label: string;
+  proxy_hint: string;
+  insecure_skip_verify: boolean;
+  probe_status?: EgressPreflightStatus | null;
+  profiles_count: number;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface EgressProxiesListResponse {
+  db_path: string;
+  proxies: EgressProxyView[];
+}
+
+export interface EgressProxyInput {
+  id?: string | null;
+  label?: string | null;
+  proxy_url: string;
+  insecure_skip_verify?: boolean;
+}
+
+export interface EgressProxyUpdateInput {
+  label?: string | null;
+  proxy_url?: string | null;
+  insecure_skip_verify?: boolean;
+}
+
 export interface ProfileView {
   id: string;
   label: string;
@@ -116,6 +145,7 @@ export interface ProfileView {
   exposed_models: string[];
   kvm_rootfs_path?: string | null;
   egress_allow: string[];
+  egress_proxy_id?: string | null;
   upstream_proxy_url?: string | null;
   guest_identity?: GuestIdentity | null;
   egress_preflight_required: boolean;
@@ -130,6 +160,7 @@ export interface ProfileView {
   effective_timezone?: string | null;
   effective_locale?: string | null;
   egress_gate_open: boolean;
+  egress_proxy?: EgressProxyView | null;
   auth: AuthStatus;
 }
 
@@ -146,6 +177,7 @@ export interface GuestProfileInput {
   exposed_models: string[];
   kvm_rootfs_path?: string | null;
   egress_allow: string[];
+  egress_proxy_id?: string | null;
   upstream_proxy_url?: string | null;
   egress_preflight_required: boolean;
   auto_align_timezone: boolean;
@@ -238,6 +270,7 @@ export interface RuntimeOverview {
 
 export interface HealthResponse {
   status: string;
+  auth_required?: boolean;
   version?: string;
   db_path?: string;
   profiles_count?: number;
@@ -327,9 +360,34 @@ export interface DeviceAuthStatusResponse {
 const API_KEY_STORAGE = "vat_gateway_api_key";
 const ADMIN_KEY_STORAGE = "vat_admin_api_key";
 
+export class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(`${status}: ${message}`);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+type AuthRequiredListener = (reason: string) => void;
+const authListeners = new Set<AuthRequiredListener>();
+
+export function onAuthRequired(listener: AuthRequiredListener): () => void {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
+
+export function notifyAuthRequired(reason: string) {
+  for (const listener of authListeners) {
+    listener(reason);
+  }
+}
+
 export function getStoredApiKey(): string {
   try {
-    return sessionStorage.getItem(API_KEY_STORAGE) ?? "";
+    return localStorage.getItem(API_KEY_STORAGE) ?? sessionStorage.getItem(API_KEY_STORAGE) ?? "";
   } catch {
     return "";
   }
@@ -339,8 +397,10 @@ export function setStoredApiKey(key: string) {
   try {
     const trimmed = key.trim();
     if (trimmed) {
+      localStorage.setItem(API_KEY_STORAGE, trimmed);
       sessionStorage.setItem(API_KEY_STORAGE, trimmed);
     } else {
+      localStorage.removeItem(API_KEY_STORAGE);
       sessionStorage.removeItem(API_KEY_STORAGE);
     }
   } catch {
@@ -350,7 +410,7 @@ export function setStoredApiKey(key: string) {
 
 export function getStoredAdminKey(): string {
   try {
-    return sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
+    return localStorage.getItem(ADMIN_KEY_STORAGE) ?? sessionStorage.getItem(ADMIN_KEY_STORAGE) ?? "";
   } catch {
     return "";
   }
@@ -360,8 +420,10 @@ export function setStoredAdminKey(key: string) {
   try {
     const trimmed = key.trim();
     if (trimmed) {
+      localStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
       sessionStorage.setItem(ADMIN_KEY_STORAGE, trimmed);
     } else {
+      localStorage.removeItem(ADMIN_KEY_STORAGE);
       sessionStorage.removeItem(ADMIN_KEY_STORAGE);
     }
   } catch {
@@ -419,9 +481,15 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
     }
   }
   if (!res.ok) {
-    const errObj = parsed as { error?: { message?: string } } | null;
+    const errObj = parsed as { error?: { message?: string; type?: string } } | null;
     const msg = errObj?.error?.message || (typeof parsed === "string" ? parsed : res.statusText);
-    throw new Error(`${res.status}: ${msg}`);
+    if (
+      res.status === 401 ||
+      (res.status === 403 && msg.toLowerCase().includes("admin key"))
+    ) {
+      notifyAuthRequired(msg);
+    }
+    throw new HttpError(res.status, msg);
   }
   return parsed as T;
 }
@@ -433,6 +501,47 @@ export const vatApi = {
   clearMonitorEvents: () =>
     requestJson<{ cleared: number }>("/v1/monitor/events", { method: "DELETE" }),
   models: () => requestJson<ModelsResponse>("/v1/models"),
+  listEgressProxies: () => requestJson<EgressProxiesListResponse>("/v1/egress-proxies"),
+  createEgressProxy: (input: EgressProxyInput) =>
+    requestJson<EgressProxyView>("/v1/egress-proxies", {
+      method: "POST",
+      body: JSON.stringify(input),
+    }),
+  updateEgressProxy: (id: string, input: EgressProxyUpdateInput) =>
+    requestJson<EgressProxyView>(`/v1/egress-proxies/${encodeURIComponent(id)}`, {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }),
+  deleteEgressProxy: (id: string) =>
+    requestJson<{ deleted: boolean; id: string }>(
+      `/v1/egress-proxies/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  probeEgressProxyUrl: (payload: { proxy_url: string; insecure_skip_verify?: boolean }) =>
+    requestJson<EgressPreflightStatus>("/v1/egress-proxies/probe", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  probeEgressProxy: (id: string) =>
+    requestJson<EgressProxyView>(`/v1/egress-proxies/${encodeURIComponent(id)}/probe`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  verifyAdminKey: async (candidateKey: string): Promise<boolean> => {
+    const res = await fetch("/v1/profiles", {
+      headers: { "x-admin-key": candidateKey.trim() },
+    });
+    if (res.ok) return true;
+    const text = await res.text();
+    let msg = res.statusText;
+    try {
+      const parsed = JSON.parse(text) as { error?: { message?: string } };
+      if (parsed?.error?.message) msg = parsed.error.message;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new HttpError(res.status, msg);
+  },
   listProfiles: () => requestJson<ProfilesListResponse>("/v1/profiles"),
   createProfile: (input: GuestProfileInput) =>
     requestJson<ProfileView>("/v1/profiles", {
@@ -489,11 +598,19 @@ export const vatApi = {
         body: JSON.stringify(payload),
       },
     ),
-  startDeviceAuth: (label?: string) =>
+  startDeviceAuth: (label?: string, profileId?: string) =>
     requestJson<DeviceAuthStartResponse>("/v1/auth/device/start", {
       method: "POST",
-      body: JSON.stringify({ label }),
+      body: JSON.stringify({ label, profile_id: profileId }),
     }),
+  startProfileDeviceAuth: (profileId: string, label?: string) =>
+    requestJson<DeviceAuthStartResponse>(
+      `/v1/profiles/${encodeURIComponent(profileId)}/auth/device/start`,
+      {
+        method: "POST",
+        body: JSON.stringify({ label }),
+      },
+    ),
   pollDeviceAuth: (sessionId: string, profileId: string) =>
     requestJson<DeviceAuthStatusResponse>(
       `/v1/auth/device/${encodeURIComponent(sessionId)}?profile_id=${encodeURIComponent(profileId)}`,

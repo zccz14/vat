@@ -1,0 +1,623 @@
+import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type ColumnDef } from "@tanstack/react-table";
+import {
+  CheckCircle2,
+  Globe,
+  Loader2,
+  Pencil,
+  Plus,
+  Radar,
+  ShieldAlert,
+  Trash2,
+} from "lucide-react";
+import {
+  type EgressPreflightStatus,
+  type EgressProxyView,
+  vatApi,
+} from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import { Alert } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { DataTable } from "@/components/ui/data-table";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
+
+interface ProxyFormState {
+  id: string;
+  label: string;
+  proxy_url: string;
+  insecure_skip_verify: boolean;
+}
+
+const emptyForm: ProxyFormState = {
+  id: "",
+  label: "",
+  proxy_url: "",
+  insecure_skip_verify: false,
+};
+
+export function ProxiesPage() {
+  const { t } = useI18n();
+  const queryClient = useQueryClient();
+
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [editorOpen, setEditorOpen] = useState(false);
+  const [editingProxy, setEditingProxy] = useState<EgressProxyView | null>(null);
+  const [form, setForm] = useState<ProxyFormState>(emptyForm);
+  const [probePreview, setProbePreview] = useState<EgressPreflightStatus | null>(null);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [deletingProxy, setDeletingProxy] = useState<EgressProxyView | null>(null);
+
+  const proxiesQuery = useQuery({
+    queryKey: ["egress-proxies"],
+    queryFn: vatApi.listEgressProxies,
+  });
+
+  const invalidateAll = () => {
+    queryClient.invalidateQueries({ queryKey: ["egress-proxies"] });
+    queryClient.invalidateQueries({ queryKey: ["profiles"] });
+    queryClient.invalidateQueries({ queryKey: ["overview"] });
+  };
+
+  const probeUrlMutation = useMutation({
+    mutationFn: () =>
+      vatApi.probeEgressProxyUrl({
+        proxy_url: form.proxy_url.trim(),
+        insecure_skip_verify: form.insecure_skip_verify,
+      }),
+    onSuccess: (status) => {
+      setProbePreview(status);
+      setErrorMsg(null);
+    },
+    onError: (err: Error) => {
+      setProbePreview(null);
+      setErrorMsg(err.message);
+    },
+  });
+
+  const saveMutation = useMutation({
+    mutationFn: async () => {
+      if (editingProxy) {
+        return vatApi.updateEgressProxy(editingProxy.id, {
+          label: form.label.trim() || undefined,
+          proxy_url: form.proxy_url.trim() || undefined,
+          insecure_skip_verify: form.insecure_skip_verify,
+        });
+      }
+      return vatApi.createEgressProxy({
+        id: form.id.trim() || undefined,
+        label: form.label.trim() || undefined,
+        proxy_url: form.proxy_url.trim(),
+        insecure_skip_verify: form.insecure_skip_verify,
+      });
+    },
+    onSuccess: () => {
+      setEditorOpen(false);
+      setEditingProxy(null);
+      setProbePreview(null);
+      setErrorMsg(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
+
+  const probeSavedMutation = useMutation({
+    mutationFn: (id: string) => {
+      setProbingId(id);
+      return vatApi.probeEgressProxy(id);
+    },
+    onSuccess: () => {
+      setProbingId(null);
+      setErrorMsg(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => {
+      setProbingId(null);
+      setErrorMsg(err.message);
+    },
+  });
+
+  const deleteMutation = useMutation({
+    mutationFn: (id: string) => vatApi.deleteEgressProxy(id),
+    onSuccess: () => {
+      setDeletingProxy(null);
+      setErrorMsg(null);
+      invalidateAll();
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
+
+  const openCreate = () => {
+    setEditingProxy(null);
+    setForm(emptyForm);
+    setProbePreview(null);
+    setErrorMsg(null);
+    setEditorOpen(true);
+  };
+
+  const openEdit = (px: EgressProxyView) => {
+    setEditingProxy(px);
+    setForm({
+      id: px.id,
+      label: px.label,
+      proxy_url: "",
+      insecure_skip_verify: px.insecure_skip_verify,
+    });
+    setProbePreview(px.probe_status ?? null);
+    setErrorMsg(null);
+    setEditorOpen(true);
+  };
+
+  const columns = useMemo<ColumnDef<EgressProxyView>[]>(
+    () => [
+      {
+        accessorKey: "label",
+        header: t("proxiesColLabel"),
+        cell: ({ row }) => (
+          <div className="min-w-0">
+            <div className="font-medium text-sm truncate">{row.original.label}</div>
+            <div className="font-mono text-[11px] text-muted-foreground">
+              {row.original.id}
+            </div>
+          </div>
+        ),
+      },
+      {
+        accessorKey: "proxy_hint",
+        header: t("proxiesColEndpoint"),
+        cell: ({ row }) => (
+          <div className="space-y-1">
+            <span className="font-mono text-xs break-all">
+              {row.original.proxy_hint}
+            </span>
+            {row.original.insecure_skip_verify && (
+              <div>
+                <Badge variant="outline" className="font-mono text-[10px]">
+                  insecure-tls
+                </Badge>
+              </div>
+            )}
+          </div>
+        ),
+      },
+      {
+        id: "status",
+        header: t("proxiesColStatus"),
+        cell: ({ row }) => {
+          const st = row.original.probe_status;
+          if (!st || st.state === "unverified") {
+            return (
+              <Badge variant="muted" className="font-normal whitespace-nowrap">
+                {t("egressPreflightUnverified")}
+              </Badge>
+            );
+          }
+          if (st.state === "passed") {
+            return (
+              <div className="flex items-center gap-1.5">
+                <Badge variant="default" className="gap-1 font-normal whitespace-nowrap">
+                  <CheckCircle2 className="h-3 w-3" />
+                  <span>{t("egressPreflightPassed")}</span>
+                </Badge>
+                {st.latency_ms != null && (
+                  <span className="font-mono text-[11px] text-muted-foreground">
+                    {st.latency_ms}ms
+                  </span>
+                )}
+              </div>
+            );
+          }
+          return (
+            <div className="space-y-1 max-w-xs">
+              <Badge variant="outline" className="gap-1 font-normal whitespace-nowrap">
+                <ShieldAlert className="h-3 w-3" />
+                <span>{t("egressPreflightFailed")}</span>
+              </Badge>
+              {st.error && (
+                <div className="text-[11px] text-muted-foreground truncate" title={st.error}>
+                  {st.error}
+                </div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        id: "exit",
+        header: t("proxiesColExit"),
+        cell: ({ row }) => {
+          const st = row.original.probe_status;
+          if (!st || st.state !== "passed") {
+            return <span className="text-xs text-muted-foreground">—</span>;
+          }
+          return (
+            <div className="font-mono text-xs space-y-0.5">
+              <div>
+                {st.exit_ip ?? "—"}
+                {st.country_code ? ` (${st.country_code})` : ""}
+              </div>
+              {st.timezone && (
+                <div className="text-[11px] text-muted-foreground">
+                  {st.timezone}
+                  {st.locale ? ` · ${st.locale}` : ""}
+                </div>
+              )}
+            </div>
+          );
+        },
+      },
+      {
+        accessorKey: "profiles_count",
+        header: t("proxiesColProfiles"),
+        cell: ({ row }) => (
+          <Badge variant="secondary" className="font-mono">
+            {row.original.profiles_count}
+          </Badge>
+        ),
+      },
+      {
+        id: "actions",
+        header: t("colAction"),
+        cell: ({ row }) => {
+          const px = row.original;
+          const busy = probingId === px.id && probeSavedMutation.isPending;
+          return (
+            <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={busy}
+                onClick={() => probeSavedMutation.mutate(px.id)}
+              >
+                {busy ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Radar className="h-3.5 w-3.5" />
+                )}
+                <span>{busy ? t("proxiesTesting") : t("proxiesProbeNow")}</span>
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => openEdit(px)}
+                aria-label={t("actionEdit")}
+              >
+                <Pencil className="h-3.5 w-3.5" />
+              </Button>
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => setDeletingProxy(px)}
+                aria-label={t("actionDelete")}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            </div>
+          );
+        },
+      },
+    ],
+    [t, probingId, probeSavedMutation],
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <h2 className="text-lg font-semibold tracking-tight">
+            {t("proxiesTitle")}
+          </h2>
+          <p className="text-sm text-muted-foreground">{t("proxiesDesc")}</p>
+        </div>
+        <Button onClick={openCreate} className="w-full sm:w-auto shrink-0">
+          <Plus className="h-4 w-4" />
+          <span>{t("proxiesAdd")}</span>
+        </Button>
+      </div>
+
+      <Alert className="flex items-start gap-2.5">
+        <Globe className="mt-0.5 h-4 w-4 shrink-0" />
+        <span className="text-xs leading-relaxed">
+          {t("proxiesWorkflowBanner")}
+        </span>
+      </Alert>
+
+      {(errorMsg || proxiesQuery.isError) && (
+        <Alert variant="error">
+          {errorMsg ?? (proxiesQuery.error as Error).message}
+        </Alert>
+      )}
+
+      {/* Desktop table */}
+      <div className="hidden md:block">
+        <DataTable
+          columns={columns}
+          data={proxiesQuery.data?.proxies ?? []}
+          emptyMessage={t("proxiesEmpty")}
+        />
+      </div>
+
+      {/* Mobile card list */}
+      <div className="space-y-3 md:hidden">
+        {(proxiesQuery.data?.proxies ?? []).length === 0 ? (
+          <div className="rounded-xl border border-border bg-background px-4 py-8 text-center text-sm text-muted-foreground">
+            {t("proxiesEmpty")}
+          </div>
+        ) : (
+          (proxiesQuery.data?.proxies ?? []).map((px) => {
+            const st = px.probe_status;
+            const busy = probingId === px.id && probeSavedMutation.isPending;
+            return (
+              <div
+                key={px.id}
+                className="rounded-xl border border-border bg-background p-4 space-y-3"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-medium text-sm truncate">{px.label}</div>
+                    <div className="font-mono text-[11px] text-muted-foreground">
+                      {px.id}
+                    </div>
+                  </div>
+                  <Badge variant="secondary" className="font-mono shrink-0 whitespace-nowrap">
+                    {t("proxiesColProfiles")}: {px.profiles_count}
+                  </Badge>
+                </div>
+
+                <div className="rounded-md bg-muted/40 px-2.5 py-1.5 font-mono text-xs break-all">
+                  {px.proxy_hint}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {!st || st.state === "unverified" ? (
+                    <Badge variant="muted" className="font-normal whitespace-nowrap">
+                      {t("egressPreflightUnverified")}
+                    </Badge>
+                  ) : st.state === "passed" ? (
+                    <>
+                      <Badge variant="default" className="gap-1 font-normal whitespace-nowrap">
+                        <CheckCircle2 className="h-3 w-3" />
+                        <span>{t("egressPreflightPassed")}</span>
+                      </Badge>
+                      {st.exit_ip && (
+                        <Badge variant="outline" className="font-mono text-[11px] whitespace-nowrap">
+                          {st.exit_ip}
+                          {st.country_code ? ` (${st.country_code})` : ""}
+                        </Badge>
+                      )}
+                      {st.timezone && (
+                        <span className="font-mono text-[11px] text-muted-foreground">
+                          {st.timezone}
+                        </span>
+                      )}
+                    </>
+                  ) : (
+                    <Badge variant="outline" className="gap-1 font-normal whitespace-nowrap">
+                      <ShieldAlert className="h-3 w-3" />
+                      <span>{t("egressPreflightFailed")}</span>
+                    </Badge>
+                  )}
+                  {px.insecure_skip_verify && (
+                    <Badge variant="outline" className="font-mono text-[10px] whitespace-nowrap">
+                      insecure-tls
+                    </Badge>
+                  )}
+                </div>
+
+                {st?.state === "failed" && st.error && (
+                  <p className="text-[11px] text-muted-foreground break-words">
+                    {st.error}
+                  </p>
+                )}
+
+                <div className="flex items-center gap-2 pt-2 border-t border-border">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="flex-1"
+                    disabled={busy}
+                    onClick={() => probeSavedMutation.mutate(px.id)}
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Radar className="h-3.5 w-3.5" />
+                    )}
+                    <span>{busy ? t("proxiesTesting") : t("proxiesProbeNow")}</span>
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => openEdit(px)}
+                    aria-label={t("actionEdit")}
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    <span>{t("actionEdit")}</span>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={() => setDeletingProxy(px)}
+                    aria-label={t("actionDelete")}
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            );
+          })
+        )}
+      </div>
+
+      <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>
+              {editingProxy ? t("proxiesDialogEdit") : t("proxiesDialogCreate")}
+            </DialogTitle>
+            <DialogDescription>{t("proxiesDialogDesc")}</DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-4">
+            {!editingProxy && (
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium">{t("proxiesFieldId")}</label>
+                <Input
+                  className="font-mono text-xs"
+                  value={form.id}
+                  onChange={(e) => setForm({ ...form, id: e.target.value })}
+                  placeholder="us-home"
+                />
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">{t("proxiesFieldLabel")}</label>
+              <Input
+                value={form.label}
+                onChange={(e) => setForm({ ...form, label: e.target.value })}
+                placeholder="US Residential Proxy"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium">{t("proxiesFieldUrl")}</label>
+              <Input
+                type="password"
+                className="font-mono text-xs"
+                value={form.proxy_url}
+                onChange={(e) => setForm({ ...form, proxy_url: e.target.value })}
+                placeholder={
+                  editingProxy
+                    ? t("proxiesFieldUrlKeepHint")
+                    : "https://user:pass@us.ntnl.io:50443"
+                }
+              />
+              {editingProxy && (
+                <div className="font-mono text-[11px] text-muted-foreground">
+                  {editingProxy.proxy_hint}
+                </div>
+              )}
+            </div>
+
+            <div className="flex items-center justify-between gap-3 rounded-md border px-3 py-2">
+              <span className="text-xs font-medium">
+                {t("proxiesFieldInsecure")}
+              </span>
+              <Switch
+                checked={form.insecure_skip_verify}
+                onCheckedChange={(v) =>
+                  setForm({ ...form, insecure_skip_verify: v })
+                }
+              />
+            </div>
+
+            {form.proxy_url.trim() && (
+              <div className="space-y-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={probeUrlMutation.isPending}
+                  onClick={() => probeUrlMutation.mutate()}
+                >
+                  {probeUrlMutation.isPending ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Radar className="h-3.5 w-3.5" />
+                  )}
+                  <span>
+                    {probeUrlMutation.isPending
+                      ? t("proxiesTesting")
+                      : t("proxiesTestBeforeSave")}
+                  </span>
+                </Button>
+              </div>
+            )}
+
+            {probePreview && (
+              <div className="rounded-md border bg-muted/40 p-3 text-xs space-y-1 font-mono">
+                <div className="flex items-center justify-between">
+                  <span className="font-sans font-medium">
+                    {probePreview.state === "passed"
+                      ? t("egressPreflightPassed")
+                      : t("egressPreflightFailed")}
+                  </span>
+                  {probePreview.latency_ms != null && (
+                    <span className="text-muted-foreground">
+                      {probePreview.latency_ms}ms
+                    </span>
+                  )}
+                </div>
+                {probePreview.state === "passed" ? (
+                  <div className="text-muted-foreground">
+                    {probePreview.exit_ip ?? "—"}
+                    {probePreview.country_code ? ` (${probePreview.country_code})` : ""}
+                    {probePreview.timezone ? ` · ${probePreview.timezone}` : ""}
+                    {probePreview.locale ? ` · ${probePreview.locale}` : ""}
+                  </div>
+                ) : (
+                  <div className="text-muted-foreground break-all">
+                    {probePreview.error ?? "probe failed"}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setEditorOpen(false)}>
+              {t("actionCancel")}
+            </Button>
+            <Button
+              disabled={
+                saveMutation.isPending ||
+                (!editingProxy && !form.proxy_url.trim())
+              }
+              onClick={() => saveMutation.mutate()}
+            >
+              {t("actionSave")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deletingProxy)}
+        onOpenChange={(open) => !open && setDeletingProxy(null)}
+      >
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle>
+              {t("actionDelete")} · {deletingProxy?.label}
+            </DialogTitle>
+            <DialogDescription>{t("proxiesDeleteConfirm")}</DialogDescription>
+          </DialogHeader>
+          <DialogFooter className="gap-2">
+            <Button variant="outline" onClick={() => setDeletingProxy(null)}>
+              {t("actionCancel")}
+            </Button>
+            <Button
+              disabled={deleteMutation.isPending}
+              onClick={() =>
+                deletingProxy && deleteMutation.mutate(deletingProxy.id)
+              }
+            >
+              {t("actionDelete")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}

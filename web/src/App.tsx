@@ -7,8 +7,10 @@ import {
   type I18nKey,
   type Locale,
 } from "@/lib/i18n";
+import { AdminAuthGateProvider } from "@/components/admin-auth-gate";
 import { AppShell } from "@/components/app-shell";
 import { OverviewPage } from "@/pages/overview-page";
+import { ProxiesPage } from "@/pages/proxies-page";
 import { MonitorPage } from "@/pages/monitor-page";
 import { ProfilesPage } from "@/pages/profiles-page";
 import { RuntimePage } from "@/pages/runtime-page";
@@ -59,19 +61,22 @@ export function App() {
   return (
     <I18nContext.Provider value={i18nValue}>
       <QueryClientProvider client={queryClient}>
-        <HashRouter>
-          <AppShell>
-            <Routes>
-              <Route path="/" element={<OverviewPage />} />
-              <Route path="/monitor" element={<MonitorPage />} />
-              <Route path="/profiles" element={<ProfilesPage />} />
-              <Route path="/runtime" element={<RuntimePage />} />
-              <Route path="/playground" element={<PlaygroundPage />} />
-              <Route path="/settings" element={<SettingsPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
-          </AppShell>
-        </HashRouter>
+        <AdminAuthGateProvider>
+          <HashRouter>
+            <AppShell>
+              <Routes>
+                <Route path="/" element={<OverviewPage />} />
+                <Route path="/proxies" element={<ProxiesPage />} />
+                <Route path="/monitor" element={<MonitorPage />} />
+                <Route path="/profiles" element={<ProfilesPage />} />
+                <Route path="/runtime" element={<RuntimePage />} />
+                <Route path="/playground" element={<PlaygroundPage />} />
+                <Route path="/settings" element={<SettingsPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </AppShell>
+          </HashRouter>
+        </AdminAuthGateProvider>
       </QueryClientProvider>
     </I18nContext.Provider>
   );

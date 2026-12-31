@@ -20,9 +20,10 @@ use crate::auth::{
 };
 use crate::clock::{ClockSnapshot, DualClock, now_unix_ms};
 use crate::config_db::{
-    ConfigDb, ConfigDbError, GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute,
-    default_model_for_guest, native_endpoint_for_guest, native_protocol_for_guest,
-    normalize_guest_kind, resolve_profile_for_guest, validate_guest_args, validate_guest_program,
+    ConfigDb, ConfigDbError, EgressProxyInput, EgressProxyUpdateInput, EgressProxyView,
+    GuestProfile, GuestProfileInput, ProfileView, ResolvedProfileRoute, default_model_for_guest,
+    native_endpoint_for_guest, native_protocol_for_guest, normalize_guest_kind,
+    resolve_profile_for_guest, validate_guest_args, validate_guest_program,
     validate_kvm_rootfs_path,
 };
 use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats, UpstreamProxyConfig};
@@ -589,6 +590,7 @@ impl VatManager {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned()),
                 egress_allow: Vec::new(),
+                egress_proxy_id: None,
                 upstream_proxy_url: None,
                 egress_preflight_required: false,
                 auto_align_timezone: true,
@@ -755,30 +757,177 @@ impl VatManager {
         Ok(views)
     }
 
-    pub fn get_profile_view(&self, id: &str) -> Result<Option<ProfileView>, ConfigDbError> {
-        let Some(profile) = self.db.get_profile(id)? else {
-            return Ok(None);
-        };
+    fn build_profile_view(&self, profile: GuestProfile) -> Result<ProfileView, ConfigDbError> {
         let stored = self.effective_stored_auth(&profile);
         let auth = status_from_stored_with_fallback(
             profile.guest_kind,
             &stored,
             profile.id == self.seeded_profile_id,
         );
+        let egress_proxy = match profile.egress_proxy_id.as_deref() {
+            Some(pid) if !pid.trim().is_empty() => self.db.get_egress_proxy_view(pid)?,
+            _ => None,
+        };
         let effective_model_patterns = profile.effective_model_patterns();
         let effective_exposed_models = profile.effective_exposed_models();
         let effective_timezone = profile.effective_timezone();
         let effective_locale = profile.effective_locale();
         let egress_gate_open = profile.egress_gate_open();
-        Ok(Some(ProfileView {
+        Ok(ProfileView {
             profile,
             effective_model_patterns,
             effective_exposed_models,
             effective_timezone,
             effective_locale,
             egress_gate_open,
+            egress_proxy,
             auth,
-        }))
+        })
+    }
+
+    pub fn list_egress_proxies(&self) -> Result<Vec<EgressProxyView>, ConfigDbError> {
+        self.db.list_egress_proxies()
+    }
+
+    pub fn get_egress_proxy(&self, id: &str) -> Result<Option<EgressProxyView>, ConfigDbError> {
+        self.db.get_egress_proxy_view(id)
+    }
+
+    pub fn create_egress_proxy(
+        &self,
+        input: EgressProxyInput,
+    ) -> Result<EgressProxyView, ConfigDbError> {
+        self.db.create_egress_proxy(input)
+    }
+
+    pub async fn update_egress_proxy(
+        &self,
+        id: &str,
+        input: EgressProxyUpdateInput,
+    ) -> Result<EgressProxyView, ConfigDbError> {
+        let (view, affected) = self.db.update_egress_proxy(id, input)?;
+        if !affected.is_empty() {
+            let mut cache = self.profile_egress.write().await;
+            for pid in &affected {
+                cache.remove(pid);
+            }
+        }
+        Ok(view)
+    }
+
+    pub async fn delete_egress_proxy(&self, id: &str) -> Result<bool, ConfigDbError> {
+        let (deleted, affected) = self.db.delete_egress_proxy(id)?;
+        if !affected.is_empty() {
+            let mut cache = self.profile_egress.write().await;
+            for pid in &affected {
+                cache.remove(pid);
+            }
+        }
+        Ok(deleted)
+    }
+
+    pub async fn probe_egress_proxy_url(
+        &self,
+        proxy_url: &str,
+        insecure_skip_verify: bool,
+        probe_urls: Option<Vec<String>>,
+    ) -> Result<EgressPreflightStatus, ConfigDbError> {
+        let mut cfg = UpstreamProxyConfig::parse(proxy_url.trim())
+            .map_err(|e| ConfigDbError::InvalidInput(format!("proxy_url: {e}")))?;
+        cfg.insecure_skip_verify = insecure_skip_verify;
+        Ok(run_egress_preflight(Some(&cfg), probe_urls.as_deref(), Duration::from_secs(10)).await)
+    }
+
+    pub async fn probe_egress_proxy(
+        &self,
+        id: &str,
+        probe_urls: Option<Vec<String>>,
+    ) -> Result<EgressProxyView, ConfigDbError> {
+        let rec = self
+            .db
+            .get_egress_proxy(id)?
+            .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?;
+        let upstream = rec.to_upstream_config()?;
+        let status = run_egress_preflight(
+            Some(&upstream),
+            probe_urls.as_deref(),
+            Duration::from_secs(10),
+        )
+        .await;
+        let (view, affected) = self.db.set_egress_proxy_probe_status(id, &status)?;
+        let passed = status.is_passed();
+        for pid in &affected {
+            if let Ok(Some(prof)) = self.db.get_profile(pid) {
+                let gate_open = prof.egress_gate_open();
+                if let Some(proxy) = self.profile_egress.read().await.get(pid) {
+                    proxy.set_gate_open(gate_open);
+                }
+                if *pid == self.seeded_profile_id
+                    && let Some(proxy) = &self.egress_proxy
+                {
+                    proxy.set_gate_open(gate_open);
+                }
+            }
+        }
+        let target = status
+            .probe_endpoint
+            .as_deref()
+            .unwrap_or("egress_proxy_probe");
+        if passed {
+            let reason = format!(
+                "proxy={} exit_ip={} tz={} locale={}",
+                id,
+                status.exit_ip.as_deref().unwrap_or("unknown"),
+                status.timezone.as_deref().unwrap_or("unknown"),
+                status.locale.as_deref().unwrap_or("unknown"),
+            );
+            let ev_id = self
+                .monitor
+                .start_network(None, "PROXY_PROBE", target, Some(reason));
+            self.monitor
+                .finish_network(ev_id, AccessStatus::Allowed, None, None, None);
+        } else {
+            self.monitor.record_network_denied(
+                None,
+                "PROXY_PROBE",
+                target,
+                AccessStatus::Denied,
+                status
+                    .error
+                    .as_deref()
+                    .unwrap_or("egress_proxy_probe_failed"),
+            );
+        }
+        Ok(view)
+    }
+
+    pub fn resolve_profile_upstream_proxy(
+        &self,
+        profile_id: &str,
+    ) -> Result<
+        (
+            Option<UpstreamProxyConfig>,
+            Option<EgressProxyView>,
+            GuestProfile,
+        ),
+        ConfigDbError,
+    > {
+        let profile = self
+            .db
+            .get_profile(profile_id)?
+            .ok_or_else(|| ConfigDbError::NotFound(profile_id.to_string()))?;
+        let (upstream, proxy_view) = self.db.resolve_profile_upstream_proxy(
+            &profile,
+            self.config.egress_policy.upstream_proxy.clone(),
+        )?;
+        Ok((upstream, proxy_view, profile))
+    }
+
+    pub fn get_profile_view(&self, id: &str) -> Result<Option<ProfileView>, ConfigDbError> {
+        let Some(profile) = self.db.get_profile(id)? else {
+            return Ok(None);
+        };
+        Ok(Some(self.build_profile_view(profile)?))
     }
 
     pub async fn upsert_profile(
@@ -806,26 +955,7 @@ impl VatManager {
         // Drop cached per-profile egress proxy so updated allowlists / upstream
         // proxy rules take effect immediately on the next Vat spawn.
         self.profile_egress.write().await.remove(&profile.id);
-        let stored = self.effective_stored_auth(&profile);
-        let auth = status_from_stored_with_fallback(
-            profile.guest_kind,
-            &stored,
-            profile.id == self.seeded_profile_id,
-        );
-        let effective_model_patterns = profile.effective_model_patterns();
-        let effective_exposed_models = profile.effective_exposed_models();
-        let effective_timezone = profile.effective_timezone();
-        let effective_locale = profile.effective_locale();
-        let egress_gate_open = profile.egress_gate_open();
-        Ok(ProfileView {
-            profile,
-            effective_model_patterns,
-            effective_exposed_models,
-            effective_timezone,
-            effective_locale,
-            egress_gate_open,
-            auth,
-        })
+        self.build_profile_view(profile)
     }
 
     /// Rotates the persisted hardware & OS identity for `id` and evicts idle Vats
@@ -852,22 +982,7 @@ impl VatManager {
             removed
         };
         drop(evicted);
-        let stored = self.effective_stored_auth(&profile);
-        let auth = status_from_stored_with_fallback(profile.guest_kind, &stored, false);
-        let effective_model_patterns = profile.effective_model_patterns();
-        let effective_exposed_models = profile.effective_exposed_models();
-        let effective_timezone = profile.effective_timezone();
-        let effective_locale = profile.effective_locale();
-        let egress_gate_open = profile.egress_gate_open();
-        Ok(ProfileView {
-            profile,
-            effective_model_patterns,
-            effective_exposed_models,
-            effective_timezone,
-            effective_locale,
-            egress_gate_open,
-            auth,
-        })
+        self.build_profile_view(profile)
     }
 
     /// Runs a fail-closed egress preflight check for `id` over its effective
@@ -878,24 +993,25 @@ impl VatManager {
         id: &str,
         probe_urls: Option<Vec<String>>,
     ) -> Result<ProfileView, ConfigDbError> {
-        let profile = self
-            .db
-            .get_profile(id)?
-            .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?;
-        let upstream = match profile.upstream_proxy_url.as_deref().map(str::trim) {
-            Some(url) if !url.is_empty() => Some(
-                UpstreamProxyConfig::parse(url)
-                    .map_err(|e| ConfigDbError::InvalidInput(format!("upstream_proxy_url: {e}")))?,
-            ),
-            _ => self.config.egress_policy.upstream_proxy.clone(),
-        };
+        let (upstream, _proxy_view, profile) = self.resolve_profile_upstream_proxy(id)?;
         let status: EgressPreflightStatus = run_egress_preflight(
             upstream.as_ref(),
             probe_urls.as_deref(),
             Duration::from_secs(10),
         )
         .await;
-        let updated = self.db.set_profile_egress_preflight(id, &status)?;
+        let updated = if let Some(pid) = profile
+            .egress_proxy_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let _ = self.db.set_egress_proxy_probe_status(pid, &status)?;
+            self.db
+                .get_profile(id)?
+                .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?
+        } else {
+            self.db.set_profile_egress_preflight(id, &status)?
+        };
         let gate_open = updated.egress_gate_open();
         if let Some(proxy) = self.profile_egress.read().await.get(id) {
             proxy.set_gate_open(gate_open);
@@ -930,21 +1046,7 @@ impl VatManager {
                 status.error.as_deref().unwrap_or("egress_preflight_failed"),
             );
         }
-        let stored = self.effective_stored_auth(&updated);
-        let auth = status_from_stored_with_fallback(updated.guest_kind, &stored, false);
-        let effective_model_patterns = updated.effective_model_patterns();
-        let effective_exposed_models = updated.effective_exposed_models();
-        let effective_timezone = updated.effective_timezone();
-        let effective_locale = updated.effective_locale();
-        Ok(ProfileView {
-            profile: updated,
-            effective_model_patterns,
-            effective_exposed_models,
-            effective_timezone,
-            effective_locale,
-            egress_gate_open: gate_open,
-            auth,
-        })
+        self.build_profile_view(updated)
     }
 
     pub async fn delete_profile(&self, id: &str) -> Result<bool, ConfigDbError> {
@@ -1093,6 +1195,7 @@ impl VatManager {
         // allowlist/upstream were not overridden in SQLite (preserves CLI/test overrides).
         if profile.id == self.seeded_profile_id
             && profile.egress_allow.is_empty()
+            && profile.egress_proxy_id.is_none()
             && profile.upstream_proxy_url.is_none()
             && let Some(proxy) = &self.egress_proxy
         {
@@ -1105,10 +1208,20 @@ impl VatManager {
             return Ok(Some((existing.proxy_url(), existing.handler())));
         }
 
-        let policy = profile.build_egress_policy(
+        let (resolved_upstream, _) = self.db.resolve_profile_upstream_proxy(
+            profile,
             self.config.egress_policy.upstream_proxy.clone(),
-            self.config.egress_policy.allow_private_ips,
         )?;
+        let mut policy = if profile.egress_allow.is_empty() {
+            EgressPolicy::for_guest(profile.guest_kind)
+        } else {
+            EgressPolicy::with_allowed(
+                profile.egress_allow.iter().cloned(),
+                self.config.egress_policy.allow_private_ips,
+            )
+        };
+        policy.allow_private_ips = self.config.egress_policy.allow_private_ips;
+        let policy = policy.with_upstream_proxy(resolved_upstream);
         let proxy = EgressProxy::bind_with_gate(
             "127.0.0.1:0".parse().expect("valid loopback"),
             policy,
