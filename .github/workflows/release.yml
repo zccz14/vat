@@ -73,6 +73,9 @@ jobs:
           cp scripts/build-antigravity-rootfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp deploy/vat.service deploy/vat.env.example "dist/${{ matrix.artifact }}/deploy/"
           cp README.md SOUL.md LICENSE "dist/${{ matrix.artifact }}/"
+          curl -fsSL https://github.com/zccz14/syntropy/releases/download/v0.1.0-e3251fd/syntropy-linux-x86_64 -o /tmp/syntropy
+          chmod +x /tmp/syntropy
+          /tmp/syntropy scan --root . --out "dist/${{ matrix.artifact }}/syntropy-manifest.json" --build-sha "${GITHUB_SHA::7}"
           tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
           sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4

@@ -372,6 +372,7 @@ async fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let syntropy_dir = cli.config.data_dir.join("syntropy");
     let manager = match VatManager::new(cli.config).await {
         Ok(m) => Arc::new(m),
         Err(err) => {
@@ -405,9 +406,18 @@ async fn main() -> ExitCode {
     };
 
     let overview = manager.overview().await;
+    let _syntropy_guard = syntropy::rt::FlushGuard::start(syntropy::rt::FlusherConfig {
+        output_dir: syntropy_dir.clone(),
+        build_sha: option_env!("VAT_BUILD_SHA")
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string(),
+        interval: Duration::from_secs(300),
+    });
+
     tracing::info!(
         listen = %cli.listen,
         db_path = %overview.db_path,
+        syntropy_dir = %syntropy_dir.display(),
         profiles = overview.profiles.len(),
         guest_kind = %overview.guest_kind,
         driver = ?manager.effective_driver_mode(),
@@ -423,11 +433,36 @@ async fn main() -> ExitCode {
         cli.listen
     );
 
-    if let Err(err) = axum::serve(listener, app).await {
+    let serve_res = axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await;
+    drop(_syntropy_guard);
+    if let Err(err) = serve_res {
         eprintln!("server error: {err}");
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
 }
 
 fn hydrate_cli_from_sqlite(cli: &mut GatewayCli) {

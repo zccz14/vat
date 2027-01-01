@@ -831,6 +831,48 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
+name = "syntropy"
+version = "0.1.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=e3251fda72afd746cd34b93e0e24560871b9f965#e3251fda72afd746cd34b93e0e24560871b9f965"
+dependencies = [
+ "syntropy-core",
+ "syntropy-macros",
+ "syntropy-rt",
+]
+
+[[package]]
+name = "syntropy-core"
+version = "0.1.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=e3251fda72afd746cd34b93e0e24560871b9f965#e3251fda72afd746cd34b93e0e24560871b9f965"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "syntropy-macros"
+version = "0.1.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=e3251fda72afd746cd34b93e0e24560871b9f965#e3251fda72afd746cd34b93e0e24560871b9f965"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "syntropy-core",
+]
+
+[[package]]
+name = "syntropy-rt"
+version = "0.1.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=e3251fda72afd746cd34b93e0e24560871b9f965#e3251fda72afd746cd34b93e0e24560871b9f965"
+dependencies = [
+ "serde_json",
+ "syntropy-core",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1053,6 +1095,7 @@ dependencies = [
  "rustls",
  "serde",
  "serde_json",
+ "syntropy",
  "tokio",
  "tokio-rustls",
  "tower",
@@ -1073,6 +1116,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "syntropy",
  "thiserror",
  "tokio",
  "tokio-rustls",

@@ -226,6 +226,7 @@ fn extract_origin_host_and_port(origin: &str) -> Option<(String, u16)> {
     Some((name, port.unwrap_or(default_port)))
 }
 
+#[syntropy::guardrail(reason = "browser CSRF Origin and Host header protection")]
 pub(crate) fn check_browser_origin_and_host(
     state: &AppState,
     headers: &HeaderMap,
@@ -291,6 +292,7 @@ pub(crate) fn extract_gateway_api_key(state: &AppState, headers: &HeaderMap) -> 
     verify_gateway_key_str(state, provided)
 }
 
+#[syntropy::guardrail(reason = "admin endpoint authentication gate")]
 fn check_admin_key_only(
     state: &AppState,
     headers: &HeaderMap,
@@ -423,6 +425,7 @@ struct HealthResponse {
     egress: Option<EgressStats>,
 }
 
+#[syntropy::track]
 async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(msg) = check_browser_origin_and_host(&state, &headers) {
         return anthropic_error_response(
@@ -475,6 +478,7 @@ async fn list_vats(State(state): State<AppState>, headers: HeaderMap) -> Respons
     Json(state.manager.overview().await).into_response()
 }
 
+#[syntropy::track]
 async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
@@ -986,6 +990,11 @@ struct ProfileQuery {
     profile_id: Option<String>,
 }
 
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "legacy single-account /api/auth read endpoint superseded by /api/profiles"
+)]
 async fn get_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
@@ -1002,6 +1011,11 @@ async fn get_auth(State(state): State<AppState>, headers: HeaderMap) -> Response
     Json(status).into_response()
 }
 
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "legacy single-account /api/auth write endpoint superseded by /api/profiles"
+)]
 async fn update_auth(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1027,6 +1041,11 @@ async fn update_auth(
     }
 }
 
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "legacy single-account /api/auth clear endpoint superseded by /api/profiles"
+)]
 async fn clear_auth(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
@@ -1226,6 +1245,7 @@ fn default_schema() -> Value {
     json!({"type": "object", "properties": {}})
 }
 
+#[syntropy::track]
 async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,

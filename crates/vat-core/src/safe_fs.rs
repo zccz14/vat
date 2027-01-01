@@ -55,6 +55,7 @@ pub struct CopyStats {
 /// Ensures `path` stays lexically inside `root` (no `..` escape) and that no
 /// existing component beneath `root` (including ancestors of `path`) is a symlink.
 /// When `check_leaf` is true, also rejects a symlink at `path` itself.
+#[syntropy::guardrail(reason = "symlink and path traversal confinement invariant")]
 pub fn ensure_confined_no_symlinks(root: &Path, path: &Path, check_leaf: bool) -> io::Result<()> {
     let rel = path.strip_prefix(root).map_err(|_| {
         io::Error::new(
