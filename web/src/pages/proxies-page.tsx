@@ -2,24 +2,35 @@ import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ColumnDef } from "@tanstack/react-table";
 import {
+  ArrowRight,
   CheckCircle2,
   Globe,
   Loader2,
+  Network,
   Pencil,
   Plus,
   Radar,
+  RefreshCw,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
 import {
   type EgressPreflightStatus,
   type EgressProxyView,
+  type ResolvedRouteView,
   vatApi,
 } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import { Alert } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import {
   Dialog,
   DialogContent,
@@ -30,12 +41,14 @@ import {
 } from "@/components/ui/dialog";
 import { DataTable } from "@/components/ui/data-table";
 import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 
 interface ProxyFormState {
   id: string;
   label: string;
   proxy_url: string;
   insecure_skip_verify: boolean;
+  relay_enabled: boolean;
 }
 
 const emptyForm: ProxyFormState = {
@@ -43,7 +56,56 @@ const emptyForm: ProxyFormState = {
   label: "",
   proxy_url: "",
   insecure_skip_verify: false,
+  relay_enabled: true,
 };
+
+function RouteSummary({
+  route,
+  t,
+}: {
+  route?: ResolvedRouteView | null;
+  t: (key: never) => string;
+}) {
+  if (!route || !route.reachable) {
+    return (
+      <span className="text-xs text-muted-foreground">
+        {t("proxiesRouteUnreachable" as never)}
+      </span>
+    );
+  }
+  return (
+    <div className="space-y-1">
+      <div className="flex flex-wrap items-center gap-1 text-xs">
+        {route.direct ? (
+          <Badge variant="secondary" className="font-normal text-[11px]">
+            {t("proxiesRouteDirect" as never)}
+          </Badge>
+        ) : (
+          route.hops.map((hop, idx) => (
+            <span key={`${hop.id}-${idx}`} className="inline-flex items-center gap-1">
+              {idx > 0 && <ArrowRight className="h-3 w-3 text-muted-foreground shrink-0" />}
+              <Badge
+                variant={idx === route.hops.length - 1 ? "default" : "outline"}
+                className="font-normal text-[11px] max-w-[140px] truncate"
+                title={hop.label}
+              >
+                {hop.label}
+              </Badge>
+            </span>
+          ))
+        )}
+      </div>
+      <div className="flex items-center gap-2 font-mono text-[11px] text-muted-foreground">
+        {route.estimated_rtt_ms != null && <span>~{route.estimated_rtt_ms}ms</span>}
+        {route.alternate_routes_count > 0 && (
+          <span>
+            +{route.alternate_routes_count} {t("proxiesRouteAlternates" as never)}
+          </span>
+        )}
+      </div>
+    </div>
+  );
+}
 
 export function ProxiesPage() {
   const { t } = useI18n();
@@ -60,19 +122,37 @@ export function ProxiesPage() {
   const proxiesQuery = useQuery({
     queryKey: ["egress-proxies"],
     queryFn: vatApi.listEgressProxies,
+    refetchInterval: 15_000,
+  });
+
+  const topologyQuery = useQuery({
+    queryKey: ["egress-proxies-topology"],
+    queryFn: vatApi.getEgressProxyTopology,
+    refetchInterval: 15_000,
   });
 
   const invalidateAll = () => {
     queryClient.invalidateQueries({ queryKey: ["egress-proxies"] });
+    queryClient.invalidateQueries({ queryKey: ["egress-proxies-topology"] });
     queryClient.invalidateQueries({ queryKey: ["profiles"] });
     queryClient.invalidateQueries({ queryKey: ["overview"] });
   };
+
+  const refreshTopologyMutation = useMutation({
+    mutationFn: vatApi.refreshEgressProxyTopology,
+    onSuccess: (snapshot) => {
+      queryClient.setQueryData(["egress-proxies-topology"], snapshot);
+      queryClient.invalidateQueries({ queryKey: ["egress-proxies"] });
+      setErrorMsg(null);
+    },
+    onError: (err: Error) => setErrorMsg(err.message),
+  });
 
   const probeUrlMutation = useMutation({
     mutationFn: () =>
       vatApi.probeEgressProxyUrl({
         proxy_url: form.proxy_url.trim(),
-        insecure_skip_verify: false,
+        insecure_skip_verify: form.insecure_skip_verify,
       }),
     onSuccess: (status) => {
       setProbePreview(status);
@@ -90,12 +170,14 @@ export function ProxiesPage() {
         return vatApi.updateEgressProxy(editingProxy.id, {
           label: form.label.trim() || undefined,
           proxy_url: form.proxy_url.trim() || undefined,
+          relay_enabled: form.relay_enabled,
         });
       }
       return vatApi.createEgressProxy({
         label: form.label.trim() || undefined,
         proxy_url: form.proxy_url.trim(),
         insecure_skip_verify: false,
+        relay_enabled: form.relay_enabled,
       });
     },
     onSuccess: () => {
@@ -149,6 +231,7 @@ export function ProxiesPage() {
       label: px.label,
       proxy_url: "",
       insecure_skip_verify: px.insecure_skip_verify,
+      relay_enabled: px.relay_enabled,
     });
     setProbePreview(px.probe_status ?? null);
     setErrorMsg(null);
@@ -162,7 +245,14 @@ export function ProxiesPage() {
         header: t("proxiesColLabel"),
         cell: ({ row }) => (
           <div className="min-w-0">
-            <div className="font-medium text-sm truncate">{row.original.label}</div>
+            <div className="flex items-center gap-1.5">
+              <span className="font-medium text-sm truncate">{row.original.label}</span>
+              {!row.original.relay_enabled && (
+                <Badge variant="outline" className="font-normal text-[10px] shrink-0">
+                  {t("proxiesExitOnlyBadge")}
+                </Badge>
+              )}
+            </div>
             <div className="font-mono text-[11px] text-muted-foreground">
               {row.original.id}
             </div>
@@ -188,6 +278,13 @@ export function ProxiesPage() {
         ),
       },
       {
+        id: "route",
+        header: t("proxiesColRoute"),
+        cell: ({ row }) => (
+          <RouteSummary route={row.original.active_route} t={t as never} />
+        ),
+      },
+      {
         id: "status",
         header: t("proxiesColStatus"),
         cell: ({ row }) => {
@@ -201,15 +298,22 @@ export function ProxiesPage() {
           }
           if (st.state === "passed") {
             return (
-              <div className="flex items-center gap-1.5">
-                <Badge variant="default" className="gap-1 font-normal whitespace-nowrap">
-                  <CheckCircle2 className="h-3 w-3" />
-                  <span>{t("egressPreflightPassed")}</span>
-                </Badge>
-                {st.latency_ms != null && (
-                  <span className="font-mono text-[11px] text-muted-foreground">
-                    {st.latency_ms}ms
-                  </span>
+              <div className="space-y-1">
+                <div className="flex items-center gap-1.5">
+                  <Badge variant="default" className="gap-1 font-normal whitespace-nowrap">
+                    <CheckCircle2 className="h-3 w-3" />
+                    <span>{t("egressPreflightPassed")}</span>
+                  </Badge>
+                  {st.latency_ms != null && (
+                    <span className="font-mono text-[11px] text-muted-foreground">
+                      {st.latency_ms}ms
+                    </span>
+                  )}
+                </div>
+                {st.route_hops && st.route_hops.length > 1 && (
+                  <div className="font-mono text-[10px] text-muted-foreground truncate max-w-[200px]">
+                    {st.route_hops.join(" → ")}
+                  </div>
                 )}
               </div>
             );
@@ -307,6 +411,13 @@ export function ProxiesPage() {
     [t, probingId, probeSavedMutation],
   );
 
+  const proxies = proxiesQuery.data?.proxies ?? [];
+  const topology = topologyQuery.data;
+  const topologyBusy =
+    refreshTopologyMutation.isPending || Boolean(topology?.sweep_in_progress);
+  const reachableEdgesCount =
+    topology?.edges.filter((e) => e.reachable && !e.in_cooldown).length ?? 0;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -316,10 +427,28 @@ export function ProxiesPage() {
           </h2>
           <p className="text-sm text-muted-foreground">{t("proxiesDesc")}</p>
         </div>
-        <Button onClick={openCreate} className="w-full sm:w-auto shrink-0">
-          <Plus className="h-4 w-4" />
-          <span>{t("proxiesAdd")}</span>
-        </Button>
+        <div className="flex items-center gap-2 shrink-0">
+          <Button
+            variant="outline"
+            disabled={topologyBusy || proxies.length === 0}
+            onClick={() => refreshTopologyMutation.mutate()}
+          >
+            {topologyBusy ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <RefreshCw className="h-4 w-4" />
+            )}
+            <span>
+              {topologyBusy
+                ? t("proxiesTopologyRefreshing")
+                : t("proxiesTopologyRefresh")}
+            </span>
+          </Button>
+          <Button onClick={openCreate}>
+            <Plus className="h-4 w-4" />
+            <span>{t("proxiesAdd")}</span>
+          </Button>
+        </div>
       </div>
 
       <Alert className="flex items-start gap-2.5">
@@ -339,19 +468,19 @@ export function ProxiesPage() {
       <div className="hidden md:block">
         <DataTable
           columns={columns}
-          data={proxiesQuery.data?.proxies ?? []}
+          data={proxies}
           emptyMessage={t("proxiesEmpty")}
         />
       </div>
 
       {/* Mobile card list */}
       <div className="space-y-3 md:hidden">
-        {(proxiesQuery.data?.proxies ?? []).length === 0 ? (
+        {proxies.length === 0 ? (
           <div className="rounded-xl border border-border bg-background px-4 py-8 text-center text-sm text-muted-foreground">
             {t("proxiesEmpty")}
           </div>
         ) : (
-          (proxiesQuery.data?.proxies ?? []).map((px) => {
+          proxies.map((px) => {
             const st = px.probe_status;
             const busy = probingId === px.id && probeSavedMutation.isPending;
             return (
@@ -361,7 +490,14 @@ export function ProxiesPage() {
               >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-medium text-sm truncate">{px.label}</div>
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-medium text-sm truncate">{px.label}</span>
+                      {!px.relay_enabled && (
+                        <Badge variant="outline" className="font-normal text-[10px]">
+                          {t("proxiesExitOnlyBadge")}
+                        </Badge>
+                      )}
+                    </div>
                     <div className="font-mono text-[11px] text-muted-foreground">
                       {px.id}
                     </div>
@@ -373,6 +509,13 @@ export function ProxiesPage() {
 
                 <div className="rounded-md bg-muted/40 px-2.5 py-1.5 font-mono text-xs break-all">
                   {px.proxy_hint}
+                </div>
+
+                <div className="space-y-1">
+                  <div className="text-[11px] font-medium text-muted-foreground">
+                    {t("proxiesColRoute")}
+                  </div>
+                  <RouteSummary route={px.active_route} t={t as never} />
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
@@ -456,6 +599,112 @@ export function ProxiesPage() {
         )}
       </div>
 
+      {/* Directed proxy mesh topology quality overview */}
+      {proxies.length > 0 && (
+        <Card>
+          <CardHeader className="pb-3">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <CardTitle className="text-sm font-semibold flex items-center gap-2">
+                  <Network className="h-4 w-4 text-muted-foreground" />
+                  <span>{t("proxiesTopologyTitle")}</span>
+                  {topology && topology.edges.length > 0 && (
+                    <Badge variant="secondary" className="font-mono text-[11px]">
+                      {reachableEdgesCount}/{topology.edges.length}
+                    </Badge>
+                  )}
+                </CardTitle>
+                <CardDescription className="text-xs">
+                  {t("proxiesTopologyDesc")}
+                </CardDescription>
+              </div>
+              {topology && topology.last_sweep_ms > 0 && (
+                <div className="font-mono text-[11px] text-muted-foreground shrink-0">
+                  {t("proxiesTopologyLastSweep")}:{" "}
+                  {new Date(topology.last_sweep_ms).toLocaleTimeString()}
+                </div>
+              )}
+            </div>
+          </CardHeader>
+          <CardContent>
+            {!topology || topology.edges.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-2">
+                {t("proxiesTopologyEmpty")}
+              </p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead>
+                    <tr className="border-b text-left text-muted-foreground">
+                      <th className="py-2 pr-4 font-medium">
+                        {t("proxiesTopologyEdgeColLink")}
+                      </th>
+                      <th className="py-2 pr-4 font-medium">
+                        {t("proxiesTopologyEdgeColStatus")}
+                      </th>
+                      <th className="py-2 pr-4 font-medium">
+                        {t("proxiesTopologyEdgeColRtt")}
+                      </th>
+                      <th className="py-2 font-medium">
+                        {t("proxiesTopologyEdgeColStats")}
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-border/60">
+                    {topology.edges.map((edge) => (
+                      <tr key={`${edge.from_id}->${edge.to_id}`}>
+                        <td className="py-2 pr-4">
+                          <div className="flex items-center gap-1.5 font-medium">
+                            <span>{edge.from_label}</span>
+                            <ArrowRight className="h-3 w-3 text-muted-foreground shrink-0" />
+                            <span>{edge.to_label}</span>
+                          </div>
+                          {edge.last_error && (
+                            <div
+                              className="font-mono text-[11px] text-muted-foreground truncate max-w-md"
+                              title={edge.last_error}
+                            >
+                              {edge.last_error}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2 pr-4 whitespace-nowrap">
+                          {edge.reachable && !edge.in_cooldown ? (
+                            <Badge variant="default" className="font-normal text-[11px]">
+                              {t("proxiesTopologyReachable")}
+                            </Badge>
+                          ) : edge.in_cooldown ? (
+                            <Badge variant="outline" className="font-normal text-[11px]">
+                              {t("proxiesTopologyCooldown")}
+                            </Badge>
+                          ) : (
+                            <Badge variant="muted" className="font-normal text-[11px]">
+                              {t("proxiesTopologyUnreachable")}
+                            </Badge>
+                          )}
+                        </td>
+                        <td className="py-2 pr-4 font-mono whitespace-nowrap">
+                          {edge.ewma_rtt_ms != null ? `${edge.ewma_rtt_ms}ms` : "—"}
+                          {edge.last_rtt_ms != null && (
+                            <span className="text-muted-foreground">
+                              {" "}
+                              / {edge.last_rtt_ms}ms
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2 font-mono whitespace-nowrap text-muted-foreground">
+                          {edge.total_successes} / {edge.total_failures}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </CardContent>
+        </Card>
+      )}
+
       <Dialog open={editorOpen} onOpenChange={setEditorOpen}>
         <DialogContent>
           <DialogHeader>
@@ -471,7 +720,7 @@ export function ProxiesPage() {
               <Input
                 value={form.label}
                 onChange={(e) => setForm({ ...form, label: e.target.value })}
-                placeholder="US Residential Proxy"
+                placeholder="US Residential Proxy / HK Relay"
               />
             </div>
 
@@ -485,7 +734,7 @@ export function ProxiesPage() {
                 placeholder={
                   editingProxy
                     ? t("proxiesFieldUrlKeepHint")
-                    : "https://user:pass@us.ntnl.io:50443"
+                    : "https://user:pass@us.ntnl.io:50443 or socks5://127.0.0.1:1080"
                 }
               />
               {editingProxy && (
@@ -493,6 +742,21 @@ export function ProxiesPage() {
                   {editingProxy.proxy_hint}
                 </div>
               )}
+            </div>
+
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-border p-3">
+              <div className="space-y-0.5">
+                <div className="text-xs font-medium">{t("proxiesRelayEnabled")}</div>
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
+                  {t("proxiesRelayEnabledDesc")}
+                </p>
+              </div>
+              <Switch
+                checked={form.relay_enabled}
+                onCheckedChange={(checked) =>
+                  setForm({ ...form, relay_enabled: checked })
+                }
+              />
             </div>
 
             {form.proxy_url.trim() && (
@@ -532,6 +796,11 @@ export function ProxiesPage() {
                     </span>
                   )}
                 </div>
+                {probePreview.route_hops && probePreview.route_hops.length > 1 && (
+                  <div className="text-[11px] text-muted-foreground">
+                    {probePreview.route_hops.join(" → ")}
+                  </div>
+                )}
                 {probePreview.state === "passed" ? (
                   <div className="text-muted-foreground">
                     {probePreview.exit_ip ?? "—"}

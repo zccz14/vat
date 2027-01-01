@@ -23,6 +23,8 @@ use crate::egress::{EgressPolicy, UpstreamProxyConfig};
 use crate::egress_preflight::{EgressPreflightStatus, sanitize_locale, sanitize_timezone};
 use crate::fs_layout::GuestKind;
 use crate::guest_identity::GuestIdentity;
+use crate::proxy_dial::HOST_NODE_ID;
+use crate::proxy_mesh::{EdgeQuality, ResolvedRouteView};
 use crate::runtime::{DriverMode, resolve_proxy_model};
 use crate::safe_fs;
 
@@ -213,6 +215,7 @@ pub struct EgressProxyRecord {
     pub label: String,
     pub proxy_url: String,
     pub insecure_skip_verify: bool,
+    pub relay_enabled: bool,
     pub probe_status: Option<EgressPreflightStatus>,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -235,7 +238,9 @@ impl EgressProxyRecord {
             label: self.label.clone(),
             proxy_hint,
             insecure_skip_verify: self.insecure_skip_verify,
+            relay_enabled: self.relay_enabled,
             probe_status: self.probe_status.clone(),
+            active_route: None,
             profiles_count,
             created_at_ms: self.created_at_ms,
             updated_at_ms: self.updated_at_ms,
@@ -249,8 +254,12 @@ pub struct EgressProxyView {
     pub label: String,
     pub proxy_hint: String,
     pub insecure_skip_verify: bool,
+    #[serde(default = "default_true")]
+    pub relay_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe_status: Option<EgressPreflightStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_route: Option<ResolvedRouteView>,
     pub profiles_count: usize,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
@@ -265,6 +274,8 @@ pub struct EgressProxyInput {
     pub proxy_url: String,
     #[serde(default)]
     pub insecure_skip_verify: bool,
+    #[serde(default = "default_true")]
+    pub relay_enabled: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -275,6 +286,8 @@ pub struct EgressProxyUpdateInput {
     pub proxy_url: Option<String>,
     #[serde(default)]
     pub insecure_skip_verify: Option<bool>,
+    #[serde(default)]
+    pub relay_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,9 +641,24 @@ impl ConfigDb {
                 label TEXT NOT NULL,
                 proxy_url TEXT NOT NULL,
                 insecure_skip_verify INTEGER NOT NULL DEFAULT 0,
+                relay_enabled INTEGER NOT NULL DEFAULT 1,
                 probe_status_json TEXT,
                 created_at_ms INTEGER NOT NULL,
                 updated_at_ms INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS proxy_topology_edges (
+                from_id TEXT NOT NULL,
+                to_id TEXT NOT NULL,
+                reachable INTEGER NOT NULL DEFAULT 0,
+                ewma_rtt_ms REAL,
+                last_rtt_ms INTEGER,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                total_successes INTEGER NOT NULL DEFAULT 0,
+                total_failures INTEGER NOT NULL DEFAULT 0,
+                last_checked_ms INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                cooldown_until_ms INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (from_id, to_id)
             );
             CREATE TABLE IF NOT EXISTS guest_profiles (
                 id TEXT PRIMARY KEY,
@@ -667,6 +695,7 @@ impl ConfigDb {
         )?;
 
         migrate_guest_profiles_schema(&conn)?;
+        migrate_egress_proxies_schema(&conn)?;
         let db = Self {
             path: path.to_path_buf(),
             conn: Mutex::new(conn),
@@ -1190,14 +1219,14 @@ impl ConfigDb {
         let conn = self.conn.lock().expect("config_db mutex poisoned");
         let mut stmt = conn.prepare(
             "SELECT p.id, p.label, p.proxy_url, p.insecure_skip_verify, p.probe_status_json,
-                    p.created_at_ms, p.updated_at_ms,
+                    p.created_at_ms, p.updated_at_ms, p.relay_enabled,
                     (SELECT COUNT(*) FROM guest_profiles g WHERE g.egress_proxy_id = p.id) AS profiles_count
              FROM egress_proxies p
              ORDER BY p.created_at_ms ASC, p.id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let rec = row_to_egress_proxy(r)?;
-            let count: i64 = r.get(7)?;
+            let count: i64 = r.get(8)?;
             Ok(rec.to_view(count.max(0) as usize))
         })?;
         let mut out = Vec::new();
@@ -1207,12 +1236,123 @@ impl ConfigDb {
         Ok(out)
     }
 
+    pub fn list_egress_proxy_records(&self) -> Result<Vec<EgressProxyRecord>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT id, label, proxy_url, insecure_skip_verify, probe_status_json,
+                    created_at_ms, updated_at_ms, relay_enabled
+             FROM egress_proxies
+             ORDER BY created_at_ms ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_egress_proxy)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_topology_edges(&self) -> Result<Vec<EdgeQuality>, ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        let mut stmt = conn.prepare(
+            "SELECT from_id, to_id, reachable, ewma_rtt_ms, last_rtt_ms,
+                    consecutive_failures, total_successes, total_failures,
+                    last_checked_ms, last_error, cooldown_until_ms
+             FROM proxy_topology_edges",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let reachable_int: i64 = r.get(2)?;
+            let last_rtt: Option<i64> = r.get(4)?;
+            let consec: i64 = r.get(5)?;
+            let ok_cnt: i64 = r.get(6)?;
+            let fail_cnt: i64 = r.get(7)?;
+            Ok(EdgeQuality {
+                from_id: r.get(0)?,
+                to_id: r.get(1)?,
+                reachable: reachable_int != 0,
+                ewma_rtt_ms: r.get(3)?,
+                last_rtt_ms: last_rtt.map(|v| v.max(0) as u64),
+                consecutive_failures: consec.max(0) as u32,
+                total_successes: ok_cnt.max(0) as u64,
+                total_failures: fail_cnt.max(0) as u64,
+                last_checked_ms: r.get(8)?,
+                last_error: r.get(9)?,
+                cooldown_until_ms: r.get(10)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn upsert_topology_edge(&self, edge: &EdgeQuality) -> Result<(), ConfigDbError> {
+        let conn = self.conn.lock().expect("config_db mutex poisoned");
+        conn.execute(
+            "INSERT INTO proxy_topology_edges (
+                from_id, to_id, reachable, ewma_rtt_ms, last_rtt_ms,
+                consecutive_failures, total_successes, total_failures,
+                last_checked_ms, last_error, cooldown_until_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(from_id, to_id) DO UPDATE SET
+                reachable = excluded.reachable,
+                ewma_rtt_ms = excluded.ewma_rtt_ms,
+                last_rtt_ms = excluded.last_rtt_ms,
+                consecutive_failures = excluded.consecutive_failures,
+                total_successes = excluded.total_successes,
+                total_failures = excluded.total_failures,
+                last_checked_ms = excluded.last_checked_ms,
+                last_error = excluded.last_error,
+                cooldown_until_ms = excluded.cooldown_until_ms",
+            params![
+                edge.from_id,
+                edge.to_id,
+                if edge.reachable { 1_i64 } else { 0_i64 },
+                edge.ewma_rtt_ms,
+                edge.last_rtt_ms.map(|v| v as i64),
+                edge.consecutive_failures as i64,
+                edge.total_successes as i64,
+                edge.total_failures as i64,
+                edge.last_checked_ms,
+                edge.last_error,
+                edge.cooldown_until_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn prune_topology_edges(&self, valid_proxy_ids: &[String]) -> Result<(), ConfigDbError> {
+        let valid: std::collections::HashSet<&str> =
+            valid_proxy_ids.iter().map(String::as_str).collect();
+        let mut conn = self.conn.lock().expect("config_db mutex poisoned");
+        let existing: Vec<(String, String)> = {
+            let mut stmt = conn.prepare("SELECT from_id, to_id FROM proxy_topology_edges")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+        let tx = conn.transaction()?;
+        for (from_id, to_id) in existing {
+            let from_ok = from_id == HOST_NODE_ID || valid.contains(from_id.as_str());
+            let to_ok = valid.contains(to_id.as_str());
+            if !from_ok || !to_ok {
+                tx.execute(
+                    "DELETE FROM proxy_topology_edges WHERE from_id = ?1 AND to_id = ?2",
+                    params![from_id, to_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get_egress_proxy(&self, id: &str) -> Result<Option<EgressProxyRecord>, ConfigDbError> {
         let conn = self.conn.lock().expect("config_db mutex poisoned");
         let rec = conn
             .query_row(
                 "SELECT id, label, proxy_url, insecure_skip_verify, probe_status_json,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, relay_enabled
                  FROM egress_proxies WHERE id = ?1",
                 [id],
                 row_to_egress_proxy,
@@ -1229,13 +1369,13 @@ impl ConfigDb {
         let view = conn
             .query_row(
                 "SELECT p.id, p.label, p.proxy_url, p.insecure_skip_verify, p.probe_status_json,
-                        p.created_at_ms, p.updated_at_ms,
+                        p.created_at_ms, p.updated_at_ms, p.relay_enabled,
                         (SELECT COUNT(*) FROM guest_profiles g WHERE g.egress_proxy_id = p.id) AS profiles_count
                  FROM egress_proxies p WHERE p.id = ?1",
                 [id],
                 |r| {
                     let rec = row_to_egress_proxy(r)?;
-                    let count: i64 = r.get(7)?;
+                    let count: i64 = r.get(8)?;
                     Ok(rec.to_view(count.max(0) as usize))
                 },
             )
@@ -1276,9 +1416,17 @@ impl ConfigDb {
         }
         conn.execute(
             "INSERT INTO egress_proxies (
-                id, label, proxy_url, insecure_skip_verify, probe_status_json, created_at_ms, updated_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6)",
-            params![id, label, proxy_url, if input.insecure_skip_verify { 1_i64 } else { 0_i64 }, now, now],
+                id, label, proxy_url, insecure_skip_verify, relay_enabled, probe_status_json, created_at_ms, updated_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7)",
+            params![
+                id,
+                label,
+                proxy_url,
+                if input.insecure_skip_verify { 1_i64 } else { 0_i64 },
+                if input.relay_enabled { 1_i64 } else { 0_i64 },
+                now,
+                now
+            ],
         )?;
         drop(conn);
         self.get_egress_proxy_view(&id)?
@@ -1296,7 +1444,7 @@ impl ConfigDb {
         let existing: Option<EgressProxyRecord> = tx
             .query_row(
                 "SELECT id, label, proxy_url, insecure_skip_verify, probe_status_json,
-                        created_at_ms, updated_at_ms
+                        created_at_ms, updated_at_ms, relay_enabled
                  FROM egress_proxies WHERE id = ?1",
                 [id],
                 row_to_egress_proxy,
@@ -1321,6 +1469,7 @@ impl ConfigDb {
         let next_insecure = input
             .insecure_skip_verify
             .unwrap_or(existing.insecure_skip_verify);
+        let next_relay = input.relay_enabled.unwrap_or(existing.relay_enabled);
         let next_label = match input.label.as_deref().map(str::trim) {
             Some(s) if !s.is_empty() => s.to_string(),
             _ => existing.label.clone(),
@@ -1338,12 +1487,13 @@ impl ConfigDb {
         tx.execute(
             "UPDATE egress_proxies
              SET label = ?1, proxy_url = ?2, insecure_skip_verify = ?3,
-                 probe_status_json = ?4, updated_at_ms = ?5
-             WHERE id = ?6",
+                 relay_enabled = ?4, probe_status_json = ?5, updated_at_ms = ?6
+             WHERE id = ?7",
             params![
                 next_label,
                 next_url,
                 if next_insecure { 1_i64 } else { 0_i64 },
+                if next_relay { 1_i64 } else { 0_i64 },
                 next_probe_json,
                 now,
                 id
@@ -1582,14 +1732,30 @@ fn parse_guest_kind(raw: &str) -> GuestKind {
     }
 }
 
+fn migrate_egress_proxies_schema(conn: &Connection) -> Result<(), ConfigDbError> {
+    let mut stmt = conn.prepare("PRAGMA table_info(egress_proxies)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    if !cols.iter().any(|c| c == "relay_enabled") {
+        conn.execute_batch(
+            "ALTER TABLE egress_proxies ADD COLUMN relay_enabled INTEGER NOT NULL DEFAULT 1",
+        )?;
+    }
+    Ok(())
+}
+
 fn row_to_egress_proxy(r: &rusqlite::Row<'_>) -> rusqlite::Result<EgressProxyRecord> {
     let insecure_int: i64 = r.get(3)?;
     let probe_json: Option<String> = r.get(4)?;
+    let relay_int: i64 = r.get(7)?;
     Ok(EgressProxyRecord {
         id: r.get(0)?,
         label: r.get(1)?,
         proxy_url: r.get(2)?,
         insecure_skip_verify: insecure_int != 0,
+        relay_enabled: relay_int != 0,
         probe_status: probe_json
             .as_deref()
             .and_then(|s| serde_json::from_str(s).ok()),
@@ -2172,6 +2338,7 @@ mod tests {
             probe_endpoint: Some("https://ipwho.is/".to_string()),
             latency_ms: Some(42),
             error: None,
+            route_hops: None,
         };
         let after_pf = db
             .set_profile_egress_preflight("jp-claude", &passed)

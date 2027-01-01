@@ -84,6 +84,14 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
         )
         .route("/v1/egress-proxies/probe", post(probe_egress_proxy_url))
         .route(
+            "/v1/egress-proxies/topology",
+            get(get_egress_proxy_topology),
+        )
+        .route(
+            "/v1/egress-proxies/topology/refresh",
+            post(refresh_egress_proxy_topology),
+        )
+        .route(
             "/v1/egress-proxies/{id}",
             get(get_egress_proxy)
                 .put(update_egress_proxy)
@@ -821,15 +829,41 @@ async fn probe_egress_proxy(
     }
 }
 
-fn resolve_login_proxy_for_profile(
+async fn get_egress_proxy_topology(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    Json(state.manager.proxy_topology()).into_response()
+}
+
+async fn refresh_egress_proxy_topology(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = check_admin_auth(&state, &headers) {
+        return resp;
+    }
+    let snapshot = state.manager.refresh_proxy_topology().await;
+    Json(snapshot).into_response()
+}
+
+type ResolvedLoginRoutes = (
+    Option<Vec<vat_core::egress::ResolvedProxyRoute>>,
+    Option<Arc<dyn vat_core::egress::ProxyRouteResolver>>,
+);
+
+fn resolve_login_routes_for_profile(
     state: &AppState,
     profile_id: &str,
-) -> Result<Option<vat_core::egress::UpstreamProxyConfig>, Response> {
-    let (upstream, _proxy_view, profile) =
-        match state.manager.resolve_profile_upstream_proxy(profile_id) {
-            Ok(v) => v,
-            Err(err) => return Err(config_db_error_response(err)),
-        };
+) -> Result<ResolvedLoginRoutes, Response> {
+    let vat_core::runtime::ProfileLoginRoutes {
+        routes,
+        resolver,
+        profile,
+    } = match state.manager.resolve_profile_login_routes(profile_id) {
+        Ok(v) => v,
+        Err(err) => return Err(config_db_error_response(err)),
+    };
     if profile.egress_preflight_required && !profile.egress_gate_open() {
         return Err(anthropic_error_response(
             StatusCode::BAD_REQUEST,
@@ -839,7 +873,7 @@ fn resolve_login_proxy_for_profile(
             ),
         ));
     }
-    Ok(upstream)
+    Ok((routes, resolver))
 }
 
 async fn complete_profile_oauth_callback(
@@ -851,14 +885,14 @@ async fn complete_profile_oauth_callback(
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    let upstream = match resolve_login_proxy_for_profile(&state, &id) {
+    let (routes, resolver) = match resolve_login_routes_for_profile(&state, &id) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
     match state
         .manager
         .oauth()
-        .exchange_oauth_callback_with_proxy(req, Some(upstream))
+        .exchange_oauth_callback_with_routes(req, Some(routes.unwrap_or_default()), resolver)
         .await
     {
         Ok(update) => match state.manager.update_profile_auth(&id, update) {
@@ -878,7 +912,7 @@ async fn start_profile_device_login(
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    let upstream = match resolve_login_proxy_for_profile(&state, &id) {
+    let (routes, resolver) = match resolve_login_routes_for_profile(&state, &id) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -886,7 +920,7 @@ async fn start_profile_device_login(
     match state
         .manager
         .oauth()
-        .start_device_auth_isolated_with_proxy(label, Some(upstream))
+        .start_device_auth_isolated_with_routes(label, Some(routes.unwrap_or_default()), resolver)
         .await
     {
         Ok(started) => Json(started).into_response(),
@@ -1043,17 +1077,17 @@ async fn complete_oauth_callback(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| state.manager.default_profile().map(|p| p.id));
-    let upstream_override = match target_profile.as_deref() {
-        Some(pid) => match resolve_login_proxy_for_profile(&state, pid) {
-            Ok(u) => Some(u),
+    let (routes_override, resolver) = match target_profile.as_deref() {
+        Some(pid) => match resolve_login_routes_for_profile(&state, pid) {
+            Ok((r, res)) => (Some(r.unwrap_or_default()), res),
             Err(resp) => return resp,
         },
-        None => None,
+        None => (None, None),
     };
     match state
         .manager
         .oauth()
-        .exchange_oauth_callback_with_proxy(req, upstream_override)
+        .exchange_oauth_callback_with_routes(req, routes_override, resolver)
         .await
     {
         Ok(update) => {
@@ -1101,17 +1135,17 @@ async fn start_device_login(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .or_else(|| state.manager.default_profile().map(|p| p.id));
-    let upstream_override = match target_profile.as_deref() {
-        Some(pid) => match resolve_login_proxy_for_profile(&state, pid) {
-            Ok(u) => Some(u),
+    let (routes_override, resolver) = match target_profile.as_deref() {
+        Some(pid) => match resolve_login_routes_for_profile(&state, pid) {
+            Ok((r, res)) => (Some(r.unwrap_or_default()), res),
             Err(resp) => return resp,
         },
-        None => None,
+        None => (None, None),
     };
     match state
         .manager
         .oauth()
-        .start_device_auth_isolated_with_proxy(label, upstream_override)
+        .start_device_auth_isolated_with_routes(label, routes_override, resolver)
         .await
     {
         Ok(started) => Json(started).into_response(),

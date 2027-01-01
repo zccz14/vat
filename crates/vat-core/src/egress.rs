@@ -23,7 +23,6 @@ const MAX_TOTAL_HEADER_BYTES: usize = 32 * 1024;
 const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsConnector;
 
 use crate::fs_layout::GuestKind;
 use crate::monitor::{AccessStatus, BoundaryMonitor};
@@ -34,6 +33,7 @@ use crate::monitor::{AccessStatus, BoundaryMonitor};
 pub enum UpstreamProxyScheme {
     Http,
     Https,
+    Socks5,
 }
 
 /// Configuration for a dedicated upstream HTTP/HTTPS CONNECT proxy that carries
@@ -58,16 +58,20 @@ pub struct UpstreamProxyConfig {
 }
 
 impl UpstreamProxyConfig {
-    /// Parses `http://[user[:pass]@]host[:port]` or `https://[user[:pass]@]host[:port]`.
+    /// Parses `http://`, `https://`, `socks5://`, or `socks5h://` proxy URLs.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
             (UpstreamProxyScheme::Https, r)
         } else if let Some(r) = trimmed.strip_prefix("http://") {
             (UpstreamProxyScheme::Http, r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5h://") {
+            (UpstreamProxyScheme::Socks5, r)
+        } else if let Some(r) = trimmed.strip_prefix("socks5://") {
+            (UpstreamProxyScheme::Socks5, r)
         } else {
             return Err(format!(
-                "upstream proxy URL `{trimmed}` must start with http:// or https://"
+                "upstream proxy URL `{trimmed}` must start with http://, https://, socks5://, or socks5h://"
             ));
         };
 
@@ -92,6 +96,7 @@ impl UpstreamProxyConfig {
         let default_port = match scheme {
             UpstreamProxyScheme::Http => 80,
             UpstreamProxyScheme::Https => 443,
+            UpstreamProxyScheme::Socks5 => 1080,
         };
 
         let (host, port) = if let Some(bracketed) = hostport.strip_prefix('[') {
@@ -138,6 +143,7 @@ impl UpstreamProxyConfig {
         let scheme = match self.scheme {
             UpstreamProxyScheme::Http => "http",
             UpstreamProxyScheme::Https => "https",
+            UpstreamProxyScheme::Socks5 => "socks5",
         };
         let host_disp = if self.host.contains(':') {
             format!("[{}]", self.host)
@@ -186,6 +192,26 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
+/// Ordered multi-hop proxy route computed by the topology mesh.
+#[derive(Debug, Clone)]
+pub struct ResolvedProxyRoute {
+    /// Node IDs along the chain (`[hop_0, ..., exit_proxy_id]`). Empty for ad-hoc routes.
+    pub hop_ids: Vec<String>,
+    /// Human-readable hop labels matching `hops` for monitoring and UI display.
+    pub hop_labels: Vec<String>,
+    /// Ordered proxy hops (`hops.last()` is always the target exit proxy).
+    pub hops: Vec<UpstreamProxyConfig>,
+    /// Estimated cumulative RTT across the chain in milliseconds, if known.
+    pub estimated_rtt_ms: Option<u64>,
+}
+
+/// Dynamic multi-hop route provider implemented by `ProxyMesh`.
+pub trait ProxyRouteResolver: Send + Sync + std::fmt::Debug {
+    fn candidate_routes(&self, exit_proxy_id: &str) -> Vec<ResolvedProxyRoute>;
+    fn record_route_success(&self, hop_ids: &[String], total_rtt_ms: u64);
+    fn record_edge_failure(&self, from_id: &str, to_id: &str, error: &str);
+}
+
 /// Fail-closed L3/L4 egress policy enforced by the host proxy without TLS MITM.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EgressPolicy {
@@ -194,11 +220,17 @@ pub struct EgressPolicy {
     /// When false (default), loopback, link-local, unspecified, and RFC1918
     /// private IPs are blocked even after DNS resolution (direct mode).
     pub allow_private_ips: bool,
-    /// Optional dedicated upstream HTTP/HTTPS CONNECT proxy. When configured,
+    /// Optional dedicated upstream HTTP/HTTPS/SOCKS5 proxy. When configured,
     /// all allowlisted traffic is chained through this upstream proxy strictly
     /// fail-closed with zero direct fallback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream_proxy: Option<UpstreamProxyConfig>,
+    /// Optional managed exit proxy ID routed dynamically through `route_resolver`.
+    #[serde(skip)]
+    pub mesh_exit_proxy_id: Option<String>,
+    /// Runtime mesh router resolving optimal multi-hop paths to `mesh_exit_proxy_id`.
+    #[serde(skip)]
+    pub route_resolver: Option<Arc<dyn ProxyRouteResolver>>,
 }
 
 impl Default for EgressPolicy {
@@ -219,6 +251,8 @@ impl EgressPolicy {
             allow_hosts,
             allow_private_ips: false,
             upstream_proxy: None,
+            mesh_exit_proxy_id: None,
+            route_resolver: None,
         }
     }
 
@@ -234,6 +268,8 @@ impl EgressPolicy {
             allow_hosts,
             allow_private_ips: false,
             upstream_proxy: None,
+            mesh_exit_proxy_id: None,
+            route_resolver: None,
         }
     }
 
@@ -260,6 +296,8 @@ impl EgressPolicy {
             allow_hosts,
             allow_private_ips: false,
             upstream_proxy: None,
+            mesh_exit_proxy_id: None,
+            route_resolver: None,
         }
     }
 
@@ -281,11 +319,23 @@ impl EgressPolicy {
             allow_hosts,
             allow_private_ips,
             upstream_proxy: None,
+            mesh_exit_proxy_id: None,
+            route_resolver: None,
         }
     }
 
     pub fn with_upstream_proxy(mut self, upstream: Option<UpstreamProxyConfig>) -> Self {
         self.upstream_proxy = upstream;
+        self
+    }
+
+    pub fn with_mesh_exit(
+        mut self,
+        exit_proxy_id: impl Into<String>,
+        resolver: Arc<dyn ProxyRouteResolver>,
+    ) -> Self {
+        self.mesh_exit_proxy_id = Some(exit_proxy_id.into());
+        self.route_resolver = Some(resolver);
         self
     }
 
@@ -753,103 +803,98 @@ async fn handle_client<S>(
         return;
     }
 
+    if let (Some(exit_id), Some(resolver)) = (&policy.mesh_exit_proxy_id, &policy.route_resolver) {
+        let candidates = resolver.candidate_routes(exit_id);
+        let dialed = match crate::proxy_dial::dial_with_failover(
+            &candidates,
+            Some(resolver.as_ref()),
+            &host,
+            port,
+            CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(d) => d,
+            Err(err) => {
+                counters.denied.fetch_add(1, Ordering::Relaxed);
+                record_denied(
+                    &observer,
+                    "CONNECT_UPSTREAM",
+                    &target_display,
+                    AccessStatus::Error,
+                    &format!("mesh_route_failed: {}", err.message),
+                );
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
+            }
+        };
+        let route_desc = if dialed.route.hop_labels.is_empty() {
+            exit_id.clone()
+        } else {
+            dialed.route.hop_labels.join(" -> ")
+        };
+        bridge_established_upstream(
+            client,
+            dialed.stream,
+            &target_display,
+            &route_desc,
+            &counters,
+            &observer,
+        )
+        .await;
+        return;
+    }
+
     if let Some(upstream_cfg) = &policy.upstream_proxy {
-        // Strict fail-closed chaining through the dedicated upstream HTTP/HTTPS
+        // Strict fail-closed chaining through the dedicated upstream HTTP/HTTPS/SOCKS5
         // proxy: never fall back to a direct connection on any error.
-        match upstream_cfg.scheme {
-            UpstreamProxyScheme::Http => {
-                let Ok(tcp) = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or(()) else {
-                    counters.denied.fetch_add(1, Ordering::Relaxed);
-                    record_denied(
-                        &observer,
-                        "CONNECT_UPSTREAM",
-                        &target_display,
-                        AccessStatus::Error,
-                        "upstream_connect_failed",
-                    );
-                    let _ = client
-                        .write_all(
-                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    return;
+        let dialed = match crate::proxy_dial::dial_through_proxy_chain(
+            std::slice::from_ref(upstream_cfg),
+            &host,
+            port,
+            CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                counters.denied.fetch_add(1, Ordering::Relaxed);
+                let reason = match err.kind {
+                    crate::proxy_dial::ProxyDialErrorKind::TlsFailed => "upstream_tls_failed",
+                    crate::proxy_dial::ProxyDialErrorKind::ConnectRejected
+                    | crate::proxy_dial::ProxyDialErrorKind::AuthFailed => {
+                        "upstream_rejected_connect"
+                    }
+                    _ => "upstream_connect_failed",
                 };
-                tunnel_via_upstream_stream(
-                    client,
-                    tcp,
-                    upstream_cfg,
-                    &host,
-                    port,
-                    &counters,
+                record_denied(
                     &observer,
-                )
-                .await;
+                    "CONNECT_UPSTREAM",
+                    &target_display,
+                    AccessStatus::Error,
+                    reason,
+                );
+                let _ = client
+                    .write_all(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return;
             }
-            UpstreamProxyScheme::Https => {
-                let Ok(tcp) = tokio::time::timeout(
-                    CONNECT_TIMEOUT,
-                    TcpStream::connect((upstream_cfg.host.as_str(), upstream_cfg.port)),
-                )
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .ok_or(()) else {
-                    counters.denied.fetch_add(1, Ordering::Relaxed);
-                    record_denied(
-                        &observer,
-                        "CONNECT_UPSTREAM",
-                        &target_display,
-                        AccessStatus::Error,
-                        "upstream_connect_failed",
-                    );
-                    let _ = client
-                        .write_all(
-                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    return;
-                };
-                let Ok(tls_stream) =
-                    tokio::time::timeout(CONNECT_TIMEOUT, wrap_upstream_tls(tcp, upstream_cfg))
-                        .await
-                        .ok()
-                        .and_then(Result::ok)
-                        .ok_or(())
-                else {
-                    counters.denied.fetch_add(1, Ordering::Relaxed);
-                    record_denied(
-                        &observer,
-                        "CONNECT_UPSTREAM",
-                        &target_display,
-                        AccessStatus::Error,
-                        "upstream_tls_failed",
-                    );
-                    let _ = client
-                        .write_all(
-                            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                        )
-                        .await;
-                    return;
-                };
-                tunnel_via_upstream_stream(
-                    client,
-                    tls_stream,
-                    upstream_cfg,
-                    &host,
-                    port,
-                    &counters,
-                    &observer,
-                )
-                .await;
-            }
-        }
+        };
+        bridge_established_upstream(
+            client,
+            dialed,
+            &target_display,
+            &upstream_cfg.redacted_url(),
+            &counters,
+            &observer,
+        )
+        .await;
         return;
     }
 
@@ -964,96 +1009,25 @@ async fn handle_client<S>(
     }
 }
 
-async fn tunnel_via_upstream_stream<C, U>(
+async fn bridge_established_upstream<C, U>(
     mut client: C,
-    upstream: U,
-    cfg: &UpstreamProxyConfig,
-    target_host: &str,
-    target_port: u16,
+    mut upstream: U,
+    authority: &str,
+    route_desc: &str,
     counters: &EgressCounters,
     observer: &Option<Arc<EgressObserver>>,
 ) where
     C: AsyncRead + AsyncWrite + Unpin,
     U: AsyncRead + AsyncWrite + Unpin,
 {
-    let authority = if target_host.contains(':') {
-        format!("[{target_host}]:{target_port}")
-    } else {
-        format!("{target_host}:{target_port}")
-    };
-
-    let mut connect_req = format!(
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: keep-alive\r\n"
-    );
-    if let Some(auth) = cfg.proxy_auth_header() {
-        connect_req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-    }
-    connect_req.push_str("\r\n");
-
-    let mut upstream_buf = BufReader::new(upstream);
-    if upstream_buf
-        .write_all(connect_req.as_bytes())
-        .await
-        .is_err()
-        || upstream_buf.flush().await.is_err()
-    {
-        counters.denied.fetch_add(1, Ordering::Relaxed);
-        let _ = client
-            .write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return;
-    }
-
-    let status_line = match tokio::time::timeout(
-        HEADER_READ_TIMEOUT,
-        read_http_head_bounded(&mut upstream_buf),
-    )
-    .await
-    {
-        Ok(Ok(Some(line))) => line,
-        _ => {
-            counters.denied.fetch_add(1, Ordering::Relaxed);
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                )
-                .await;
-            return;
-        }
-    };
-
-    let upstream_ok = status_line
-        .split_whitespace()
-        .nth(1)
-        .is_some_and(|code| code == "200");
-
-    if !upstream_ok {
-        counters.denied.fetch_add(1, Ordering::Relaxed);
-        record_denied(
-            observer,
-            "CONNECT_UPSTREAM",
-            &authority,
-            AccessStatus::Error,
-            "upstream_rejected_connect",
-        );
-        let _ = client
-            .write_all(
-                b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-        return;
-    }
-
     counters.allowed.fetch_add(1, Ordering::Relaxed);
     counters.upstream_forwarded.fetch_add(1, Ordering::Relaxed);
     let event_id = observer.as_ref().map(|obs| {
         obs.monitor.start_network(
             obs.profile_id.clone(),
             "CONNECT_UPSTREAM",
-            &authority,
-            Some(format!("via {}", cfg.redacted_url())),
+            authority,
+            Some(format!("via {route_desc}")),
         )
     });
 
@@ -1074,9 +1048,7 @@ async fn tunnel_via_upstream_stream<C, U>(
         return;
     }
 
-    // Bridge directly using `BufReader` so any bytes already buffered past the
-    // upstream response headers are forwarded cleanly in-order.
-    let res = tokio::io::copy_bidirectional(&mut client, &mut upstream_buf).await;
+    let res = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
     if let (Some(obs), Some(id)) = (observer.as_ref(), event_id) {
         let (tx, rx) = match res {
             Ok((a, b)) => (Some(a), Some(b)),
@@ -1111,18 +1083,6 @@ pub(crate) fn build_upstream_proxy_tls_config(
             .with_root_certificates(root_store)
             .with_no_client_auth())
     }
-}
-
-async fn wrap_upstream_tls(
-    tcp: TcpStream,
-    cfg: &UpstreamProxyConfig,
-) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
-    let tls_config =
-        build_upstream_proxy_tls_config(cfg.insecure_skip_verify).map_err(std::io::Error::other)?;
-    let server_name = ServerName::try_from(cfg.host.clone())
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    let connector = TlsConnector::from(Arc::new(tls_config));
-    connector.connect(server_name, tcp).await
 }
 
 #[derive(Debug)]
@@ -1348,7 +1308,16 @@ mod tests {
         assert_eq!(https.port, 443);
         assert_eq!(https.redacted_url(), "https://egress.corp.local:443");
 
-        assert!(UpstreamProxyConfig::parse("socks5://127.0.0.1:1080").is_err());
+        let socks5 = UpstreamProxyConfig::parse("socks5://bob:pw@127.0.0.1:1080").unwrap();
+        assert_eq!(socks5.scheme, UpstreamProxyScheme::Socks5);
+        assert_eq!(socks5.port, 1080);
+        assert_eq!(socks5.redacted_url(), "socks5://bob:***@127.0.0.1:1080");
+
+        let socks5h = UpstreamProxyConfig::parse("socks5h://relay.example").unwrap();
+        assert_eq!(socks5h.scheme, UpstreamProxyScheme::Socks5);
+        assert_eq!(socks5h.port, 1080);
+
+        assert!(UpstreamProxyConfig::parse("ftp://127.0.0.1:21").is_err());
     }
 
     #[tokio::test]
@@ -1769,5 +1738,150 @@ mod tests {
         assert_eq!(&buf, b"GATE_OK");
 
         proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn egress_proxy_mesh_routes_via_relay_and_fails_over_automatically() {
+        use crate::clock::now_unix_ms;
+        use crate::proxy_dial::HOST_NODE_ID;
+        use crate::proxy_mesh::{EdgeQuality, MeshNode, ProxyMesh};
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            while let Ok((mut s, _)) = echo_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = tokio::io::AsyncReadExt::read(&mut s, &mut buf).await {
+                        let _ = s.write_all(&buf[..n]).await;
+                    }
+                });
+            }
+        });
+
+        async fn spawn_counting_connect_proxy()
+        -> (SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicU64::new(0));
+            let hits_bg = Arc::clone(&hits);
+            let task = tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    let h = Arc::clone(&hits_bg);
+                    tokio::spawn(async move {
+                        h.fetch_add(1, Ordering::SeqCst);
+                        let mut reader = BufReader::new(stream);
+                        let mut req_line = String::new();
+                        if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                            return;
+                        }
+                        let target = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                        loop {
+                            let mut hdr = String::new();
+                            if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                                || hdr == "\r\n"
+                                || hdr == "\n"
+                            {
+                                break;
+                            }
+                        }
+                        if let Ok(mut upstream) = TcpStream::connect(&target).await {
+                            let _ = reader
+                                .get_mut()
+                                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                                .await;
+                            let _ = tokio::io::copy_bidirectional(&mut reader, &mut upstream).await;
+                        }
+                    });
+                }
+            });
+            (addr, hits, task)
+        }
+
+        let (relay_addr, relay_hits, relay_task) = spawn_counting_connect_proxy().await;
+        let (exit_addr, exit_hits, exit_task) = spawn_counting_connect_proxy().await;
+
+        let now = now_unix_ms();
+        let mesh = Arc::new(ProxyMesh::in_memory(vec![
+            MeshNode {
+                id: "relay".to_string(),
+                label: "HK Relay".to_string(),
+                config: UpstreamProxyConfig::parse(&format!("http://{relay_addr}")).unwrap(),
+                relay_enabled: true,
+            },
+            MeshNode {
+                id: "exit".to_string(),
+                label: "US Exit".to_string(),
+                config: UpstreamProxyConfig::parse(&format!("http://{exit_addr}")).unwrap(),
+                relay_enabled: false,
+            },
+        ]));
+
+        // Host -> exit is slow (5000ms), while Host -> relay (20ms) -> exit (80ms) is fast.
+        let mut e_slow = EdgeQuality::new(HOST_NODE_ID, "exit");
+        e_slow.record_success(5000, now);
+        let mut e_r1 = EdgeQuality::new(HOST_NODE_ID, "relay");
+        e_r1.record_success(20, now);
+        let mut e_r2 = EdgeQuality::new("relay", "exit");
+        e_r2.record_success(80, now);
+        mesh.seed_edge(e_slow);
+        mesh.seed_edge(e_r1);
+        mesh.seed_edge(e_r2);
+
+        let resolver: Arc<dyn ProxyRouteResolver> = mesh.clone();
+        let policy = EgressPolicy::with_allowed([format!("127.0.0.1:{}", echo_addr.port())], true)
+            .with_mesh_exit("exit", resolver);
+        let proxy = EgressProxy::bind("127.0.0.1:0".parse().unwrap(), policy)
+            .await
+            .unwrap();
+
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            echo_addr.port(),
+            echo_addr.port()
+        );
+
+        // 1. Traffic automatically routes through Host -> relay -> exit -> echo.
+        let mut c1 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        c1.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut r1 = BufReader::new(c1);
+        let mut line = String::new();
+        r1.read_line(&mut line).await.unwrap();
+        assert!(line.starts_with("HTTP/1.1 200"), "line={line}");
+        line.clear();
+        r1.read_line(&mut line).await.unwrap();
+        r1.get_mut().write_all(b"MESH_OK").await.unwrap();
+        let mut echoed = [0u8; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut r1, &mut echoed)
+            .await
+            .unwrap();
+        assert_eq!(&echoed, b"MESH_OK");
+        assert_eq!(relay_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(exit_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Kill relay mid-flight -> next connection automatically fails over to direct exit!
+        relay_task.abort();
+        // Wait briefly for relay listener socket to close.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let mut c2 = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        c2.write_all(connect_req.as_bytes()).await.unwrap();
+        let mut r2 = BufReader::new(c2);
+        let mut line2 = String::new();
+        r2.read_line(&mut line2).await.unwrap();
+        assert!(line2.starts_with("HTTP/1.1 200"), "failover line={line2}");
+        line2.clear();
+        r2.read_line(&mut line2).await.unwrap();
+        r2.get_mut().write_all(b"FAILOVR").await.unwrap();
+        let mut echoed2 = [0u8; 7];
+        tokio::io::AsyncReadExt::read_exact(&mut r2, &mut echoed2)
+            .await
+            .unwrap();
+        assert_eq!(&echoed2, b"FAILOVR");
+        assert_eq!(exit_hits.load(Ordering::SeqCst), 2);
+
+        proxy.shutdown().await;
+        exit_task.abort();
+        echo_task.abort();
     }
 }

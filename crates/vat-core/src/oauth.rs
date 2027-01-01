@@ -20,8 +20,9 @@ use uuid::Uuid;
 
 use crate::auth::{AuthMode, AuthStatus, AuthUpdate, ClaudeAuthStore};
 use crate::clock::now_unix_ms;
-use crate::egress::{UpstreamProxyConfig, UpstreamProxyScheme, build_upstream_proxy_tls_config};
+use crate::egress::{ProxyRouteResolver, ResolvedProxyRoute, UpstreamProxyConfig};
 use crate::fs_layout::GuestKind;
+use crate::proxy_dial::dial_with_failover;
 
 pub const CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
 pub const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -252,11 +253,14 @@ impl OAuthManager {
             sess
         };
 
+        let effective_routes = resolve_oauth_routes(&self.config, None);
         let token_payload = exchange_authorization_code(
             &self.config,
             &code,
             &pending.code_verifier,
             &self.config.redirect_uri,
+            effective_routes.as_deref(),
+            None,
         )
         .await?;
 
@@ -282,6 +286,27 @@ impl OAuthManager {
         &self,
         req: OAuthCallbackRequest,
         upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
+    ) -> Result<AuthUpdate, String> {
+        let routes_override = upstream_proxy_override.map(|opt| {
+            opt.map(|cfg| {
+                vec![ResolvedProxyRoute {
+                    hop_ids: Vec::new(),
+                    hop_labels: vec![cfg.redacted_url()],
+                    hops: vec![cfg],
+                    estimated_rtt_ms: None,
+                }]
+            })
+            .unwrap_or_default()
+        });
+        self.exchange_oauth_callback_with_routes(req, routes_override, None)
+            .await
+    }
+
+    pub async fn exchange_oauth_callback_with_routes(
+        &self,
+        req: OAuthCallbackRequest,
+        routes_override: Option<Vec<ResolvedProxyRoute>>,
+        route_resolver: Option<Arc<dyn ProxyRouteResolver>>,
     ) -> Result<AuthUpdate, String> {
         let (code, state_opt) = extract_callback_code_and_state(&req)?;
         let now = now_unix_ms();
@@ -332,15 +357,14 @@ impl OAuthManager {
             sess
         };
 
-        let mut effective_cfg = self.config.clone();
-        if let Some(proxy_override) = upstream_proxy_override {
-            effective_cfg.upstream_proxy = proxy_override;
-        }
+        let effective_routes = resolve_oauth_routes(&self.config, routes_override);
         let token_payload = exchange_authorization_code(
-            &effective_cfg,
+            &self.config,
             &code,
             &pending.code_verifier,
-            &effective_cfg.redirect_uri,
+            &self.config.redirect_uri,
+            effective_routes.as_deref(),
+            route_resolver.as_deref(),
         )
         .await?;
 
@@ -359,7 +383,7 @@ impl OAuthManager {
         &self,
         label: Option<String>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        self.start_device_auth_inner(label, None, None).await
+        self.start_device_auth_inner(label, None, None, None).await
     }
 
     pub async fn start_device_auth_isolated_with_proxy(
@@ -367,7 +391,28 @@ impl OAuthManager {
         label: Option<String>,
         upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        self.start_device_auth_inner(label, None, upstream_proxy_override)
+        let routes_override = upstream_proxy_override.map(|opt| {
+            opt.map(|cfg| {
+                vec![ResolvedProxyRoute {
+                    hop_ids: Vec::new(),
+                    hop_labels: vec![cfg.redacted_url()],
+                    hops: vec![cfg],
+                    estimated_rtt_ms: None,
+                }]
+            })
+            .unwrap_or_default()
+        });
+        self.start_device_auth_inner(label, None, routes_override, None)
+            .await
+    }
+
+    pub async fn start_device_auth_isolated_with_routes(
+        &self,
+        label: Option<String>,
+        routes_override: Option<Vec<ResolvedProxyRoute>>,
+        route_resolver: Option<Arc<dyn ProxyRouteResolver>>,
+    ) -> Result<DeviceAuthStartResponse, String> {
+        self.start_device_auth_inner(label, None, routes_override, route_resolver)
             .await
     }
 
@@ -376,7 +421,7 @@ impl OAuthManager {
         label: Option<String>,
         auth_store: Arc<ClaudeAuthStore>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        self.start_device_auth_inner(label, Some(auth_store), None)
+        self.start_device_auth_inner(label, Some(auth_store), None, None)
             .await
     }
 
@@ -384,12 +429,11 @@ impl OAuthManager {
         &self,
         label: Option<String>,
         auth_store: Option<Arc<ClaudeAuthStore>>,
-        upstream_proxy_override: Option<Option<UpstreamProxyConfig>>,
+        routes_override: Option<Vec<ResolvedProxyRoute>>,
+        route_resolver: Option<Arc<dyn ProxyRouteResolver>>,
     ) -> Result<DeviceAuthStartResponse, String> {
-        let mut effective_cfg = self.config.clone();
-        if let Some(proxy_override) = upstream_proxy_override {
-            effective_cfg.upstream_proxy = proxy_override;
-        }
+        let effective_cfg = self.config.clone();
+        let effective_routes = resolve_oauth_routes(&effective_cfg, routes_override);
         let usercode_url = format!(
             "{}/api/accounts/deviceauth/usercode",
             effective_cfg.issuer_base.trim_end_matches('/')
@@ -403,7 +447,8 @@ impl OAuthManager {
             &usercode_url,
             "application/json",
             req_body.as_bytes(),
-            effective_cfg.upstream_proxy.as_ref(),
+            effective_routes.as_deref(),
+            route_resolver.as_deref(),
         )
         .await?;
         if status != 200 {
@@ -455,6 +500,8 @@ impl OAuthManager {
         }
 
         let cfg = effective_cfg;
+        let routes_bg = effective_routes;
+        let resolver_bg = route_resolver;
         let sessions = Arc::clone(&self.device_sessions);
         let bg_session_id = session_id.clone();
         let bg_user_code = user_code.clone();
@@ -465,6 +512,8 @@ impl OAuthManager {
         tokio::spawn(async move {
             poll_device_auth_loop(
                 cfg,
+                routes_bg,
+                resolver_bg,
                 sessions,
                 auth_store,
                 bg_session_id,
@@ -518,6 +567,8 @@ impl OAuthManager {
 #[allow(clippy::too_many_arguments)]
 async fn poll_device_auth_loop(
     cfg: OAuthConfig,
+    routes: Option<Vec<ResolvedProxyRoute>>,
+    route_resolver: Option<Arc<dyn ProxyRouteResolver>>,
     sessions: Arc<RwLock<HashMap<String, DeviceSessionRecord>>>,
     auth_store: Option<Arc<ClaudeAuthStore>>,
     session_id: String,
@@ -550,7 +601,8 @@ async fn poll_device_auth_loop(
             &poll_url,
             "application/json",
             poll_body.as_bytes(),
-            cfg.upstream_proxy.as_ref(),
+            routes.as_deref(),
+            route_resolver.as_deref(),
         )
         .await;
         let (status, body) = match res {
@@ -601,7 +653,16 @@ async fn poll_device_auth_loop(
             );
             return;
         };
-        match exchange_authorization_code(&cfg, auth_code, code_verifier, &device_redirect).await {
+        match exchange_authorization_code(
+            &cfg,
+            auth_code,
+            code_verifier,
+            &device_redirect,
+            routes.as_deref(),
+            route_resolver.as_deref(),
+        )
+        .await
+        {
             Ok(tokens) => match build_codex_auth_update(&tokens, label) {
                 Ok(update) => {
                     let status_res = if let Some(store) = &auth_store {
@@ -670,6 +731,8 @@ async fn exchange_authorization_code(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    routes: Option<&[ResolvedProxyRoute]>,
+    route_resolver: Option<&dyn ProxyRouteResolver>,
 ) -> Result<Value, String> {
     let token_url = format!("{}/oauth/token", cfg.issuer_base.trim_end_matches('/'));
     let form = format!(
@@ -683,7 +746,8 @@ async fn exchange_authorization_code(
         &token_url,
         "application/x-www-form-urlencoded",
         form.as_bytes(),
-        cfg.upstream_proxy.as_ref(),
+        routes,
+        route_resolver,
     )
     .await?;
     if status != 200 {
@@ -965,11 +1029,30 @@ fn rfc3339_utc_now() -> String {
     )
 }
 
+fn resolve_oauth_routes(
+    cfg: &OAuthConfig,
+    routes_override: Option<Vec<ResolvedProxyRoute>>,
+) -> Option<Vec<ResolvedProxyRoute>> {
+    match routes_override {
+        Some(list) if list.is_empty() => None,
+        Some(list) => Some(list),
+        None => cfg.upstream_proxy.as_ref().map(|p| {
+            vec![ResolvedProxyRoute {
+                hop_ids: Vec::new(),
+                hop_labels: vec![p.redacted_url()],
+                hops: vec![p.clone()],
+                estimated_rtt_ms: None,
+            }]
+        }),
+    }
+}
+
 async fn post_http(
     url: &str,
     content_type: &str,
     body: &[u8],
-    upstream_proxy: Option<&UpstreamProxyConfig>,
+    routes: Option<&[ResolvedProxyRoute]>,
+    route_resolver: Option<&dyn ProxyRouteResolver>,
 ) -> Result<(u16, String), String> {
     let (is_https, host, port, path) = parse_http_url(url)?;
     let host_header = if (is_https && port == 443) || (!is_https && port == 80) {
@@ -981,38 +1064,30 @@ async fn post_http(
         "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {CODEX_USER_AGENT}\r\nAccept: application/json\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    if is_https {
-        if let Some(proxy) = upstream_proxy {
-            match proxy.scheme {
-                UpstreamProxyScheme::Http => {
-                    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
-                        .await
-                        .map_err(|e| format!("connect upstream proxy: {e}"))?;
-                    let tunneled = establish_connect_tunnel(tcp, proxy, &host, port).await?;
-                    let tls = wrap_standard_tls(tunneled, &host).await?;
-                    return exchange_http_post(tls, req_head.as_bytes(), body).await;
-                }
-                UpstreamProxyScheme::Https => {
-                    let tcp = TcpStream::connect((proxy.host.as_str(), proxy.port))
-                        .await
-                        .map_err(|e| format!("connect upstream HTTPS proxy: {e}"))?;
-                    let proxy_tls =
-                        wrap_proxy_tls(tcp, &proxy.host, proxy.insecure_skip_verify).await?;
-                    let tunneled = establish_connect_tunnel(proxy_tls, proxy, &host, port).await?;
-                    let tls = wrap_standard_tls(tunneled, &host).await?;
-                    return exchange_http_post(tls, req_head.as_bytes(), body).await;
-                }
-            }
+    if let Some(candidate_routes) = routes {
+        let dialed = dial_with_failover(
+            candidate_routes,
+            route_resolver,
+            &host,
+            port,
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(|e| format!("upstream proxy dial failed: {}", e.message))?;
+        if is_https {
+            let tls = wrap_standard_tls(dialed.stream, &host).await?;
+            return exchange_http_post(tls, req_head.as_bytes(), body).await;
         }
-        let tcp = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        return exchange_http_post(dialed.stream, req_head.as_bytes(), body).await;
+    }
+
+    let tcp = TcpStream::connect((host.as_str(), port))
+        .await
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    if is_https {
         let tls = wrap_standard_tls(tcp, &host).await?;
         exchange_http_post(tls, req_head.as_bytes(), body).await
     } else {
-        let tcp = TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
         exchange_http_post(tcp, req_head.as_bytes(), body).await
     }
 }
@@ -1053,69 +1128,6 @@ fn parse_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
         return Err(format!("missing host in URL: {url}"));
     }
     Ok((is_https, host, port, path))
-}
-
-async fn establish_connect_tunnel<S>(
-    stream: S,
-    proxy: &UpstreamProxyConfig,
-    target_host: &str,
-    target_port: u16,
-) -> Result<S, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let authority = format!("{target_host}:{target_port}");
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let Some(auth) = proxy.proxy_auth_header() {
-        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-    }
-    req.push_str("\r\n");
-    let mut buf = BufReader::new(stream);
-    buf.write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("write proxy CONNECT: {e}"))?;
-    buf.flush()
-        .await
-        .map_err(|e| format!("flush proxy CONNECT: {e}"))?;
-    let mut status_line = String::new();
-    buf.read_line(&mut status_line)
-        .await
-        .map_err(|e| format!("read proxy CONNECT status: {e}"))?;
-    if status_line.split_whitespace().nth(1) != Some("200") {
-        return Err(format!(
-            "upstream proxy rejected CONNECT: {}",
-            status_line.trim()
-        ));
-    }
-    loop {
-        let mut hdr = String::new();
-        let n = buf
-            .read_line(&mut hdr)
-            .await
-            .map_err(|e| format!("read proxy CONNECT headers: {e}"))?;
-        if n == 0 || hdr == "\r\n" || hdr == "\n" {
-            break;
-        }
-    }
-    Ok(buf.into_inner())
-}
-
-async fn wrap_proxy_tls<S>(
-    stream: S,
-    host: &str,
-    insecure_skip_verify: bool,
-) -> Result<tokio_rustls::client::TlsStream<S>, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let tls_cfg = build_upstream_proxy_tls_config(insecure_skip_verify)
-        .map_err(|e| format!("upstream proxy TLS config: {e}"))?;
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
-    TlsConnector::from(Arc::new(tls_cfg))
-        .connect(server_name, stream)
-        .await
-        .map_err(|e| format!("TLS handshake with upstream proxy `{host}` failed: {e}"))
 }
 
 async fn wrap_standard_tls<S>(

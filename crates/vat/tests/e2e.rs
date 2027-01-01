@@ -3812,3 +3812,153 @@ async fn e2e_identity_rotation_egress_preflight_gate_and_timezone_alignment() {
     geo_task.abort();
     proxy_task.abort();
 }
+
+#[tokio::test]
+async fn e2e_proxy_mesh_topology_api_and_multi_hop_probe() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+
+    // 1. Start a local mock geo server.
+    let geo_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let geo_addr = geo_listener.local_addr().unwrap();
+    let geo_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = geo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let body = r#"{"success":true,"ip":"198.51.100.200","country_code":"US","timezone":{"id":"America/Los_Angeles"}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // 2. Start two local CONNECT proxies: `relay` and `exit`.
+    async fn spawn_proxy() -> (
+        std::net::SocketAddr,
+        Arc<AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU64::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let h = Arc::clone(&hits_bg);
+                tokio::spawn(async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    let mut reader = BufReader::new(stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let target = req_line.split_whitespace().nth(1).unwrap_or("").to_string();
+                    loop {
+                        let mut hdr = String::new();
+                        if reader.read_line(&mut hdr).await.unwrap_or(0) == 0
+                            || hdr == "\r\n"
+                            || hdr == "\n"
+                        {
+                            break;
+                        }
+                    }
+                    if let Ok(mut upstream) = tokio::net::TcpStream::connect(&target).await {
+                        let _ = reader
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                            .await;
+                        let _ = tokio::io::copy_bidirectional(&mut reader, &mut upstream).await;
+                    }
+                });
+            }
+        });
+        (addr, hits, task)
+    }
+
+    let (relay_addr, relay_hits, relay_task) = spawn_proxy().await;
+    let (exit_addr, exit_hits, exit_task) = spawn_proxy().await;
+
+    let srv = spawn_vat_server(&["--allow-custom-guest-programs".to_string()], &[]).await;
+
+    // 3. Create both proxies via API (`relay` allows transit; `exit` is exit-only).
+    let r1 = http_request(
+        srv.addr,
+        "POST",
+        "/v1/egress-proxies",
+        Some(
+            &json!({
+                "id": "hk-relay",
+                "label": "HK Relay",
+                "proxy_url": format!("http://{relay_addr}"),
+                "relay_enabled": true
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r1.status, 201, "body={}", r1.body);
+
+    let r2 = http_request(
+        srv.addr,
+        "POST",
+        "/v1/egress-proxies",
+        Some(
+            &json!({
+                "id": "us-home",
+                "label": "US Home",
+                "proxy_url": format!("http://{exit_addr}"),
+                "relay_enabled": false
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(r2.status, 201, "body={}", r2.body);
+
+    // 4. Trigger full topology refresh and inspect discovered directed edges & routes.
+    let topo_resp = http_request(
+        srv.addr,
+        "POST",
+        "/v1/egress-proxies/topology/refresh",
+        Some("{}"),
+    )
+    .await;
+    assert_eq!(topo_resp.status, 200, "body={}", topo_resp.body);
+    let topo: Value = serde_json::from_str(&topo_resp.body).unwrap();
+    assert_eq!(topo["nodes"].as_array().unwrap().len(), 2);
+    // Edges: Host->hk-relay, Host->us-home, hk-relay->us-home (us-home has relay_enabled=false so no us-home->hk-relay)
+    let edges = topo["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 3, "edges={edges:?}");
+    assert!(edges.iter().all(|e| e["reachable"] == json!(true)));
+    assert!(
+        edges
+            .iter()
+            .any(|e| e["from_id"] == json!("hk-relay") && e["to_id"] == json!("us-home")),
+        "missing hk-relay -> us-home edge"
+    );
+
+    // 5. Probe us-home via the API and verify active_route and exit IP.
+    let probe_resp = http_request(
+        srv.addr,
+        "POST",
+        "/v1/egress-proxies/us-home/probe",
+        Some(&json!({ "probe_urls": [format!("http://{geo_addr}/")] }).to_string()),
+    )
+    .await;
+    assert_eq!(probe_resp.status, 200, "body={}", probe_resp.body);
+    let probed: Value = serde_json::from_str(&probe_resp.body).unwrap();
+    assert_eq!(probed["probe_status"]["state"], json!("passed"));
+    assert_eq!(probed["probe_status"]["exit_ip"], json!("198.51.100.200"));
+    assert_eq!(probed["active_route"]["reachable"], json!(true));
+    assert!(relay_hits.load(Ordering::SeqCst) >= 1);
+    assert!(exit_hits.load(Ordering::SeqCst) >= 1);
+
+    geo_task.abort();
+    relay_task.abort();
+    exit_task.abort();
+}

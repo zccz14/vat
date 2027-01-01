@@ -101,6 +101,53 @@ export interface EgressPreflightStatus {
   probe_endpoint?: string | null;
   latency_ms?: number | null;
   error?: string | null;
+  route_hops?: string[] | null;
+}
+
+export interface RouteHopView {
+  id: string;
+  label: string;
+  edge_rtt_ms?: number | null;
+}
+
+export interface ResolvedRouteView {
+  target_id: string;
+  hops: RouteHopView[];
+  estimated_rtt_ms?: number | null;
+  direct: boolean;
+  reachable: boolean;
+  alternate_routes_count: number;
+}
+
+export interface TopologyNodeView {
+  id: string;
+  label: string;
+  proxy_hint: string;
+  relay_enabled: boolean;
+}
+
+export interface TopologyEdgeView {
+  from_id: string;
+  from_label: string;
+  to_id: string;
+  to_label: string;
+  reachable: boolean;
+  ewma_rtt_ms?: number | null;
+  last_rtt_ms?: number | null;
+  consecutive_failures: number;
+  total_successes: number;
+  total_failures: number;
+  last_checked_ms: number;
+  last_error?: string | null;
+  in_cooldown: boolean;
+}
+
+export interface ProxyTopologySnapshot {
+  nodes: TopologyNodeView[];
+  edges: TopologyEdgeView[];
+  routes: ResolvedRouteView[];
+  last_sweep_ms: number;
+  sweep_in_progress: boolean;
 }
 
 export interface EgressProxyView {
@@ -108,7 +155,9 @@ export interface EgressProxyView {
   label: string;
   proxy_hint: string;
   insecure_skip_verify: boolean;
+  relay_enabled: boolean;
   probe_status?: EgressPreflightStatus | null;
+  active_route?: ResolvedRouteView | null;
   profiles_count: number;
   created_at_ms: number;
   updated_at_ms: number;
@@ -124,12 +173,14 @@ export interface EgressProxyInput {
   label?: string | null;
   proxy_url: string;
   insecure_skip_verify?: boolean;
+  relay_enabled?: boolean;
 }
 
 export interface EgressProxyUpdateInput {
   label?: string | null;
   proxy_url?: string | null;
   insecure_skip_verify?: boolean;
+  relay_enabled?: boolean;
 }
 
 export interface ProfileView {
@@ -524,6 +575,13 @@ export const vatApi = {
     }),
   probeEgressProxy: (id: string) =>
     requestJson<EgressProxyView>(`/v1/egress-proxies/${encodeURIComponent(id)}/probe`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    }),
+  getEgressProxyTopology: () =>
+    requestJson<ProxyTopologySnapshot>("/v1/egress-proxies/topology"),
+  refreshEgressProxyTopology: () =>
+    requestJson<ProxyTopologySnapshot>("/v1/egress-proxies/topology/refresh", {
       method: "POST",
       body: JSON.stringify({}),
     }),
