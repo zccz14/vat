@@ -14,6 +14,8 @@ pub mod oracle_client;
 pub mod oracle_server;
 pub mod otel;
 pub mod prefix;
+pub mod proxy_dial;
+pub mod proxy_mesh;
 pub mod runtime;
 pub mod safe_fs;
 pub mod transcript;

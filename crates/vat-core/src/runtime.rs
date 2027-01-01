@@ -26,8 +26,13 @@ use crate::config_db::{
     resolve_profile_for_guest, validate_guest_args, validate_guest_program,
     validate_kvm_rootfs_path,
 };
-use crate::egress::{EgressHandler, EgressPolicy, EgressProxy, EgressStats, UpstreamProxyConfig};
-use crate::egress_preflight::{EgressPreflightStatus, run_egress_preflight};
+use crate::egress::{
+    EgressHandler, EgressPolicy, EgressProxy, EgressStats, ProxyRouteResolver, ResolvedProxyRoute,
+    UpstreamProxyConfig,
+};
+use crate::egress_preflight::{
+    EgressPreflightStatus, run_egress_preflight, run_egress_preflight_with_routes,
+};
 use crate::fs_layout::{
     GuestKind, ToolSpec, materialize_workspace_with_options, session_file_path_for_guest,
     write_workspace_files,
@@ -45,6 +50,7 @@ use crate::otel::{OtelCollector, OtelSummary};
 use crate::prefix::{
     Message, PrefixHash, PrefixRouter, Role, RouteDecision, ToolCallSummary, compute_prefix_hash,
 };
+use crate::proxy_mesh::{ProxyMesh, ProxyTopologySnapshot};
 use crate::safe_fs;
 use crate::transcript::{
     TokenUsage, TranscriptCursor, TranscriptEvent, materialize_session_for_guest,
@@ -505,6 +511,12 @@ struct ManagerInner {
     reaped_vats: AtomicU64,
 }
 
+pub struct ProfileLoginRoutes {
+    pub routes: Option<Vec<ResolvedProxyRoute>>,
+    pub resolver: Option<Arc<dyn ProxyRouteResolver>>,
+    pub profile: GuestProfile,
+}
+
 pub struct VatManager {
     config: VatConfig,
     db: Arc<ConfigDb>,
@@ -514,6 +526,8 @@ pub struct VatManager {
     effective_isolation: IsolationMode,
     egress_proxy: Option<EgressProxy>,
     profile_egress: RwLock<HashMap<String, EgressProxy>>,
+    proxy_mesh: Arc<ProxyMesh>,
+    mesh_task: Option<tokio::task::JoinHandle<()>>,
     otel_collector: Option<OtelCollector>,
     monitor: Arc<BoundaryMonitor>,
     auth: Arc<ClaudeAuthStore>,
@@ -526,6 +540,9 @@ pub struct VatManager {
 impl Drop for VatManager {
     fn drop(&mut self) {
         if let Some(handle) = self.reaper_task.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.mesh_task.take() {
             handle.abort();
         }
     }
@@ -615,6 +632,8 @@ impl VatManager {
         let oauth = Arc::new(OAuthManager::new(oauth_cfg));
 
         let monitor = Arc::new(BoundaryMonitor::default());
+        let proxy_mesh = Arc::new(ProxyMesh::new(Arc::clone(&db)));
+        let mesh_task = Some(Arc::clone(&proxy_mesh).spawn_background_loop());
 
         let egress_proxy = if config.enable_egress_proxy {
             let proxy = EgressProxy::bind_with_monitor(
@@ -670,6 +689,8 @@ impl VatManager {
             effective_isolation,
             egress_proxy,
             profile_egress: RwLock::new(HashMap::new()),
+            proxy_mesh,
+            mesh_task,
             otel_collector,
             monitor,
             auth,
@@ -765,7 +786,10 @@ impl VatManager {
             profile.id == self.seeded_profile_id,
         );
         let egress_proxy = match profile.egress_proxy_id.as_deref() {
-            Some(pid) if !pid.trim().is_empty() => self.db.get_egress_proxy_view(pid)?,
+            Some(pid) if !pid.trim().is_empty() => self
+                .db
+                .get_egress_proxy_view(pid)?
+                .map(|v| self.attach_route_view(v)),
             _ => None,
         };
         let effective_model_patterns = profile.effective_model_patterns();
@@ -785,19 +809,46 @@ impl VatManager {
         })
     }
 
+    fn attach_route_view(&self, mut view: EgressProxyView) -> EgressProxyView {
+        view.active_route = self.proxy_mesh.active_route_view(&view.id);
+        view
+    }
+
+    pub fn proxy_mesh(&self) -> &Arc<ProxyMesh> {
+        &self.proxy_mesh
+    }
+
+    pub fn proxy_topology(&self) -> ProxyTopologySnapshot {
+        self.proxy_mesh.topology_snapshot()
+    }
+
+    pub async fn refresh_proxy_topology(&self) -> ProxyTopologySnapshot {
+        self.proxy_mesh.sync_nodes_from_db();
+        self.proxy_mesh.refresh_topology().await
+    }
+
     pub fn list_egress_proxies(&self) -> Result<Vec<EgressProxyView>, ConfigDbError> {
-        self.db.list_egress_proxies()
+        let items = self.db.list_egress_proxies()?;
+        Ok(items
+            .into_iter()
+            .map(|v| self.attach_route_view(v))
+            .collect())
     }
 
     pub fn get_egress_proxy(&self, id: &str) -> Result<Option<EgressProxyView>, ConfigDbError> {
-        self.db.get_egress_proxy_view(id)
+        Ok(self
+            .db
+            .get_egress_proxy_view(id)?
+            .map(|v| self.attach_route_view(v)))
     }
 
     pub fn create_egress_proxy(
         &self,
         input: EgressProxyInput,
     ) -> Result<EgressProxyView, ConfigDbError> {
-        self.db.create_egress_proxy(input)
+        let view = self.db.create_egress_proxy(input)?;
+        self.proxy_mesh.sync_nodes_from_db();
+        Ok(self.attach_route_view(view))
     }
 
     pub async fn update_egress_proxy(
@@ -806,17 +857,21 @@ impl VatManager {
         input: EgressProxyUpdateInput,
     ) -> Result<EgressProxyView, ConfigDbError> {
         let (view, affected) = self.db.update_egress_proxy(id, input)?;
+        self.proxy_mesh.sync_nodes_from_db();
         if !affected.is_empty() {
             let mut cache = self.profile_egress.write().await;
             for pid in &affected {
                 cache.remove(pid);
             }
         }
-        Ok(view)
+        Ok(self.attach_route_view(view))
     }
 
     pub async fn delete_egress_proxy(&self, id: &str) -> Result<bool, ConfigDbError> {
         let (deleted, affected) = self.db.delete_egress_proxy(id)?;
+        if deleted {
+            self.proxy_mesh.sync_nodes_from_db();
+        }
         if !affected.is_empty() {
             let mut cache = self.profile_egress.write().await;
             for pid in &affected {
@@ -835,7 +890,14 @@ impl VatManager {
         let mut cfg = UpstreamProxyConfig::parse(proxy_url.trim())
             .map_err(|e| ConfigDbError::InvalidInput(format!("proxy_url: {e}")))?;
         cfg.insecure_skip_verify = insecure_skip_verify;
-        Ok(run_egress_preflight(Some(&cfg), probe_urls.as_deref(), Duration::from_secs(10)).await)
+        let routes = self.proxy_mesh.candidate_routes_for_ad_hoc_exit(&cfg);
+        Ok(run_egress_preflight_with_routes(
+            &routes,
+            None,
+            probe_urls.as_deref(),
+            Duration::from_secs(10),
+        )
+        .await)
     }
 
     pub async fn probe_egress_proxy(
@@ -848,8 +910,18 @@ impl VatManager {
             .get_egress_proxy(id)?
             .ok_or_else(|| ConfigDbError::NotFound(id.to_string()))?;
         let upstream = rec.to_upstream_config()?;
-        let status = run_egress_preflight(
-            Some(&upstream),
+        let mut routes = self.proxy_mesh.candidate_routes(id);
+        if routes.is_empty() {
+            routes.push(ResolvedProxyRoute {
+                hop_ids: vec![rec.id.clone()],
+                hop_labels: vec![rec.label.clone()],
+                hops: vec![upstream],
+                estimated_rtt_ms: None,
+            });
+        }
+        let status = run_egress_preflight_with_routes(
+            &routes,
+            Some(self.proxy_mesh.as_ref()),
             probe_urls.as_deref(),
             Duration::from_secs(10),
         )
@@ -898,7 +970,40 @@ impl VatManager {
                     .unwrap_or("egress_proxy_probe_failed"),
             );
         }
-        Ok(view)
+        Ok(self.attach_route_view(view))
+    }
+
+    pub fn resolve_profile_login_routes(
+        &self,
+        profile_id: &str,
+    ) -> Result<ProfileLoginRoutes, ConfigDbError> {
+        let (upstream, _proxy_view, profile) = self.resolve_profile_upstream_proxy(profile_id)?;
+        if let Some(pid) = profile
+            .egress_proxy_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let routes = self.proxy_mesh.candidate_routes(pid);
+            let resolver: Arc<dyn ProxyRouteResolver> = self.proxy_mesh.clone();
+            return Ok(ProfileLoginRoutes {
+                routes: Some(routes),
+                resolver: Some(resolver),
+                profile,
+            });
+        }
+        let routes = upstream.map(|cfg| {
+            vec![ResolvedProxyRoute {
+                hop_ids: Vec::new(),
+                hop_labels: vec![cfg.redacted_url()],
+                hops: vec![cfg],
+                estimated_rtt_ms: None,
+            }]
+        });
+        Ok(ProfileLoginRoutes {
+            routes,
+            resolver: None,
+            profile,
+        })
     }
 
     pub fn resolve_profile_upstream_proxy(
@@ -994,12 +1099,37 @@ impl VatManager {
         probe_urls: Option<Vec<String>>,
     ) -> Result<ProfileView, ConfigDbError> {
         let (upstream, _proxy_view, profile) = self.resolve_profile_upstream_proxy(id)?;
-        let status: EgressPreflightStatus = run_egress_preflight(
-            upstream.as_ref(),
-            probe_urls.as_deref(),
-            Duration::from_secs(10),
-        )
-        .await;
+        let status: EgressPreflightStatus = if let Some(pid) = profile
+            .egress_proxy_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let mut routes = self.proxy_mesh.candidate_routes(pid);
+            if routes.is_empty()
+                && let Some(cfg) = upstream.clone()
+            {
+                routes.push(ResolvedProxyRoute {
+                    hop_ids: vec![pid.to_string()],
+                    hop_labels: vec![cfg.redacted_url()],
+                    hops: vec![cfg],
+                    estimated_rtt_ms: None,
+                });
+            }
+            run_egress_preflight_with_routes(
+                &routes,
+                Some(self.proxy_mesh.as_ref()),
+                probe_urls.as_deref(),
+                Duration::from_secs(10),
+            )
+            .await
+        } else {
+            run_egress_preflight(
+                upstream.as_ref(),
+                probe_urls.as_deref(),
+                Duration::from_secs(10),
+            )
+            .await
+        };
         let updated = if let Some(pid) = profile
             .egress_proxy_id
             .as_deref()
@@ -1221,7 +1351,15 @@ impl VatManager {
             )
         };
         policy.allow_private_ips = self.config.egress_policy.allow_private_ips;
-        let policy = policy.with_upstream_proxy(resolved_upstream);
+        let mut policy = policy.with_upstream_proxy(resolved_upstream);
+        if let Some(pid) = profile
+            .egress_proxy_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let resolver: Arc<dyn ProxyRouteResolver> = self.proxy_mesh.clone();
+            policy = policy.with_mesh_exit(pid, resolver);
+        }
         let proxy = EgressProxy::bind_with_gate(
             "127.0.0.1:0".parse().expect("valid loopback"),
             policy,

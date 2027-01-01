@@ -13,14 +13,15 @@ use std::time::{Duration, Instant};
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::{
-    AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader,
-};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 use crate::clock::now_unix_ms;
-use crate::egress::{UpstreamProxyConfig, UpstreamProxyScheme, build_upstream_proxy_tls_config};
+use crate::egress::{
+    ProxyRouteResolver, ResolvedProxyRoute, UpstreamProxyConfig, build_upstream_proxy_tls_config,
+};
+use crate::proxy_dial::dial_with_failover;
 
 pub const DEFAULT_PREFLIGHT_ENDPOINTS: &[&str] = &["https://ipwho.is/", "https://ipapi.co/json/"];
 const MAX_PROBE_RESPONSE_BYTES: usize = 64 * 1024;
@@ -56,6 +57,9 @@ pub struct EgressPreflightStatus {
     pub latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Ordered hop labels used during the probe (populated when routed through a proxy chain).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_hops: Option<Vec<String>>,
 }
 
 impl EgressPreflightStatus {
@@ -72,6 +76,7 @@ impl EgressPreflightStatus {
             probe_endpoint: None,
             latency_ms: None,
             error: None,
+            route_hops: None,
         }
     }
 
@@ -144,6 +149,28 @@ pub async fn run_egress_preflight(
     probe_urls: Option<&[String]>,
     timeout: Duration,
 ) -> EgressPreflightStatus {
+    match upstream_proxy {
+        Some(cfg) => {
+            let route = ResolvedProxyRoute {
+                hop_ids: Vec::new(),
+                hop_labels: vec![cfg.redacted_url()],
+                hops: vec![cfg.clone()],
+                estimated_rtt_ms: None,
+            };
+            run_egress_preflight_with_routes(&[route], None, probe_urls, timeout).await
+        }
+        None => run_egress_preflight_direct(probe_urls, timeout).await,
+    }
+}
+
+/// Executes an egress preflight check across ordered multi-hop candidate routes
+/// (strictly fail-closed; reports edge failures/successes back to `resolver`).
+pub async fn run_egress_preflight_with_routes(
+    routes: &[ResolvedProxyRoute],
+    resolver: Option<&dyn ProxyRouteResolver>,
+    probe_urls: Option<&[String]>,
+    timeout: Duration,
+) -> EgressPreflightStatus {
     let urls: Vec<String> = match probe_urls {
         Some(custom) if !custom.is_empty() => custom.to_vec(),
         _ => DEFAULT_PREFLIGHT_ENDPOINTS
@@ -151,13 +178,37 @@ pub async fn run_egress_preflight(
             .map(|s| (*s).to_string())
             .collect(),
     };
-    let proxy_redacted = upstream_proxy.map(UpstreamProxyConfig::redacted_url);
-    let mut last_error = "no probe endpoints configured".to_string();
+    let proxy_redacted = routes
+        .first()
+        .and_then(|r| r.hops.last())
+        .map(UpstreamProxyConfig::redacted_url);
+    if routes.is_empty() {
+        return EgressPreflightStatus {
+            state: PreflightState::Failed,
+            checked_at_ms: now_unix_ms(),
+            via_upstream_proxy: true,
+            proxy_redacted,
+            exit_ip: None,
+            country_code: None,
+            timezone: None,
+            locale: None,
+            probe_endpoint: urls.first().cloned(),
+            latency_ms: None,
+            error: Some("no candidate proxy routes available".to_string()),
+            route_hops: None,
+        };
+    }
 
+    let mut last_error = "no probe endpoints configured".to_string();
     for url in &urls {
         let start = Instant::now();
-        match tokio::time::timeout(timeout, probe_single_url(url, upstream_proxy)).await {
-            Ok(Ok(sample)) => {
+        match tokio::time::timeout(
+            timeout,
+            probe_single_url_via_routes(url, routes, resolver, timeout),
+        )
+        .await
+        {
+            Ok(Ok((sample, hop_labels))) => {
                 let latency_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
                 let locale = sample
                     .country_code
@@ -167,7 +218,7 @@ pub async fn run_egress_preflight(
                 return EgressPreflightStatus {
                     state: PreflightState::Passed,
                     checked_at_ms: now_unix_ms(),
-                    via_upstream_proxy: upstream_proxy.is_some(),
+                    via_upstream_proxy: true,
                     proxy_redacted,
                     exit_ip: sample.exit_ip,
                     country_code: sample.country_code,
@@ -176,6 +227,11 @@ pub async fn run_egress_preflight(
                     probe_endpoint: Some(url.clone()),
                     latency_ms: Some(latency_ms),
                     error: None,
+                    route_hops: if hop_labels.is_empty() {
+                        None
+                    } else {
+                        Some(hop_labels)
+                    },
                 };
             }
             Ok(Err(err)) => {
@@ -190,7 +246,7 @@ pub async fn run_egress_preflight(
     EgressPreflightStatus {
         state: PreflightState::Failed,
         checked_at_ms: now_unix_ms(),
-        via_upstream_proxy: upstream_proxy.is_some(),
+        via_upstream_proxy: true,
         proxy_redacted,
         exit_ip: None,
         country_code: None,
@@ -199,6 +255,70 @@ pub async fn run_egress_preflight(
         probe_endpoint: urls.first().cloned(),
         latency_ms: None,
         error: Some(last_error),
+        route_hops: None,
+    }
+}
+
+async fn run_egress_preflight_direct(
+    probe_urls: Option<&[String]>,
+    timeout: Duration,
+) -> EgressPreflightStatus {
+    let urls: Vec<String> = match probe_urls {
+        Some(custom) if !custom.is_empty() => custom.to_vec(),
+        _ => DEFAULT_PREFLIGHT_ENDPOINTS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+    };
+    let mut last_error = "no probe endpoints configured".to_string();
+
+    for url in &urls {
+        let start = Instant::now();
+        match tokio::time::timeout(timeout, probe_single_url_direct(url)).await {
+            Ok(Ok(sample)) => {
+                let latency_ms = start.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                let locale = sample
+                    .country_code
+                    .as_deref()
+                    .map(locale_for_country_code)
+                    .or_else(|| Some("en_US.UTF-8".to_string()));
+                return EgressPreflightStatus {
+                    state: PreflightState::Passed,
+                    checked_at_ms: now_unix_ms(),
+                    via_upstream_proxy: false,
+                    proxy_redacted: None,
+                    exit_ip: sample.exit_ip,
+                    country_code: sample.country_code,
+                    timezone: sample.timezone,
+                    locale,
+                    probe_endpoint: Some(url.clone()),
+                    latency_ms: Some(latency_ms),
+                    error: None,
+                    route_hops: None,
+                };
+            }
+            Ok(Err(err)) => {
+                last_error = format!("{url}: {err}");
+            }
+            Err(_) => {
+                last_error = format!("{url}: timed out after {}ms", timeout.as_millis());
+            }
+        }
+    }
+
+    EgressPreflightStatus {
+        state: PreflightState::Failed,
+        checked_at_ms: now_unix_ms(),
+        via_upstream_proxy: false,
+        proxy_redacted: None,
+        exit_ip: None,
+        country_code: None,
+        timezone: None,
+        locale: None,
+        probe_endpoint: urls.first().cloned(),
+        latency_ms: None,
+        error: Some(last_error),
+        route_hops: None,
     }
 }
 
@@ -261,16 +381,31 @@ fn parse_probe_url(raw: &str) -> Result<ParsedUrl, String> {
     })
 }
 
-async fn probe_single_url(
-    url: &str,
-    upstream_proxy: Option<&UpstreamProxyConfig>,
-) -> Result<ProbeSample, String> {
+async fn probe_single_url_direct(url: &str) -> Result<ProbeSample, String> {
     let parsed = parse_probe_url(url)?;
-    let body = match upstream_proxy {
-        Some(proxy_cfg) => fetch_via_upstream_proxy(&parsed, proxy_cfg).await?,
-        None => fetch_direct(&parsed).await?,
-    };
+    let body = fetch_direct(&parsed).await?;
     parse_geo_json(&body)
+}
+
+async fn probe_single_url_via_routes(
+    url: &str,
+    routes: &[ResolvedProxyRoute],
+    resolver: Option<&dyn ProxyRouteResolver>,
+    timeout: Duration,
+) -> Result<(ProbeSample, Vec<String>), String> {
+    let parsed = parse_probe_url(url)?;
+    let dialed = dial_with_failover(routes, resolver, &parsed.host, parsed.port, timeout)
+        .await
+        .map_err(|e| e.message)?;
+    let hop_labels = dialed.route.hop_labels;
+    let body = if parsed.https {
+        let tls = wrap_target_tls(dialed.stream, &parsed.host).await?;
+        send_http_get(tls, &parsed).await?
+    } else {
+        send_http_get(dialed.stream, &parsed).await?
+    };
+    let sample = parse_geo_json(&body)?;
+    Ok((sample, hop_labels))
 }
 
 async fn fetch_direct(parsed: &ParsedUrl) -> Result<String, String> {
@@ -283,100 +418,6 @@ async fn fetch_direct(parsed: &ParsedUrl) -> Result<String, String> {
     } else {
         send_http_get(tcp, parsed).await
     }
-}
-
-async fn fetch_via_upstream_proxy(
-    parsed: &ParsedUrl,
-    proxy_cfg: &UpstreamProxyConfig,
-) -> Result<String, String> {
-    let tcp = TcpStream::connect((proxy_cfg.host.as_str(), proxy_cfg.port))
-        .await
-        .map_err(|e| format!("upstream proxy tcp connect failed: {e}"))?;
-    match proxy_cfg.scheme {
-        UpstreamProxyScheme::Http => {
-            let tunnel =
-                establish_connect_tunnel(tcp, proxy_cfg, &parsed.host, parsed.port).await?;
-            if parsed.https {
-                let tls = wrap_target_tls(tunnel, &parsed.host).await?;
-                send_http_get(tls, parsed).await
-            } else {
-                send_http_get(tunnel, parsed).await
-            }
-        }
-        UpstreamProxyScheme::Https => {
-            let proxy_tls_cfg = build_upstream_proxy_tls_config(proxy_cfg.insecure_skip_verify)?;
-            let proxy_server_name = ServerName::try_from(proxy_cfg.host.clone())
-                .map_err(|e| format!("invalid upstream proxy SNI `{}`: {e}", proxy_cfg.host))?;
-            let proxy_tls = TlsConnector::from(Arc::new(proxy_tls_cfg))
-                .connect(proxy_server_name, tcp)
-                .await
-                .map_err(|e| format!("upstream proxy TLS handshake failed: {e}"))?;
-            let tunnel =
-                establish_connect_tunnel(proxy_tls, proxy_cfg, &parsed.host, parsed.port).await?;
-            if parsed.https {
-                let tls = wrap_target_tls(tunnel, &parsed.host).await?;
-                send_http_get(tls, parsed).await
-            } else {
-                send_http_get(tunnel, parsed).await
-            }
-        }
-    }
-}
-
-async fn establish_connect_tunnel<S>(
-    stream: S,
-    proxy_cfg: &UpstreamProxyConfig,
-    target_host: &str,
-    target_port: u16,
-) -> Result<BufReader<S>, String>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let authority = if target_host.contains(':') {
-        format!("[{target_host}]:{target_port}")
-    } else {
-        format!("{target_host}:{target_port}")
-    };
-    let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-    if let Some(auth) = proxy_cfg.proxy_auth_header() {
-        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
-    }
-    req.push_str("\r\n");
-
-    let mut buffered = BufReader::new(stream);
-    buffered
-        .get_mut()
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| format!("upstream proxy CONNECT write failed: {e}"))?;
-
-    let mut status_line = String::new();
-    buffered
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| format!("upstream proxy CONNECT status read failed: {e}"))?;
-    let code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(0);
-    if !(200..300).contains(&code) {
-        return Err(format!(
-            "upstream proxy rejected CONNECT with status line `{}`",
-            status_line.trim()
-        ));
-    }
-    loop {
-        let mut line = String::new();
-        let n = buffered
-            .read_line(&mut line)
-            .await
-            .map_err(|e| format!("upstream proxy CONNECT header read failed: {e}"))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
-            break;
-        }
-    }
-    Ok(buffered)
 }
 
 async fn wrap_target_tls<S>(
@@ -518,6 +559,7 @@ fn parse_geo_json(body: &str) -> Result<ProbeSample, String> {
 
 #[cfg(test)]
 mod tests {
+    use tokio::io::{AsyncBufReadExt as _, BufReader};
     use tokio::net::TcpListener;
 
     use super::*;
