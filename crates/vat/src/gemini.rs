@@ -43,7 +43,6 @@ pub(crate) struct GeminiGenerateContentRequest {
     tools: Vec<Value>,
 }
 
-#[syntropy::track]
 pub(crate) async fn gemini_list_models(
     State(state): State<AppState>,
     Query(query): Query<GeminiQuery>,
@@ -75,7 +74,6 @@ pub(crate) async fn gemini_list_models(
     Json(json!({ "models": models })).into_response()
 }
 
-#[syntropy::track]
 pub(crate) async fn gemini_generate_content(
     State(state): State<AppState>,
     Path(model_action): Path<String>,
