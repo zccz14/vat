@@ -12,6 +12,7 @@ import { AppShell } from "@/components/app-shell";
 import { OverviewPage } from "@/pages/overview-page";
 import { ProxiesPage } from "@/pages/proxies-page";
 import { MonitorPage } from "@/pages/monitor-page";
+import { SyntropyPage } from "@/pages/syntropy-page";
 import { ProfilesPage } from "@/pages/profiles-page";
 import { RuntimePage } from "@/pages/runtime-page";
 import { PlaygroundPage } from "@/pages/playground-page";
@@ -68,6 +69,7 @@ export function App() {
                 <Route path="/" element={<OverviewPage />} />
                 <Route path="/proxies" element={<ProxiesPage />} />
                 <Route path="/monitor" element={<MonitorPage />} />
+                <Route path="/syntropy" element={<SyntropyPage />} />
                 <Route path="/profiles" element={<ProfilesPage />} />
                 <Route path="/runtime" element={<RuntimePage />} />
                 <Route path="/playground" element={<PlaygroundPage />} />

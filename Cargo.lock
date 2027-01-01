@@ -832,8 +832,8 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "syntropy"
-version = "0.3.0"
-source = "git+https://github.com/zccz14/syntropy.git?rev=240e365e51656a81cc4af912458d493645abd472#240e365e51656a81cc4af912458d493645abd472"
+version = "0.4.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=23ecc4187330c398ba2c438bfd7b47a8582338fd#23ecc4187330c398ba2c438bfd7b47a8582338fd"
 dependencies = [
  "syntropy-core",
  "syntropy-macros",
@@ -842,8 +842,8 @@ dependencies = [
 
 [[package]]
 name = "syntropy-core"
-version = "0.3.0"
-source = "git+https://github.com/zccz14/syntropy.git?rev=240e365e51656a81cc4af912458d493645abd472#240e365e51656a81cc4af912458d493645abd472"
+version = "0.4.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=23ecc4187330c398ba2c438bfd7b47a8582338fd#23ecc4187330c398ba2c438bfd7b47a8582338fd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -854,8 +854,8 @@ dependencies = [
 
 [[package]]
 name = "syntropy-macros"
-version = "0.3.0"
-source = "git+https://github.com/zccz14/syntropy.git?rev=240e365e51656a81cc4af912458d493645abd472#240e365e51656a81cc4af912458d493645abd472"
+version = "0.4.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=23ecc4187330c398ba2c438bfd7b47a8582338fd#23ecc4187330c398ba2c438bfd7b47a8582338fd"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -865,8 +865,8 @@ dependencies = [
 
 [[package]]
 name = "syntropy-rt"
-version = "0.3.0"
-source = "git+https://github.com/zccz14/syntropy.git?rev=240e365e51656a81cc4af912458d493645abd472#240e365e51656a81cc4af912458d493645abd472"
+version = "0.4.0"
+source = "git+https://github.com/zccz14/syntropy.git?rev=23ecc4187330c398ba2c438bfd7b47a8582338fd#23ecc4187330c398ba2c438bfd7b47a8582338fd"
 dependencies = [
  "serde_json",
  "syntropy-core",
