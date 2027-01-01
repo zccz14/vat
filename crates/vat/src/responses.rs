@@ -38,7 +38,6 @@ pub(crate) struct OpenAiResponsesRequest {
     stream: bool,
 }
 
-#[syntropy::track]
 pub(crate) async fn openai_responses(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -425,7 +425,6 @@ struct HealthResponse {
     egress: Option<EgressStats>,
 }
 
-#[syntropy::track]
 async fn healthz(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(msg) = check_browser_origin_and_host(&state, &headers) {
         return anthropic_error_response(
@@ -478,7 +477,6 @@ async fn list_vats(State(state): State<AppState>, headers: HeaderMap) -> Respons
     Json(state.manager.overview().await).into_response()
 }
 
-#[syntropy::track]
 async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = check_gateway_auth(&state, &headers) {
         return resp;
@@ -1245,7 +1243,6 @@ fn default_schema() -> Value {
     json!({"type": "object", "properties": {}})
 }
 
-#[syntropy::track]
 async fn anthropic_messages(
     State(state): State<AppState>,
     headers: HeaderMap,

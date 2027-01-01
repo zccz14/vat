@@ -54,18 +54,31 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cross
-      - name: Build release binaries
+      - name: Install syntropy CLI
         run: |
+          curl -fsSL https://github.com/zccz14/syntropy/releases/download/v0.3.0-240e365/syntropy-linux-x86_64 -o /tmp/syntropy
+          chmod +x /tmp/syntropy
+      - name: Stage whole-workspace auto-instrumentation & build release binaries
+        run: |
+          mkdir -p "dist/${{ matrix.artifact }}"
+          /tmp/syntropy stage \
+            --root . \
+            --out /tmp/vat-syntropy-stage \
+            --target-os linux \
+            --manifest-out "dist/${{ matrix.artifact }}/syntropy-manifest.json" \
+            --build-sha "${GITHUB_SHA::7}"
           if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --workspace --release --locked --target ${{ matrix.target }}
+            (cd /tmp/vat-syntropy-stage && cross build --workspace --release --locked --target ${{ matrix.target }})
+            cp "/tmp/vat-syntropy-stage/target/${{ matrix.target }}/release/vat" "dist/${{ matrix.artifact }}/"
+            cp "/tmp/vat-syntropy-stage/target/${{ matrix.target }}/release/vat-oracle" "dist/${{ matrix.artifact }}/"
           else
-            cargo build --workspace --release --locked --target ${{ matrix.target }}
+            (cd /tmp/vat-syntropy-stage && CARGO_TARGET_DIR="$GITHUB_WORKSPACE/target" cargo build --workspace --release --locked --target ${{ matrix.target }})
+            cp "target/${{ matrix.target }}/release/vat" "dist/${{ matrix.artifact }}/"
+            cp "target/${{ matrix.target }}/release/vat-oracle" "dist/${{ matrix.artifact }}/"
           fi
       - name: Package release archive
         run: |
           mkdir -p "dist/${{ matrix.artifact }}/scripts"
-          cp "target/${{ matrix.target }}/release/vat" "dist/${{ matrix.artifact }}/"
-          cp "target/${{ matrix.target }}/release/vat-oracle" "dist/${{ matrix.artifact }}/"
           mkdir -p "dist/${{ matrix.artifact }}/deploy"
           cp scripts/build-guest-initramfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp scripts/build-claude-rootfs.sh "dist/${{ matrix.artifact }}/scripts/"
@@ -73,9 +86,6 @@ jobs:
           cp scripts/build-antigravity-rootfs.sh "dist/${{ matrix.artifact }}/scripts/"
           cp deploy/vat.service deploy/vat.env.example "dist/${{ matrix.artifact }}/deploy/"
           cp README.md SOUL.md LICENSE "dist/${{ matrix.artifact }}/"
-          curl -fsSL https://github.com/zccz14/syntropy/releases/download/v0.2.0-1d5e582/syntropy-linux-x86_64 -o /tmp/syntropy
-          chmod +x /tmp/syntropy
-          /tmp/syntropy scan --root . --out "dist/${{ matrix.artifact }}/syntropy-manifest.json" --build-sha "${GITHUB_SHA::7}"
           tar -C dist -czf "${{ matrix.artifact }}.tar.gz" "${{ matrix.artifact }}"
           sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
