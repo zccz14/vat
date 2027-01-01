@@ -22,6 +22,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+syntropy = { git = "https://github.com/zccz14/syntropy.git", rev = "e3251fda72afd746cd34b93e0e24560871b9f965" }
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

@@ -601,6 +601,7 @@ impl Drop for EgressProxy {
     }
 }
 
+#[syntropy::guardrail(reason = "fail-closed L3/L4 egress deny audit and enforcement path")]
 fn record_denied(
     observer: &Option<Arc<EgressObserver>>,
     action: &str,

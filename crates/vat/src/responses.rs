@@ -38,6 +38,7 @@ pub(crate) struct OpenAiResponsesRequest {
     stream: bool,
 }
 
+#[syntropy::track]
 pub(crate) async fn openai_responses(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -134,6 +135,7 @@ pub(crate) async fn openai_responses(
     }
 }
 
+#[syntropy::guardrail(reason = "OpenAI Responses gateway authentication gate")]
 fn check_openai_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if let Err(msg) = check_browser_origin_and_host(state, headers) {
         return Err(openai_error_response(

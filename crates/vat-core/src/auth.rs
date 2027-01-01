@@ -336,6 +336,11 @@ pub fn status_from_stored(_guest_kind: GuestKind, stored: &PersistedAuth) -> Aut
 
 /// Compatibility alias for `status_from_stored`; host-env credential fallback has
 /// been removed so all guest credentials live strictly in SQLite.
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "compatibility alias for status_from_stored after env fallback removal"
+)]
 pub fn status_from_stored_with_fallback(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
@@ -380,6 +385,11 @@ pub fn env_overrides_from_stored(
 
 /// Compatibility alias for `env_overrides_from_stored`; host-env credential fallback has
 /// been removed so all guest credentials live strictly in SQLite.
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "compatibility alias for env_overrides_from_stored after env fallback removal"
+)]
 pub fn env_overrides_from_stored_with_fallback(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
@@ -404,6 +414,11 @@ pub fn seed_vat_home_from_stored(
 
 /// Compatibility alias for `seed_vat_home_from_stored`; host-env credential fallback has
 /// been removed so all guest credentials live strictly in SQLite.
+#[syntropy::hypothesis(
+    since = "2027-01-01",
+    ttl = "30d",
+    reason = "compatibility alias for seed_vat_home_from_stored after env fallback removal"
+)]
 pub fn seed_vat_home_from_stored_with_fallback(
     guest_kind: GuestKind,
     stored: &PersistedAuth,
