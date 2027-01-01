@@ -76,6 +76,10 @@ pub fn build_app_with_auth(manager: Arc<VatManager>, auth: GatewayAuthConfig) ->
         .route("/v1/vats", get(list_vats))
         .route("/v1/models", get(list_models))
         .route("/v1/telemetry", get(get_telemetry))
+        .route(
+            "/v1/syntropy",
+            get(crate::syntropy_api::get_syntropy_report),
+        )
         .route("/v1/monitor", get(get_monitor))
         .route("/v1/monitor/events", delete(clear_monitor_events))
         .route(
@@ -345,7 +349,7 @@ fn check_gateway_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Respo
     }
 }
 
-fn check_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
+pub(crate) fn check_admin_auth(state: &AppState, headers: &HeaderMap) -> Result<(), Response> {
     if let Err(msg) = check_browser_origin_and_host(state, headers) {
         return Err(anthropic_error_response(
             StatusCode::FORBIDDEN,

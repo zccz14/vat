@@ -705,6 +705,10 @@ impl VatManager {
         &self.db
     }
 
+    pub fn data_dir(&self) -> &Path {
+        &self.config.data_dir
+    }
+
     pub fn auth(&self) -> &Arc<ClaudeAuthStore> {
         &self.auth
     }

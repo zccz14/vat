@@ -545,10 +545,138 @@ async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   return parsed as T;
 }
 
+
+export type SyntropyProbeKind = "fn_entry" | "branch" | "guardrail" | "hypothesis";
+export type SyntropyProbeStatus =
+  | "live"
+  | "dead"
+  | "guardrail_triggered"
+  | "guardrail_silent"
+  | "hypothesis_active"
+  | "hypothesis_expired";
+
+export interface SyntropyReportSummary {
+  total_probes: number;
+  live_probes: number;
+  dead_candidates: number;
+  expired_hypotheses: number;
+  active_hypotheses: number;
+  triggered_guardrails: number;
+  silent_guardrails: number;
+  snapshots_loaded: number;
+  observation_span_hours: number;
+  observation_sufficient: boolean;
+}
+
+export interface SyntropyFileLiveness {
+  file: string;
+  total_probes: number;
+  live_probes: number;
+  dead_candidates: number;
+  triggered_guardrails: number;
+  silent_guardrails: number;
+  active_hypotheses: number;
+  expired_hypotheses: number;
+}
+
+export interface SyntropyProbeView {
+  probe_hex: string;
+  kind: SyntropyProbeKind;
+  status: SyntropyProbeStatus;
+  file: string;
+  fn_name: string;
+  branch_path: string;
+  label?: string | null;
+  explicit_id?: string | null;
+  line?: number | null;
+  hit_snapshots: number;
+  last_seen_unix?: number | null;
+  reason?: string | null;
+  since?: string | null;
+  ttl?: string | null;
+  owner?: string | null;
+  expires_at_unix?: number | null;
+}
+
+export interface SyntropyGuardrailStatus {
+  probe_hex: string;
+  file: string;
+  fn_name: string;
+  branch_path: string;
+  label?: string | null;
+  explicit_id?: string | null;
+  line?: number | null;
+  reason?: string | null;
+}
+
+export interface SyntropyHypothesisStatus {
+  probe_hex: string;
+  file: string;
+  fn_name: string;
+  branch_path: string;
+  label?: string | null;
+  line?: number | null;
+  since: string;
+  ttl: string;
+  expires_at_unix: number;
+  hit_in_window: boolean;
+  reason?: string | null;
+}
+
+export interface SyntropyExpiredHypothesis {
+  probe_hex: string;
+  file: string;
+  fn_name: string;
+  branch_path: string;
+  label?: string | null;
+  explicit_id?: string | null;
+  line?: number | null;
+  since: string;
+  ttl: string;
+  expired_at_unix: number;
+  hit_in_window: boolean;
+  reason?: string | null;
+  owner?: string | null;
+}
+
+export interface SyntropyReport {
+  schema_version: number;
+  generated_at_unix: number;
+  window_days: number;
+  summary: SyntropyReportSummary;
+  files: SyntropyFileLiveness[];
+  probes: SyntropyProbeView[];
+  expired_hypotheses: SyntropyExpiredHypothesis[];
+  active_hypotheses: SyntropyHypothesisStatus[];
+  triggered_guardrails: SyntropyGuardrailStatus[];
+  silent_guardrails: SyntropyGuardrailStatus[];
+}
+
+export interface SyntropyApiResponse {
+  available: boolean;
+  manifest_path?: string | null;
+  manifest_build_sha?: string | null;
+  manifest_generated_at_unix?: number | null;
+  snapshots_dir: string;
+  disk_snapshot_files: number;
+  skipped_snapshot_files: number;
+  live_peek_included: boolean;
+  live_peek_active_probes: number;
+  error?: string | null;
+  report?: SyntropyReport | null;
+}
+
 export const vatApi = {
   health: () => requestJson<HealthResponse>("/healthz"),
   overview: () => requestJson<RuntimeOverview>("/v1/vats"),
   monitor: () => requestJson<MonitorSummary>("/v1/monitor"),
+  syntropy: (params?: { windowDays?: number; minObservationHours?: number }) => {
+    const qs = new URLSearchParams();
+    if (params?.windowDays !== undefined) qs.set("window_days", String(params.windowDays));
+    if (params?.minObservationHours !== undefined) qs.set("min_observation_hours", String(params.minObservationHours));
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<SyntropyApiResponse>(`/v1/syntropy${suffix}`);
+  },
   clearMonitorEvents: () =>
     requestJson<{ cleared: number }>("/v1/monitor/events", { method: "DELETE" }),
   models: () => requestJson<ModelsResponse>("/v1/models"),

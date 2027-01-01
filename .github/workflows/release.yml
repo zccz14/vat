@@ -56,7 +56,7 @@ jobs:
           tool: cross
       - name: Install syntropy CLI
         run: |
-          curl -fsSL https://github.com/zccz14/syntropy/releases/download/v0.3.0-240e365/syntropy-linux-x86_64 -o /tmp/syntropy
+          curl -fsSL https://github.com/zccz14/syntropy/releases/download/v0.4.0-23ecc41/syntropy-linux-x86_64 -o /tmp/syntropy
           chmod +x /tmp/syntropy
       - name: Stage whole-workspace auto-instrumentation & build release binaries
         run: |
